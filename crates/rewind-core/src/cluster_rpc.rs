@@ -66,6 +66,45 @@ struct RpcError {
     message: String,
 }
 
+struct ActiveForwarders {
+    next_id: u64,
+    children: std::collections::HashMap<u64, std::process::Child>,
+}
+
+impl Default for ActiveForwarders {
+    fn default() -> Self {
+        ActiveForwarders {
+            next_id: 1,
+            children: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl ActiveForwarders {
+    fn stop(&mut self, id: u64) -> bool {
+        if let Some(mut child) = self.children.remove(&id) {
+            let _ = child.kill();
+            let _ = child.wait();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn stop_all(&mut self) {
+        for (_, mut child) in self.children.drain() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ActiveForwarders {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
 /// Serves NDJSON-RPC 2.0 requests from `reader` and writes responses to `writer`.
 pub fn serve_stream<R: BufRead, W: Write>(
     reader: R,
@@ -74,6 +113,7 @@ pub fn serve_stream<R: BufRead, W: Write>(
 ) -> Result<()> {
     let mut session: Option<ClusterSession> = None;
     let mut last_finished_dir: Option<PathBuf> = None;
+    let mut forwarders = ActiveForwarders::default();
 
     for line_res in reader.lines() {
         let line = line_res?;
@@ -105,6 +145,7 @@ pub fn serve_stream<R: BufRead, W: Write>(
             req.params,
             &mut session,
             &mut last_finished_dir,
+            &mut forwarders,
             defaults,
         ) {
             Ok(val) => RpcResponse {
@@ -243,6 +284,7 @@ fn dispatch(
     params: Value,
     session: &mut Option<ClusterSession>,
     last_finished_dir: &mut Option<PathBuf>,
+    forwarders: &mut ActiveForwarders,
     defaults: &ServeDefaults,
 ) -> Result<Value> {
     match method {
@@ -1205,6 +1247,92 @@ fn dispatch(
                 p.show_input,
             )?;
             Ok(serde_json::to_value(stats)?)
+        }
+        "cluster.forward_start" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(default)]
+                cluster: Option<String>,
+                #[serde(default)]
+                at_ms: u64,
+                forwards: Vec<crate::forward::ForwardSpec>,
+                #[serde(default)]
+                bind: Option<String>,
+            }
+            let p: P = serde_json::from_value(params)
+                .context("invalid params for cluster.forward_start")?;
+            if p.forwards.is_empty() {
+                bail!("cluster.forward_start requires at least one forward entry");
+            }
+            let run = resolve_cluster_run(
+                p.cluster.as_deref(),
+                last_finished_dir,
+                defaults,
+                "cluster.forward_start",
+            )?;
+            let exe = std::env::current_exe().context("locating rewind executable")?;
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args([
+                "cluster",
+                "forward",
+                run.manifest.id.as_str(),
+                "--at-ms",
+                &p.at_ms.to_string(),
+                "--json",
+                "--exit-on-stdin-eof",
+            ]);
+            if let Some(bind) = &p.bind {
+                cmd.args(["--bind", bind]);
+            }
+            for f in &p.forwards {
+                let spec = if f.host_port == 0 {
+                    format!("{}:{}", f.node, f.guest_port)
+                } else {
+                    format!("{}:{}={}", f.node, f.guest_port, f.host_port)
+                };
+                cmd.args(["--forward", &spec]);
+            }
+            cmd.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn().context("spawning rewind cluster forward")?;
+            let stdout = child
+                .stdout
+                .take()
+                .context("taking forwarder stdout pipe")?;
+            let mut line = String::new();
+            let mut reader = BufReader::new(stdout);
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                let mut err = String::new();
+                if let Some(mut se) = child.stderr.take() {
+                    let _ = std::io::Read::read_to_string(&mut se, &mut err);
+                }
+                let _ = child.wait();
+                bail!("rewind cluster forward exited before ready: {}", err.trim());
+            }
+            let ready: crate::forward::ForwardReady = serde_json::from_str(line.trim())
+                .with_context(|| format!("parsing forwarder ready JSON: {}", line.trim()))?;
+            let id = forwarders.next_id;
+            forwarders.next_id += 1;
+            forwarders.children.insert(id, child);
+            Ok(json!({
+                "id": id,
+                "cluster": ready.cluster,
+                "at_ms": ready.at_ms,
+                "read_only_fork": ready.read_only_fork,
+                "forwards": ready.forwards,
+            }))
+        }
+        "cluster.forward_stop" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: u64,
+            }
+            let p: P = serde_json::from_value(params)
+                .context("invalid params for cluster.forward_stop")?;
+            let stopped = forwarders.stop(p.id);
+            Ok(json!({ "id": p.id, "stopped": stopped }))
         }
         "cluster.export_pcap" => {
             #[derive(Deserialize)]

@@ -1076,7 +1076,20 @@ impl ClusterRun {
     /// (or boots from virtual time 0 when `from_ns == 0` or no earlier keyframe
     /// exists).
     fn open_cluster_at(&self, home: &Home, from_ns: u64) -> Result<Cluster> {
-        let cfg = config_from_manifest(&self.manifest)?;
+        self.open_cluster_at_with_cutoff(home, from_ns, None)
+    }
+
+    fn open_cluster_at_with_cutoff(
+        &self,
+        home: &Home,
+        from_ns: u64,
+        max_fault_ns: Option<u64>,
+    ) -> Result<Cluster> {
+        let mut cfg = config_from_manifest(&self.manifest)?;
+        if let Some(cutoff) = max_fault_ns {
+            cfg.network.faults.retain(|f| f.at_ns <= cutoff);
+            cfg.network.nemesis = None;
+        }
         if from_ns > 0
             && let Ok(keyframes) = load_cluster_keyframes(&self.dir)
             && let Some(idx) = keyframes.iter().rposition(|ckf| ckf.cluster_ns <= from_ns)
@@ -1478,6 +1491,84 @@ impl ClusterRun {
         }
 
         writer.finish()
+    }
+
+    /// Restores this recorded cluster into a **read-only in-memory fork** at
+    /// `at_ms` (never mutating the recorded run on disk), disarms future
+    /// scheduled faults, binds the requested host TCP listeners, and returns
+    /// `(Cluster, HostTcpBridge, ForwardReady)` ready to pump via
+    /// [`crate::forward::run_forward_loop`].
+    pub fn prepare_forward(
+        &self,
+        home: &Home,
+        at_ms: u64,
+        bind_ip: std::net::IpAddr,
+        specs: &[crate::forward::ForwardSpec],
+    ) -> Result<(
+        Cluster,
+        crate::forward::HostTcpBridge,
+        crate::forward::ForwardReady,
+    )> {
+        let mut targets = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let node_idx = self
+                .manifest
+                .nodes
+                .iter()
+                .position(|n| n.name == spec.node)
+                .with_context(|| {
+                    let names: Vec<&str> = self
+                        .manifest
+                        .nodes
+                        .iter()
+                        .map(|n| n.name.as_str())
+                        .collect();
+                    format!(
+                        "cluster {} has no node {:?} (nodes: {})",
+                        self.manifest.id,
+                        spec.node,
+                        names.join(", ")
+                    )
+                })?;
+            let node = &self.manifest.nodes[node_idx];
+            let guest_ip: Ipv4Addr = node
+                .ip
+                .parse()
+                .with_context(|| format!("parsing guest IP {:?} for node {:?}", node.ip, node.name))?;
+            targets.push(crate::forward::ResolvedForwardTarget {
+                node: node.name.clone(),
+                node_idx,
+                guest_ip: guest_ip.octets(),
+                guest_mac: node.mac,
+                guest_port: spec.guest_port,
+                host_port: spec.host_port,
+            });
+        }
+
+        let at_ns = at_ms.saturating_mul(1_000_000);
+        let mut cluster = self.open_cluster_at_with_cutoff(home, at_ns, Some(at_ns))?;
+        let mut noop = NoopObserver;
+        if at_ns > cluster.cluster_ns() {
+            cluster.run(&mut noop, Some(at_ns), None)?;
+        }
+        cluster.disarm_future_faults();
+
+        // Derive gateway fallback IP (.254 of first guest IP) if control_ip wasn't configured.
+        let fallback_ip = targets
+            .first()
+            .map(|t| [t.guest_ip[0], t.guest_ip[1], t.guest_ip[2], 254])
+            .unwrap_or([10, 0, 0, 254]);
+        cluster.enable_host_bridge(fallback_ip);
+        let ctrl_ip = cluster.control_ip().unwrap_or(fallback_ip);
+
+        let bridge = crate::forward::HostTcpBridge::bind(ctrl_ip, bind_ip, targets)?;
+        let ready = crate::forward::ForwardReady {
+            cluster: self.manifest.id.as_str().to_string(),
+            at_ms: cluster.cluster_ns() / 1_000_000,
+            read_only_fork: true,
+            forwards: bridge.bound_forwards(),
+        };
+        Ok((cluster, bridge, ready))
     }
 
     /// Executes and records a [`PreparedCluster`] into `home`.

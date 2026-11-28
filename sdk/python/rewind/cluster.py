@@ -34,6 +34,133 @@ T = TypeVar("T")
 R = TypeVar("R")
 
 
+def _normalize_forward_spec(
+    item: Union[Tuple[str, int], Tuple[str, int, int], Dict[str, Any]],
+) -> Dict[str, Any]:
+    if isinstance(item, dict):
+        return {
+            "node": str(item["node"]),
+            "guest_port": int(item["guest_port"]),
+            "host_port": int(item.get("host_port", 0)),
+        }
+    if len(item) == 2:
+        node, guest_port = item
+        return {"node": str(node), "guest_port": int(guest_port), "host_port": 0}
+    if len(item) == 3:
+        node, guest_port, host_port = item
+        return {
+            "node": str(node),
+            "guest_port": int(guest_port),
+            "host_port": int(host_port),
+        }
+    raise ValueError(f"invalid forward spec: {item!r}")
+
+
+class ClusterForward:
+    """Async context manager holding an ephemeral read-only fork TCP forwarder."""
+
+    def __init__(
+        self,
+        *,
+        cluster: str,
+        forwards: List[Dict[str, Any]],
+        at_ms: int = 0,
+        bind: str = "127.0.0.1",
+        rewind_bin: Optional[str] = None,
+    ) -> None:
+        self._cluster_ref = cluster
+        self._specs = forwards
+        self._at_ms_req = int(at_ms)
+        self._bind = bind
+        self._rewind_bin = rewind_bin or os.environ.get("REWIND_BIN", "rewind")
+        self._proc: Optional[asyncio.subprocess.Process] = None
+        self.cluster: str = cluster
+        self.at_ms: int = int(at_ms)
+        self.read_only_fork: bool = True
+        self.forwards: List[Dict[str, Any]] = []
+
+    async def __aenter__(self) -> "ClusterForward":
+        args = [
+            self._rewind_bin,
+            "cluster",
+            "forward",
+            self._cluster_ref,
+            "--at-ms",
+            str(self._at_ms_req),
+            "--bind",
+            self._bind,
+            "--json",
+            "--exit-on-stdin-eof",
+        ]
+        for f in self._specs:
+            hp = int(f.get("host_port", 0))
+            spec = f"{f['node']}:{f['guest_port']}" if hp == 0 else f"{f['node']}:{f['guest_port']}={hp}"
+            args.extend(["--forward", spec])
+
+        self._proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        assert self._proc.stdout is not None
+        line = await self._proc.stdout.readline()
+        if not line:
+            err = b""
+            if self._proc.stderr is not None:
+                err = await self._proc.stderr.read()
+            await self._proc.wait()
+            raise ClusterError(
+                f"rewind cluster forward exited before ready: {err.decode('utf-8', 'replace').strip()}"
+            )
+        ready = json.loads(line.decode("utf-8"))
+        self.cluster = ready["cluster"]
+        self.at_ms = int(ready["at_ms"])
+        self.read_only_fork = bool(ready.get("read_only_fork", True))
+        self.forwards = list(ready["forwards"])
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        if self._proc is None:
+            return
+        proc = self._proc
+        self._proc = None
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except asyncio.TimeoutError:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+
+    def _find(self, node: str, guest_port: int) -> Dict[str, Any]:
+        for f in self.forwards:
+            if f["node"] == node and int(f["guest_port"]) == int(guest_port):
+                return f
+        raise KeyError(f"no forward registered for {node}:{guest_port}")
+
+    def port(self, node: str, guest_port: int) -> int:
+        return int(self._find(node, guest_port)["host_port"])
+
+    def addr(self, node: str, guest_port: int) -> Tuple[str, int]:
+        f = self._find(node, guest_port)
+        return (str(f["host"]), int(f["host_port"]))
+
+    def url(self, node: str, guest_port: int, scheme: str = "http") -> str:
+        host, port = self.addr(node, guest_port)
+        return f"{scheme}://{host}:{port}"
+
+
 class Cluster:
     """Async interactive controller for a deterministic multi-node Rewind VM cluster."""
 
@@ -979,6 +1106,66 @@ class Cluster:
         if cluster is not None:
             params["cluster"] = cluster
         return await self._rpc.call("cluster.export_frames", params)
+
+    async def forward_start(
+        self,
+        forwards: Sequence[Union[Tuple[str, int], Tuple[str, int, int], Dict[str, Any]]],
+        *,
+        at_ms: int = 0,
+        cluster: Optional[str] = None,
+        bind: str = "127.0.0.1",
+    ) -> Dict[str, Any]:
+        """Opens a read-only in-memory fork of a recorded cluster at ``at_ms``
+        and forwards one or more host TCP ports to guest services (Chrome CDP,
+        SSH, PostgreSQL, HTTP, etc.).
+
+        Each item in ``forwards`` may be ``(node, guest_port)``,
+        ``(node, guest_port, host_port)``, or
+        ``{"node": ..., "guest_port": ..., "host_port": ...}``.
+        """
+        specs = [_normalize_forward_spec(f) for f in forwards]
+        params: Dict[str, Any] = {
+            "at_ms": int(at_ms),
+            "forwards": specs,
+            "bind": bind,
+        }
+        if cluster is not None:
+            params["cluster"] = cluster
+        return await self._rpc.call("cluster.forward_start", params)
+
+    async def forward_stop(self, forward_id: int) -> Dict[str, Any]:
+        """Stops an active read-only fork port forwarder started by :meth:`forward_start`."""
+        return await self._rpc.call("cluster.forward_stop", {"id": int(forward_id)})
+
+    @classmethod
+    def forward_fork(
+        cls,
+        cluster: str,
+        *,
+        forwards: Sequence[Union[Tuple[str, int], Tuple[str, int, int], Dict[str, Any]]],
+        at_ms: int = 0,
+        bind: str = "127.0.0.1",
+        rewind_bin: Optional[str] = None,
+    ) -> "ClusterForward":
+        """Standalone async context manager that forks a recorded cluster
+        read-only in memory at ``at_ms`` and exposes forwarded host TCP ports.
+
+        Example (Playwright CDP inspection from outside Python)::
+
+            async with Cluster.forward_fork(
+                cluster_id, at_ms=6900, forwards=[("desktop", 9222)]
+            ) as fwd:
+                browser = await playwright.chromium.connect_over_cdp(
+                    fwd.url("desktop", 9222)
+                )
+        """
+        return ClusterForward(
+            cluster=cluster,
+            forwards=[_normalize_forward_spec(f) for f in forwards],
+            at_ms=at_ms,
+            bind=bind,
+            rewind_bin=rewind_bin,
+        )
 
     async def export_pcap(
         self,

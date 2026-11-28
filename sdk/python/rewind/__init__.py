@@ -21,7 +21,7 @@ Example::
 """
 
 from . import guest
-from .cluster import Cluster
+from .cluster import Cluster, ClusterForward
 from .hid import (
     ABS_X,
     ABS_Y,
@@ -48,6 +48,7 @@ from .types import (
 __all__ = [
     "Cluster",
     "ClusterError",
+    "ClusterForward",
     "DeadlockError",
     "Nemesis",
     "NodeHandle",

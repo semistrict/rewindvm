@@ -77,6 +77,52 @@ if [ -z "$CHROME" ]; then
 fi
 echo "CHROME_BIN:$CHROME"
 
+CDP_ARGS=""
+CDP_PROXY_PID=""
+if [ "${REWIND_CDP_PORT:-9222}" != "0" ]; then
+  CDP_LOCAL_PORT=$(( ${REWIND_CDP_PORT:-9222} + 1 ))
+  CDP_ARGS="--remote-debugging-port=${CDP_LOCAL_PORT}"
+  # Chromium 124+ binds CDP strictly on 127.0.0.1; expose a passive TCP relay on
+  # 0.0.0.0:<port> -> 127.0.0.1:<port+1> so `rewind cluster forward` can inspect
+  # CDP from outside host Playwright on any read-only fork with zero idle CPU.
+  python3 - "${REWIND_CDP_PORT:-9222}" "$CDP_LOCAL_PORT" >/dev/null 2>&1 <<'PY' &
+import select, socket, sys, threading
+ext_port, local_port = int(sys.argv[1]), int(sys.argv[2])
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("0.0.0.0", ext_port))
+srv.listen(16)
+def relay(a, b):
+    try:
+        while True:
+            r, _, _ = select.select([a, b], [], [])
+            for src in r:
+                dst = b if src is a else a
+                data = src.recv(65536)
+                if not data:
+                    return
+                dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        for s in (a, b):
+            try:
+                s.close()
+            except OSError:
+                pass
+while True:
+    c, _ = srv.accept()
+    try:
+        u = socket.create_connection(("127.0.0.1", local_port), timeout=5)
+    except OSError:
+        c.close()
+        continue
+    threading.Thread(target=relay, args=(c, u), daemon=True).start()
+PY
+  CDP_PROXY_PID=$!
+fi
+
+# shellcheck disable=SC2086
 "$CHROME" \
   --ozone-platform=wayland \
   --no-sandbox \
@@ -90,6 +136,7 @@ echo "CHROME_BIN:$CHROME"
   --kiosk \
   --window-size=1280,720 \
   --user-data-dir=/tmp/chrome-profile \
+  $CDP_ARGS \
   "http://10.0.0.2:3000/login" >/tmp/chrome.log 2>&1 &
 CHROME_PID=$!
 python3 -c 'import urllib.request; urllib.request.urlopen("http://rewind/signal/chrome_launched")'
@@ -99,5 +146,5 @@ python3 -c 'import urllib.request; urllib.request.urlopen("http://rewind/barrier
 
 grep -E "Adding Rewind Paravirtual|libinput" /tmp/labwc.log || true
 
-kill "$CHROME_PID" "$LABWC_PID" "$SEATD_PID" 2>/dev/null || true
+kill "$CHROME_PID" "$LABWC_PID" "$SEATD_PID" $CDP_PROXY_PID 2>/dev/null || true
 python3 -c 'import urllib.request; urllib.request.urlopen("http://rewind/signal/hid_done")'
