@@ -50,7 +50,7 @@ pub(crate) enum ClusterAction {
     Net(ClusterNetArgs),
     /// Reconstruct a full Ethernet `.pcap` capture (for Wireshark/tshark) by replaying a cluster run.
     Pcap(ClusterPcapArgs),
-    /// Render a deterministic desktop screencast (`.mp4`, `.webm`, `.gif`, `.png`, or `.raw`) from a node's `/dev/fb0` by replaying a cluster run.
+    /// Render a deterministic desktop screencast (`.mp4`, `.webm`, `.gif`, `.png`, `.bmp`, or `.raw`) from a node's `/dev/fb0` by replaying a cluster run.
     Video(ClusterVideoArgs),
     /// Remove recorded cluster runs.
     Remove(ClusterRemoveArgs),

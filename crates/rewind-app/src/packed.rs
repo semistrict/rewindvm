@@ -257,6 +257,48 @@ impl Engine for Answering {
         self.inner
             .check_from(run, step, schedules, seeds, cancel, progress)
     }
+
+    fn cluster_frame(
+        &self,
+        cluster_dir: &Path,
+        node: &str,
+        at_ms: u64,
+        show_input: bool,
+        show_timestamp: bool,
+        cancel: &Cancel,
+    ) -> EngineResult<Vec<u8>> {
+        self.inner.cluster_frame(
+            cluster_dir,
+            node,
+            at_ms,
+            show_input,
+            show_timestamp,
+            cancel,
+        )
+    }
+
+    fn cluster_video(
+        &self,
+        cluster_dir: &Path,
+        node: &str,
+        out_path: &Path,
+        from_ms: Option<u64>,
+        fps: u32,
+        show_input: bool,
+        show_timestamp: bool,
+        cancel: &Cancel,
+    ) -> EngineResult<()> {
+        self.inner.cluster_video(
+            cluster_dir,
+            node,
+            out_path,
+            from_ms,
+            fps,
+            show_input,
+            show_timestamp,
+            cancel,
+        )
+    }
 }
 
 #[cfg(test)]
