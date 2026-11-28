@@ -1,7 +1,7 @@
 """Async Python SDK for Rewind VM multi-node deterministic cluster simulation.
 
 Speaks gRPC (``rewind.cluster.v1.ClusterService``) to ``rewind cluster serve``
-over a Unix domain socket (default) or TCP using ``grpc.aio``.
+over a Unix domain socket (default) or TCP using pure-Python ``grpclib``.
 
 Example::
 

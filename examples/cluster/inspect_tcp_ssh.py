@@ -20,7 +20,7 @@ read-only in-memory fork of a recorded cluster at any virtual timestamp —
      local TCP ports opened!
 
 Run with ``uv``:
-    uv run --with grpcio --with protobuf python3 examples/cluster/inspect_tcp_ssh.py
+    uv run --with grpclib --with protobuf python3 examples/cluster/inspect_tcp_ssh.py
 
 For external CLI tools like real OpenSSH (``sshd`` on port 22 inside a VM),
 use CLI ``-L`` forwarding or ``async with session.local_proxy("node1", 22)``:

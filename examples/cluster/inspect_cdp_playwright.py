@@ -11,7 +11,7 @@ Uses Rewind's gRPC ``ClusterService`` + bidirectional ``Tunnel`` stream:
     which tunnels every connection straight over gRPC ``Tunnel``.
 
 Run with ``uv``:
-    uv run --with grpcio --with protobuf --with playwright python3 examples/cluster/inspect_cdp_playwright.py <cluster_id> --at-ms 5500
+    uv run --with grpclib --with protobuf --with playwright python3 examples/cluster/inspect_cdp_playwright.py <cluster_id> --at-ms 5500
 """
 
 import argparse

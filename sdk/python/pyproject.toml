@@ -9,7 +9,7 @@ description = "Async gRPC cluster SDK, assertions, and test marks for Rewind VM"
 license = { text = "MIT" }
 requires-python = ">=3.9"
 dependencies = [
-    "grpcio>=1.60",
+    "grpclib>=0.4.7",
     "protobuf>=4.25",
 ]
 

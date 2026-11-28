@@ -1,4 +1,5 @@
-"""Async gRPC transport to ``rewind cluster serve`` (HTTP/2 over Unix socket or TCP)."""
+"""Async pure-Python gRPC transport (``grpclib``) to ``rewind cluster serve``
+over a Unix domain socket or TCP."""
 
 from __future__ import annotations
 
@@ -6,20 +7,37 @@ import asyncio
 import json
 import os
 from typing import Any, Awaitable, Callable, Optional, Tuple, TypeVar
+from urllib.parse import urlparse
 
-import grpc
-import grpc.aio
+import grpclib.client
+import grpclib.const
+import grpclib.exceptions
 
-from ._proto import cluster_pb2, cluster_pb2_grpc
+from ._proto import cluster_grpc, cluster_pb2
 from .types import ClusterError
 
 T = TypeVar("T")
 
-_MAX_GRPC_MESSAGE_BYTES = 64 * 1024 * 1024
-_CHANNEL_OPTIONS = [
-    ("grpc.max_receive_message_length", _MAX_GRPC_MESSAGE_BYTES),
-    ("grpc.max_send_message_length", _MAX_GRPC_MESSAGE_BYTES),
-]
+
+def _open_channel(endpoint: str) -> grpclib.client.Channel:
+    """Creates a ``grpclib.client.Channel`` from ``unix:///path`` or ``host:port``."""
+    if endpoint.startswith("unix://"):
+        return grpclib.client.Channel(path=endpoint[len("unix://") :])
+    if endpoint.startswith("unix:"):
+        return grpclib.client.Channel(path=endpoint[len("unix:") :])
+    if endpoint.startswith(("http://", "https://")):
+        parsed = urlparse(endpoint)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        return grpclib.client.Channel(
+            host=host, port=port, ssl=(parsed.scheme == "https")
+        )
+    if endpoint.startswith("["):
+        # IPv6 literal `[::1]:50051`
+        host_part, _, port_part = endpoint[1:].partition("]:")
+        return grpclib.client.Channel(host=host_part, port=int(port_part))
+    host, port_str = endpoint.rsplit(":", 1)
+    return grpclib.client.Channel(host=host, port=int(port_str))
 
 
 class TunnelReader:
@@ -30,8 +48,13 @@ class TunnelReader:
     zero local TCP sockets required.
     """
 
-    def __init__(self, call: grpc.aio.StreamStreamCall) -> None:
-        self._call = call
+    def __init__(
+        self,
+        stream: grpclib.client.Stream[
+            cluster_pb2.TunnelChunk, cluster_pb2.TunnelChunk
+        ],
+    ) -> None:
+        self._stream = stream
         self._buf = bytearray()
         self._eof = False
 
@@ -43,13 +66,19 @@ class TunnelReader:
             return False
         while True:
             try:
-                chunk = await self._call.read()
-            except grpc.aio.AioRpcError as err:
+                chunk = await self._stream.recv_message()
+            except grpclib.exceptions.GRPCError as err:
                 self._eof = True
-                if err.code() in (grpc.StatusCode.CANCELLED, grpc.StatusCode.OK):
+                if err.status in (
+                    grpclib.const.Status.CANCELLED,
+                    grpclib.const.Status.OK,
+                ):
                     return False
-                raise ClusterError(err.details() or str(err)) from err
-            if chunk is grpc.aio.EOF:
+                raise ClusterError(err.message or str(err)) from err
+            except grpclib.exceptions.StreamTerminatedError:
+                self._eof = True
+                return False
+            if chunk is None:
                 self._eof = True
                 return False
             if chunk.data:
@@ -128,14 +157,15 @@ class TunnelWriter:
 
     def __init__(
         self,
-        call: grpc.aio.StreamStreamCall,
-        queue: "asyncio.Queue[Optional[cluster_pb2.TunnelChunk]]",
+        stream: grpclib.client.Stream[
+            cluster_pb2.TunnelChunk, cluster_pb2.TunnelChunk
+        ],
     ) -> None:
-        self._call = call
-        self._queue = queue
+        self._stream = stream
         self._pending = bytearray()
         self._eof_sent = False
         self._closing = False
+        self._exited = False
 
     def is_closing(self) -> bool:
         return self._closing
@@ -157,40 +187,68 @@ class TunnelWriter:
         if self._pending:
             payload = bytes(self._pending)
             self._pending.clear()
-            await self._queue.put(cluster_pb2.TunnelChunk(data=payload))
+            try:
+                await self._stream.send_message(
+                    cluster_pb2.TunnelChunk(data=payload)
+                )
+            except (
+                grpclib.exceptions.GRPCError,
+                grpclib.exceptions.StreamTerminatedError,
+            ) as err:
+                raise ClusterError(str(err)) from err
 
     def write_eof(self) -> None:
-        if not self._eof_sent:
-            self._eof_sent = True
-            if self._pending:
-                payload = bytes(self._pending)
-                self._pending.clear()
-                self._queue.put_nowait(cluster_pb2.TunnelChunk(data=payload))
-            self._queue.put_nowait(cluster_pb2.TunnelChunk(eof=True))
-            self._queue.put_nowait(None)
+        self._eof_sent = True
 
     async def _flush_eof(self) -> None:
-        await self.drain()
+        try:
+            await self.drain()
+        except Exception:
+            pass
         if not self._eof_sent:
             self._eof_sent = True
-            await self._queue.put(cluster_pb2.TunnelChunk(eof=True))
-            await self._queue.put(None)
+        try:
+            await self._stream.send_message(
+                cluster_pb2.TunnelChunk(eof=True), end=True
+            )
+        except Exception:
+            try:
+                await self._stream.end()
+            except Exception:
+                pass
 
     def close(self) -> None:
         self._closing = True
-        self.write_eof()
+        self._eof_sent = True
 
     async def wait_closed(self) -> None:
-        self.close()
-        await asyncio.sleep(0)
-        try:
-            self._call.cancel()
-        except Exception:
-            pass
+        self._closing = True
+        if not self._exited:
+            self._exited = True
+            try:
+                if self._pending:
+                    payload = bytes(self._pending)
+                    self._pending.clear()
+                    await self._stream.send_message(
+                        cluster_pb2.TunnelChunk(data=payload)
+                    )
+                await self._stream.send_message(
+                    cluster_pb2.TunnelChunk(eof=True), end=True
+                )
+            except Exception:
+                pass
+            try:
+                await self._stream.cancel()
+            except Exception:
+                pass
+            try:
+                await self._stream.__aexit__(None, None, None)
+            except Exception:
+                pass
 
 
 class AsyncGrpcClient:
-    """Manages an async gRPC connection to ``rewind cluster serve``."""
+    """Manages an async pure-Python ``grpclib`` connection to ``rewind cluster serve``."""
 
     def __init__(
         self,
@@ -215,8 +273,8 @@ class AsyncGrpcClient:
         self._clock = clock
         self._cpu = cpu
         self._proc: Optional[asyncio.subprocess.Process] = None
-        self._channel: Optional[grpc.aio.Channel] = None
-        self._stub: Optional[cluster_pb2_grpc.ClusterServiceStub] = None
+        self._channel: Optional[grpclib.client.Channel] = None
+        self._stub: Optional[cluster_grpc.ClusterServiceStub] = None
         self._connect_lock: Optional[asyncio.Lock] = None
         self.endpoint: Optional[str] = self._target
 
@@ -224,7 +282,7 @@ class AsyncGrpcClient:
     def connected(self) -> bool:
         return self._stub is not None
 
-    async def connect(self) -> cluster_pb2_grpc.ClusterServiceStub:
+    async def connect(self) -> cluster_grpc.ClusterServiceStub:
         if self._stub is not None:
             return self._stub
         if self._connect_lock is None:
@@ -260,47 +318,50 @@ class AsyncGrpcClient:
                 ready = json.loads(raw.decode("utf-8"))
                 endpoint = str(ready["endpoint"])
             self.endpoint = endpoint
-            options = list(_CHANNEL_OPTIONS)
-            if endpoint.startswith("unix:"):
-                options.append(("grpc.default_authority", "localhost"))
-            self._channel = grpc.aio.insecure_channel(endpoint, options=options)
-            self._stub = cluster_pb2_grpc.ClusterServiceStub(self._channel)
+            self._channel = _open_channel(endpoint)
+            self._stub = cluster_grpc.ClusterServiceStub(self._channel)
             return self._stub
 
     async def invoke(
-        self, fn: Callable[[cluster_pb2_grpc.ClusterServiceStub], Awaitable[T]]
+        self, fn: Callable[[cluster_grpc.ClusterServiceStub], Awaitable[T]]
     ) -> T:
         stub = await self.connect()
         try:
             return await fn(stub)
-        except grpc.aio.AioRpcError as err:
-            raise ClusterError(err.details() or str(err)) from err
+        except grpclib.exceptions.GRPCError as err:
+            raise ClusterError(err.message or str(err)) from err
+        except grpclib.exceptions.StreamTerminatedError as err:
+            raise ClusterError(str(err)) from err
 
     async def open_tunnel(
         self, inspection_id: int, node: str, guest_port: int
     ) -> Tuple[TunnelReader, TunnelWriter]:
         """Opens a zero-port bidirectional gRPC ``Tunnel`` stream to ``node:guest_port``."""
         stub = await self.connect()
-        queue: asyncio.Queue[Optional[cluster_pb2.TunnelChunk]] = asyncio.Queue()
-        queue.put_nowait(
-            cluster_pb2.TunnelChunk(
-                open=cluster_pb2.TunnelOpen(
-                    inspection_id=int(inspection_id),
-                    node=str(node),
-                    guest_port=int(guest_port),
+        stream = stub.Tunnel.open()
+        await stream.__aenter__()
+        try:
+            await stream.send_message(
+                cluster_pb2.TunnelChunk(
+                    open=cluster_pb2.TunnelOpen(
+                        inspection_id=int(inspection_id),
+                        node=str(node),
+                        guest_port=int(guest_port),
+                    )
                 )
             )
-        )
-
-        async def _req_iter() -> Any:
-            while True:
-                item = await queue.get()
-                if item is None:
-                    break
-                yield item
-
-        call = stub.Tunnel(_req_iter())
-        return TunnelReader(call), TunnelWriter(call, queue)
+        except (
+            grpclib.exceptions.GRPCError,
+            grpclib.exceptions.StreamTerminatedError,
+        ) as err:
+            try:
+                await stream.__aexit__(None, None, None)
+            except Exception:
+                pass
+            raise ClusterError(
+                getattr(err, "message", None) or str(err)
+            ) from err
+        return TunnelReader(stream), TunnelWriter(stream)
 
     async def close(self) -> None:
         try:
@@ -315,7 +376,7 @@ class AsyncGrpcClient:
         finally:
             if self._channel is not None:
                 try:
-                    await self._channel.close()
+                    self._channel.close()
                 except Exception:
                     pass
                 self._channel = None
