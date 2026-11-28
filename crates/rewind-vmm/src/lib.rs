@@ -322,13 +322,6 @@ impl DirtyLog {
     }
 }
 
-/// Where boot's writes go: the machine's RAM, or memory of their own.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BootInto {
-    Ram,
-    Scratch,
-}
-
 /// Whether a step adds the per-exit quantum: an exit does, a step the
 /// monitor forced at the timer's branch count does not.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -664,9 +657,13 @@ impl Machine {
         // MMIO hole too when the RAM goes above it (`ram_span`). The guest
         // never touches the hole, so it costs no host memory.
         let ram = Mapping::anonymous(ram_span(config.mem_bytes) as usize)?;
-        // Huge pages make restores faster where the host has them; RAM
-        // works the same without, so a refusal is no error.
-        let _advice = ram.prefer_huge_pages();
+        // Huge pages speed up `DirtyLog::Off` runs where KVM maps RAM in 2 MiB
+        // pages. Under `DirtyLog::On`, KVM splits RAM to 4 KiB anyway, while
+        // `MADV_HUGEPAGE` under Linux's default `defrag=madvise` forces
+        // synchronous direct memory compaction on anonymous faults.
+        if dirty_log == DirtyLog::Off {
+            let _advice = ram.prefer_huge_pages();
+        }
         for (slot, (start, len)) in ram_slots(ram.len()) {
             // SAFETY: the mapping outlives the VM (both live in Machine, and
             // the VM is dropped first), nothing else maps this range, and
@@ -806,7 +803,8 @@ impl Machine {
     /// `DirtyLog::Off`; see [`DirtyLog`].
     pub fn boot(config: &Config, dirty_log: DirtyLog) -> Result<Machine> {
         let mut m = Self::create(config, dirty_log)?;
-        let entry = m.write_boot(BootInto::Ram)?;
+        let entry = m.write_boot_ram()?;
+        m.checkpoints.boot_written = Some(m.dev.ram.clone_written_bitmap());
 
         cpu::setup_msrs(&m.vcpu)?;
         cpu::setup_sregs(&m.vcpu)?;
@@ -816,13 +814,10 @@ impl Machine {
         Ok(m)
     }
 
-    /// Writes what boot puts in memory, the kernel, its command line and
-    /// page tables, into the machine's RAM, or into memory of its own that
-    /// a rewind reads the boot's pages from, which it returns. Returns the
-    /// kernel's entry point.
-    pub(crate) fn write_boot(&mut self, into: BootInto) -> Result<u64> {
-        let kernel = std::fs::read(&self.config.kernel)
-            .with_context(|| format!("reading {}", self.config.kernel.display()))?;
+    /// Writes what boot puts in memory (the kernel, initrd, command line, and
+    /// page tables) into guest RAM and returns the kernel's entry point.
+    fn write_boot_ram(&mut self) -> Result<u64> {
+        let kernel = memory::read_file_cached(&self.config.kernel)?;
         let spec = boot::BootSpec {
             kernel: &kernel,
             initrd: &self.config.initrd,
@@ -832,20 +827,28 @@ impl Machine {
             extras_len: self.extras.as_ref().map_or(0, |e| e.len() as u64),
             fb: self.config.fb,
         };
-        let write = |ram: &mut Mapping| -> Result<u64> {
-            let entry = boot::load(ram, &spec)?;
-            boot::write_tables(ram)?;
-            Ok(entry)
+        let entry = boot::load_into(&mut self.dev.ram, &spec)?;
+        boot::write_tables_into(&mut self.dev.ram)?;
+        Ok(entry)
+    }
+
+    /// Reconstructs a single `PAGE_SIZE` origin page as boot wrote it, without
+    /// allocating a full-RAM scratch copy.
+    pub(crate) fn read_boot_page(&self, page: u32, out: &mut [u8; PAGE_SIZE]) -> Result<()> {
+        let kernel = memory::read_file_cached(&self.config.kernel)?;
+        let spec = boot::BootSpec {
+            kernel: &kernel,
+            initrd: &self.config.initrd,
+            cmdline: &self.config.cmdline,
+            seed: self.config.seed,
+            pmem_len: self.pmem.as_ref().map_or(0, |p| p.len() as u64),
+            extras_len: self.extras.as_ref().map_or(0, |e| e.len() as u64),
+            fb: self.config.fb,
         };
-        match into {
-            BootInto::Ram => write(&mut self.dev.ram),
-            BootInto::Scratch => {
-                let mut ram = Mapping::anonymous(self.dev.ram.len())?;
-                let entry = write(&mut ram)?;
-                self.checkpoints.booted = Some(ram);
-                Ok(entry)
-            }
-        }
+        let mut target = memory::SinglePageTarget::new(self.dev.ram.len(), page, out);
+        boot::load_into(&mut target, &spec)?;
+        boot::write_tables_into(&mut target)?;
+        Ok(())
     }
 
     /// Reads and clears KVM's dirty log for guest RAM.

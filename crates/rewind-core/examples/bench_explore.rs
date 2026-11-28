@@ -238,6 +238,7 @@ fn main() -> Result<()> {
             _ => {}
         }
     }
+    let warm_only = args.iter().any(|a| a == "--warm-only");
     let guest = resolve_guest()?;
     let tmp_dir = std::env::temp_dir().join(format!("rewind-bench-explore-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -257,6 +258,14 @@ fn main() -> Result<()> {
         allowed
     );
 
+    let mut counts: Vec<usize> = vec![1, 2, 4, 8, ncpus]
+        .into_iter()
+        .filter(|&w| w <= ncpus)
+        .collect();
+    counts.sort_unstable();
+    counts.dedup();
+
+    if !warm_only {
     // 1. Boot-only vs. workload wall time
     let boot_spec = make_spec(
         "boot-only-2n",
@@ -441,12 +450,6 @@ fn main() -> Result<()> {
     // 4. Scaling benchmark: old record+prepare+parallel=true vs new inmem+template+parallel=false
     let trials = (ncpus * 2).max(16);
     println!("\n[4] Parallel scaling on work-2n ({trials} trials per point):");
-    let mut counts: Vec<usize> = vec![1, 2, 4, 8, ncpus]
-        .into_iter()
-        .filter(|&w| w <= ncpus)
-        .collect();
-    counts.sort_unstable();
-    counts.dedup();
 
     let (base_dur, _) = bench_parallel_inmem(&work_tpl, trials, 1, false, true)?;
     let base_rate = trials as f64 / base_dur.as_secs_f64();
@@ -487,6 +490,7 @@ fn main() -> Result<()> {
         old_rate,
         old_rate / base_rate
     );
+    }
 
     // 6. Step 2: In-RAM Cluster::checkpoint() / Cluster::rewind() proof & latency
     println!("\n[6] In-RAM Cluster::checkpoint / rewind proof & latency (work-2n + guest RNG reseed):");
@@ -546,7 +550,9 @@ fn main() -> Result<()> {
 
     let (r1_ms, p1, hash_same_1) = run_and_hash(&mut warm_c, None)?;
     // Verify rewind restores full guest physical RAM bit-for-bit!
-    let _ = warm_c.rewind(cp)?;
+    let t_first_real_rw = Instant::now();
+    let first_real_st = warm_c.rewind(cp)?;
+    let first_real_rw_ms = t_first_real_rw.elapsed().as_secs_f64() * 1000.0;
     let ram_after_1 = warm_c.ram_hashes()?;
     assert_eq!(ram_before, ram_after_1, "full RAM hash mismatch after rewind!");
 
@@ -580,8 +586,8 @@ fn main() -> Result<()> {
         ..BranchConfig::default()
     };
     let (rb1_ms, pb1, hash_b1_a) = run_and_hash(&mut warm_c, Some(&b1))?;
-    let (_, _, hash_b2) = run_and_hash(&mut warm_c, Some(&b2))?;
-    let (_, _, hash_b1_b) = run_and_hash(&mut warm_c, Some(&b1))?;
+    let (rb2_ms, pb2, hash_b2) = run_and_hash(&mut warm_c, Some(&b2))?;
+    let (rb3_ms, pb3, hash_b1_b) = run_and_hash(&mut warm_c, Some(&b1))?;
     assert_ne!(
         hash_b1_a, hash_b2,
         "different branch seeds must diverge guest RNG / trace!"
@@ -594,12 +600,12 @@ fn main() -> Result<()> {
         "    PASS: full-RAM bit-exact after rewind & crash+rewind; trace bit-exact; guest RNG reseed diverges & replays identically"
     );
     println!(
-        "    rewind latency: {:.2} ms ({p1}p), {:.2} ms ({p2}p), branch={:.2} ms ({pb1}p), after-crash={crash_rw_ms:.2} ms ({}p)",
-        r1_ms, r2_ms, rb1_ms, crash_st.pages_rewritten
+        "    rewind latency: first_real={first_real_rw_ms:.2} ms ({}p), rb1={rb1_ms:.2} ms ({pb1}p), rb2={rb2_ms:.2} ms ({pb2}p), rb3={rb3_ms:.2} ms ({pb3}p), empty={r1_ms:.2}/{r2_ms:.2} ms ({p1}/{p2}p), after-crash={crash_rw_ms:.2} ms ({}p)",
+        first_real_st.pages_rewritten, crash_st.pages_rewritten
     );
 
-    // 7. Multi-process warm ExplorePool scaling (64 branches per point)
-    let warm_trials = (ncpus * 8).max(32);
+    // 7. Multi-process warm ExplorePool scaling (first-wave vs steady-state)
+    let warm_trials = (ncpus * 16).max(64);
     let branches: Vec<BranchConfig> = (0..warm_trials as u64)
         .map(|i| BranchConfig {
             seed: i + 1,
@@ -614,6 +620,16 @@ fn main() -> Result<()> {
     for &w in &counts {
         let mut pool = ExplorePool::spawn(&pool_cfg, 40_000_000, w)?;
         let boot_ms = pool.avg_boot_ms();
+        // Wave 1 (cold first rewind per worker — triggers lazy origin scratch if needed)
+        let t_w1 = Instant::now();
+        let w1 = pool.run_branches(&branches[..w], None, None, |_| {})?;
+        let w1_dur = t_w1.elapsed();
+        let w1_rw_ms = w1.iter().map(|o| o.rewind_us).sum::<u64>() as f64
+            / w1.len().max(1) as f64
+            / 1000.0;
+        let w1_run_ms = w1.iter().map(|o| o.wall_ms).sum::<u64>() as f64 / w1.len().max(1) as f64;
+
+        // Wave 2 (steady-state warm branches)
         let t_run = Instant::now();
         let outcomes = pool.run_branches(&branches, None, None, |_| {})?;
         let dur = t_run.elapsed();
@@ -622,16 +638,24 @@ fn main() -> Result<()> {
             pool_base_rate = rate;
         }
         let ok = outcomes.iter().filter(|o| o.passed).count();
-        let avg_rw_ms = outcomes.iter().map(|o| o.rewind_us).sum::<u64>() as f64
-            / outcomes.len().max(1) as f64
-            / 1000.0;
+        let mut rw_us: Vec<u64> = outcomes.iter().map(|o| o.rewind_us).collect();
+        rw_us.sort_unstable();
+        let p50_rw_ms = rw_us[rw_us.len() / 2] as f64 / 1000.0;
+        let max_rw_ms = *rw_us.last().unwrap_or(&0) as f64 / 1000.0;
+        let avg_rw_ms = rw_us.iter().sum::<u64>() as f64 / rw_us.len().max(1) as f64 / 1000.0;
+        let avg_run_ms = outcomes.iter().map(|o| o.wall_ms).sum::<u64>() as f64
+            / outcomes.len().max(1) as f64;
+        let avg_pages = outcomes.iter().map(|o| o.pages_rewritten).sum::<usize>() as f64
+            / outcomes.len().max(1) as f64;
+        let avg_step = outcomes.iter().map(|o| o.cluster_step).sum::<u64>() as f64
+            / outcomes.len().max(1) as f64;
         println!(
-            "    WARM POOL (multi-proc, pinned) j={:>2}: {:>6.2}s  ({:>6.1} branches/s, {:.2}x vs j=1, {:.2}x vs 1-core cold, avg_rewind={avg_rw_ms:.2}ms, boot={boot_ms:.0}ms, ok={ok}/{warm_trials})",
+            "    WARM POOL j={:>2}: {:>5.2}s ({:>6.1} br/s, {:.2}x) | rw avg={avg_rw_ms:.2}ms p50={p50_rw_ms:.2}ms max={max_rw_ms:.2}ms ({avg_pages:.0}p) | run={avg_run_ms:.2}ms (step={avg_step:.0}) | wave1={:.0}ms (rw={w1_rw_ms:.1}ms, run={w1_run_ms:.1}ms) | boot={boot_ms:.0}ms ok={ok}/{warm_trials}",
             w,
             dur.as_secs_f64(),
             rate,
             rate / pool_base_rate,
-            rate / base_rate
+            w1_dur.as_secs_f64() * 1000.0,
         );
     }
 
