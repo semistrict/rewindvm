@@ -14,8 +14,10 @@ use rewind_core::cluster::{
     parse_spec_file, prepare_cluster,
 };
 use rewind_core::cluster_grpc::{GrpcBind, ServeDefaults, serve_grpc};
+use rewind_core::explore::{ExploreSpecOptions, explore_cluster_spec};
 use rewind_core::{Guest, Home, Keyframes};
 use rewind_trace::cluster::ClusterVerdict;
+use rewind_vmm::disk::DiskFaultConfig;
 use rewind_vmm::net::NetEvent;
 use rewind_vmm::{ClockSource, CpuModel};
 
@@ -36,6 +38,8 @@ pub(crate) enum ClusterAction {
     Serve(ClusterServeArgs),
     /// Explore schedules, seeds, and nemesis faults by running a test script in parallel.
     Check(ClusterCheckArgs),
+    /// Explore a cluster spec at high throughput via warm multi-process in-RAM rewind (flat or multiverse tree mode).
+    Explore(ClusterExploreArgs),
     /// Boot and run a cluster from a JSON spec file.
     Run(ClusterRunArgs),
     /// Replay a recorded cluster run standalone and verify every node and network event matches.
@@ -187,6 +191,96 @@ pub(crate) struct ClusterCheckArgs {
     /// Command to run for each trial (e.g. `-- python3 examples/cluster/fragile_rpc.py`).
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub(crate) command: Vec<String>,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct ClusterExploreArgs {
+    /// Path to a JSON cluster spec file.
+    pub(crate) spec: PathBuf,
+    /// Total number of warm branches to evaluate.
+    #[arg(long, default_value_t = 32)]
+    pub(crate) branches: usize,
+    /// Virtual-time root checkpoint before branching (ms).
+    #[arg(long = "warm-ms", default_value_t = 50)]
+    pub(crate) warm_ms: u64,
+    /// Intermediate virtual-time checkpoint depths (ms) for multiverse tree exploration (repeatable).
+    #[arg(long = "depth-ms", value_name = "MS")]
+    pub(crate) depth_ms: Vec<u64>,
+    /// Child branches spawned per frontier checkpoint in multiverse mode.
+    #[arg(long = "branch-factor", default_value_t = 4)]
+    pub(crate) branch_factor: usize,
+    /// Maximum state-hash-distinct frontier nodes kept per depth in multiverse mode.
+    #[arg(long, default_value_t = 4)]
+    pub(crate) frontier: usize,
+    /// Base RNG seed for deterministic branch generation.
+    #[arg(long, default_value_t = 0)]
+    pub(crate) seed: u64,
+    /// Number of parallel warm OS worker processes (defaults to host CPU count).
+    #[arg(long, short)]
+    pub(crate) jobs: Option<usize>,
+    /// Enable schedule-driven nemesis across branches.
+    #[arg(long)]
+    pub(crate) nemesis: bool,
+    /// Enable deterministic `http://rewind/buggify/<name>` across branches.
+    #[arg(long)]
+    pub(crate) buggify: bool,
+    /// Override branch network jitter in milliseconds.
+    #[arg(long = "jitter-ms")]
+    pub(crate) jitter_ms: Option<u64>,
+    /// Override branch network jitter in microseconds.
+    #[arg(long = "jitter-us")]
+    pub(crate) jitter_us: Option<u64>,
+    /// Deterministic disk read latency in microseconds.
+    #[arg(long = "disk-read-latency-us", default_value_t = 0)]
+    pub(crate) disk_read_latency_us: u64,
+    /// Deterministic disk write latency in microseconds.
+    #[arg(long = "disk-write-latency-us", default_value_t = 0)]
+    pub(crate) disk_write_latency_us: u64,
+    /// Deterministic disk flush latency in microseconds.
+    #[arg(long = "disk-flush-latency-us", default_value_t = 0)]
+    pub(crate) disk_flush_latency_us: u64,
+    /// Deterministic disk I/O jitter in microseconds.
+    #[arg(long = "disk-jitter-us", default_value_t = 0)]
+    pub(crate) disk_jitter_us: u64,
+    /// Probability (ppm) that an unflushed dirty disk sector survives crash (out-of-order partial flush).
+    #[arg(long = "disk-partial-flush-ppm", default_value_t = 0)]
+    pub(crate) disk_partial_flush_ppm: u32,
+    /// Probability (ppm) that a crash-flushed disk sector is torn mid-sector.
+    #[arg(long = "disk-torn-write-ppm", default_value_t = 0)]
+    pub(crate) disk_torn_write_ppm: u32,
+    /// Probability (ppm) that a disk read/write/flush returns `EIO`.
+    #[arg(long = "disk-io-error-ppm", default_value_t = 0)]
+    pub(crate) disk_io_error_ppm: u32,
+    /// Evaluate all branches instead of stopping at the first failure.
+    #[arg(long)]
+    pub(crate) all: bool,
+    /// Re-record the first failing branch with full keyframes for replay/inspection.
+    #[arg(long = "record-failure")]
+    pub(crate) record_failure: bool,
+    /// Per-branch host wall-clock timeout in seconds.
+    #[arg(long)]
+    pub(crate) timeout: Option<u64>,
+    /// Boot wall clock in seconds since Unix epoch.
+    #[arg(long)]
+    pub(crate) epoch: Option<u64>,
+    /// CPU model shown to every node (`v3`, `v3-compat`, or `host`).
+    #[arg(long, value_enum)]
+    pub(crate) cpu: Option<CpuArg>,
+    /// Virtual clock source (`exits` or `branches`).
+    #[arg(long, value_enum)]
+    pub(crate) clock: Option<ClockArg>,
+    /// Override per-node RAM in MiB.
+    #[arg(long)]
+    pub(crate) mem: Option<u64>,
+    /// Override virtual core count reported to each node.
+    #[arg(long)]
+    pub(crate) cores: Option<u32>,
+    /// Override maximum cluster virtual time in milliseconds.
+    #[arg(long = "max-virtual-ms")]
+    pub(crate) max_virtual_ms: Option<u64>,
+    /// Print the exploration report as JSON on stdout.
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 #[derive(clap::Args)]
@@ -358,6 +452,7 @@ impl ClusterArgs {
             ClusterAction::Serve(_)
                 | ClusterAction::Run(_)
                 | ClusterAction::Check(_)
+                | ClusterAction::Explore(_)
                 | ClusterAction::Replay(_)
                 | ClusterAction::Fork(_)
                 | ClusterAction::Pcap(_)
@@ -372,6 +467,7 @@ pub(crate) fn dispatch(home: &Home, args: ClusterArgs) -> Result<ExitCode> {
     match args.action {
         ClusterAction::Serve(a) => cmd_serve(home, a),
         ClusterAction::Check(a) => cmd_check(home, a),
+        ClusterAction::Explore(a) => cmd_explore(home, a),
         ClusterAction::Run(a) => cmd_run(home, a),
         ClusterAction::Replay(a) => cmd_replay(home, a),
         ClusterAction::Fork(a) => cmd_fork(home, a),
@@ -914,6 +1010,145 @@ fn build_options(
         wall_timeout: common.timeout.map(Duration::from_secs),
         parent: None,
     })
+}
+
+fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
+    rewind_vmm::kvm::open()?;
+    let guest = Guest::from_env()?;
+    let spec_file = parse_spec_file(&args.spec)?;
+    let spec_dir = args
+        .spec
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let spec_source = std::fs::read_to_string(&args.spec)
+        .with_context(|| format!("reading {}", args.spec.display()))?;
+
+    let default_jobs = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    let jobs = args.jobs.unwrap_or(default_jobs).max(1);
+    let jitter_ns = args
+        .jitter_us
+        .map(|u| u.saturating_mul(1_000))
+        .or_else(|| args.jitter_ms.map(|m| m.saturating_mul(1_000_000)));
+
+    let disk_cfg = DiskFaultConfig {
+        seed: args.seed,
+        read_latency_us: args.disk_read_latency_us,
+        write_latency_us: args.disk_write_latency_us,
+        flush_latency_us: args.disk_flush_latency_us,
+        jitter_us: args.disk_jitter_us,
+        partial_flush_on_crash_ppm: args.disk_partial_flush_ppm,
+        torn_write_on_crash_ppm: args.disk_torn_write_ppm,
+        io_error_ppm: args.disk_io_error_ppm,
+    };
+    let disk_faults = disk_cfg.is_active().then_some(disk_cfg);
+
+    let opts = ExploreSpecOptions {
+        warm_ms: args.warm_ms,
+        branches: args.branches.max(1),
+        depth_ms: args.depth_ms.clone(),
+        branch_factor: args.branch_factor.max(1),
+        frontier: args.frontier.max(1),
+        seed: args.seed,
+        jobs,
+        epoch: args.epoch,
+        cpu: resolve_cpu(args.cpu)?,
+        clock: resolve_clock(home, &guest, args.clock)?,
+        mem_mib_override: args.mem,
+        cores_override: args.cores,
+        max_virtual_ms_override: args.max_virtual_ms,
+        nemesis_enabled: args.nemesis,
+        buggify_enabled: args.buggify,
+        jitter_ns,
+        link_overrides: Vec::new(),
+        disk_faults,
+        run_all: args.all,
+        record_failure: args.record_failure,
+        wall_timeout: args.timeout.map(Duration::from_secs),
+    };
+
+    let print_progress = !args.json;
+    let report = explore_cluster_spec(
+        home,
+        &guest,
+        &spec_file,
+        &spec_dir,
+        &spec_source,
+        &opts,
+        |o| {
+            if print_progress && !o.passed {
+                let reason = o
+                    .failure_reasons
+                    .first()
+                    .map_or("failed", String::as_str);
+                eprintln!(
+                    "  FAIL seed={} schedule={} depth={} at {:.1}ms: {}",
+                    o.seed,
+                    o.schedule,
+                    o.depth,
+                    o.cluster_ns as f64 / 1_000_000.0,
+                    reason
+                );
+            }
+        },
+    )?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "cluster explore {} ({} mode, {} workers, warm {}ms, avg boot {:.0}ms):",
+            report.name, report.mode, report.workers, report.warm_ms, report.boot_ms
+        );
+        println!(
+            "  {} branches in {}ms ({:.1} br/s, avg rewind {:.2}ms): {} passed, {} failed",
+            report.total_branches,
+            report.elapsed_ms,
+            report.branches_per_sec,
+            report.avg_rewind_ms,
+            report.passed,
+            report.failed
+        );
+        if report.tree_depth > 0 {
+            println!(
+                "  multiverse: depth={}, unique_states={}, frontier_checkpoints={}",
+                report.tree_depth, report.unique_states, report.frontier_checkpoints
+            );
+        }
+        if let Some(ref fail) = report.first_failure {
+            let reason = fail
+                .failure_reasons
+                .first()
+                .map_or("failed", String::as_str);
+            println!(
+                "  first failure: seed={} schedule={} depth={} ({:.1}ms): {}",
+                fail.seed,
+                fail.schedule,
+                fail.depth,
+                fail.cluster_ns as f64 / 1_000_000.0,
+                reason
+            );
+            if !fail.lineage.is_empty() {
+                let path: Vec<String> = fail
+                    .lineage
+                    .iter()
+                    .map(|s| format!("({}:{})", s.seed, s.schedule))
+                    .collect();
+                println!("  lineage: {}", path.join(" -> "));
+            }
+        }
+        if let Some(ref id) = report.recorded_run_id {
+            println!("  recorded failing run: cluster {id}");
+        }
+    }
+
+    if report.failed > 0 {
+        return Ok(ExitCode::from(exit::DIFFERS));
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {

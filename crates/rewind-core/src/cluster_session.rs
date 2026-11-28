@@ -28,9 +28,11 @@ use rewind_trace::verdict::Verdict;
 use rewind_trace::{Event, EventKind, Trace, TraceWriter};
 use rewind_vmm::DirtyLog;
 use rewind_vmm::cluster::{
-    Cluster, ClusterKeyframe, ClusterObserver, ClusterStop, NodeEncoders, QuiescentState,
+    BranchConfig, Cluster, ClusterCheckpointId, ClusterKeyframe, ClusterObserver, ClusterStop,
+    NodeEncoders, QuiescentState,
 };
 use rewind_vmm::control::ControlSignal;
+use rewind_vmm::disk::DiskFaultConfig;
 use rewind_vmm::net::{
     ClogMode, FaultKind, HidEvent, NetEvent, NetLogWriter, NetStats, NetSwitchConfig,
     ScheduledFault,
@@ -495,6 +497,27 @@ struct SessionSnapshot {
     cluster_step: u64,
 }
 
+/// Fast in-RAM whole-cluster checkpoint for sub-millisecond in-place
+/// rewinding and branch reseeding without touching the on-disk page store.
+#[derive(Clone, Debug)]
+struct SessionCheckpoint {
+    id: ClusterCheckpointId,
+    node_encoders: Vec<NodeEncoders>,
+    keyframes_len: usize,
+    node_kf_parents: Vec<Option<u64>>,
+    node_kf_boots: Vec<u32>,
+    next_kf_ns: u64,
+    recorded_faults: Vec<ScheduledFault>,
+    node_records_lens: Vec<usize>,
+    net_events_len: usize,
+    statuses: Vec<Option<i32>>,
+    buffers: Vec<NodeBuffers>,
+    signals: Vec<ControlSignal>,
+    consumed_signals: BTreeSet<u64>,
+    cluster_ns: u64,
+    cluster_step: u64,
+}
+
 const SAVED_SNAP_MAGIC: &[u8; 8] = b"rwcsnap\0";
 const SAVED_SNAP_VERSION: u32 = 3;
 
@@ -718,6 +741,8 @@ pub struct ClusterSession {
     next_kf_ns: u64,
     snapshots: HashMap<String, SessionSnapshot>,
     next_snap_id: u64,
+    checkpoints: HashMap<String, SessionCheckpoint>,
+    next_cp_id: u64,
     last_stop: ClusterStop,
     finished: bool,
 }
@@ -787,6 +812,8 @@ impl ClusterSession {
             next_kf_ns: CLUSTER_KEYFRAME_INTERVAL_NS,
             snapshots: HashMap::new(),
             next_snap_id: 1,
+            checkpoints: HashMap::new(),
+            next_cp_id: 1,
             last_stop: ClusterStop::Paused,
             finished: false,
         })
@@ -869,6 +896,8 @@ impl ClusterSession {
             next_kf_ns: saved.next_kf_ns,
             snapshots: HashMap::new(),
             next_snap_id: 1,
+            checkpoints: HashMap::new(),
+            next_cp_id: 1,
             last_stop: ClusterStop::Paused,
             finished: false,
         })
@@ -1451,6 +1480,14 @@ impl ClusterSession {
     pub fn disk_stats(&self, node: &str) -> Result<Option<rewind_vmm::disk::DiskStats>> {
         let idx = self.node_index(node)?;
         self.cluster.node_disk_stats(idx)
+    }
+
+    /// Configures deterministic disk fault injection (I/O latency/jitter,
+    /// deterministic `EIO` errors, partial-flush drops on crash, and mid-sector
+    /// torn writes on crash) on `node`'s paravirtual disk (`/dev/rwd0`).
+    pub fn set_disk_faults(&mut self, node: &str, faults: DiskFaultConfig) -> Result<()> {
+        let idx = self.node_index(node)?;
+        self.cluster.set_disk_faults(idx, faults)
     }
 
     /// Delays (clogs) all packets on `from -> to` (and optionally `to -> from`)
@@ -2067,6 +2104,71 @@ impl ClusterSession {
         self.next_kf_ns = snap.next_kf_ns;
         self.last_stop = ClusterStop::Paused;
         Ok((snap.cluster_ns, snap.cluster_step))
+    }
+
+    /// Captures a fast, zero-disk in-RAM checkpoint of the entire live cluster
+    /// (vCPUs, dirty-tracked RAM pages, CoW disks, switch state, and session
+    /// recorder) for sub-millisecond [`ClusterSession::rewind`] branching.
+    pub fn checkpoint(&mut self, name: Option<String>) -> Result<(String, u64, u64)> {
+        let cp_id = self.cluster.checkpoint()?;
+        let label = name.unwrap_or_else(|| {
+            let id = self.next_cp_id;
+            self.next_cp_id += 1;
+            format!("cp-{id}")
+        });
+        let cp = SessionCheckpoint {
+            id: cp_id,
+            node_encoders: self.cluster.node_encoders(),
+            keyframes_len: self.keyframes.len(),
+            node_kf_parents: self.node_kf_parents.clone(),
+            node_kf_boots: self.node_kf_boots.clone(),
+            next_kf_ns: self.next_kf_ns,
+            recorded_faults: self.recorded_faults.clone(),
+            node_records_lens: self.recorder.node_records.iter().map(Vec::len).collect(),
+            net_events_len: self.recorder.net_events.len(),
+            statuses: self.recorder.statuses.clone(),
+            buffers: self.recorder.buffers.clone(),
+            signals: self.recorder.signals.clone(),
+            consumed_signals: self.recorder.consumed_signals.clone(),
+            cluster_ns: self.cluster.cluster_ns(),
+            cluster_step: self.cluster.cluster_step(),
+        };
+        let ns = cp.cluster_ns;
+        let step = cp.cluster_step;
+        self.checkpoints.insert(label.clone(), cp);
+        Ok((label, ns, step))
+    }
+
+    /// Rewinds the live cluster in place back to a named in-RAM checkpoint
+    /// created by [`ClusterSession::checkpoint`], optionally applying fresh
+    /// [`BranchConfig`] perturbations (RNG seed, preemption schedule, nemesis,
+    /// buggify, link overrides, and disk faults).
+    pub fn rewind(&mut self, name: &str, branch: Option<&BranchConfig>) -> Result<(u64, u64, usize)> {
+        let cp = self
+            .checkpoints
+            .get(name)
+            .with_context(|| format!("unknown cluster checkpoint {name:?}"))?
+            .clone();
+        let stats = match branch {
+            Some(b) => self.cluster.rewind_with_branch(cp.id, b)?,
+            None => self.cluster.rewind(cp.id)?,
+        };
+        self.cluster.set_node_encoders(&cp.node_encoders);
+        for (i, &len) in cp.node_records_lens.iter().enumerate() {
+            self.recorder.node_records[i].truncate(len);
+        }
+        self.recorder.net_events.truncate(cp.net_events_len);
+        self.recorder.statuses = cp.statuses;
+        self.recorder.buffers = cp.buffers;
+        self.recorder.signals = cp.signals;
+        self.recorder.consumed_signals = cp.consumed_signals;
+        self.recorded_faults = cp.recorded_faults;
+        self.keyframes.truncate(cp.keyframes_len);
+        self.node_kf_parents = cp.node_kf_parents;
+        self.node_kf_boots = cp.node_kf_boots;
+        self.next_kf_ns = cp.next_kf_ns;
+        self.last_stop = ClusterStop::Paused;
+        Ok((cp.cluster_ns, cp.cluster_step, stats.pages_rewritten))
     }
 
     /// Finalizes the session on disk as a standalone, bit-for-bit replayable

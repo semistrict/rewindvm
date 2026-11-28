@@ -1875,48 +1875,63 @@ impl Devices {
                 ]);
                 let len = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]) as usize;
 
-                let status = if let Some(disk_arc) = self.disk.clone() {
+                let (status, delay_ns) = if let Some(disk_arc) = self.disk.clone() {
                     let mut disk = disk_arc
                         .lock()
                         .map_err(|_| anyhow::anyhow!("virtual disk lock poisoned"))?;
-                    match op {
-                        pv::BLK_OP_FLUSH => {
-                            disk.flush();
-                            pv::BLK_STATUS_OK
-                        }
-                        pv::BLK_OP_READ => {
-                            if len == 0 || len > pv::BLK_IO_MAX {
-                                pv::BLK_STATUS_IOERR
-                            } else {
-                                let mut buf = vec![0u8; len];
-                                if disk.read_sectors(sector, &mut buf) {
-                                    drop(disk);
-                                    self.ram_write(buf_gpa, &buf)?;
-                                    pv::BLK_STATUS_OK
-                                } else {
+                    let base_us = match op {
+                        pv::BLK_OP_FLUSH => disk.faults().flush_latency_us,
+                        pv::BLK_OP_READ => disk.faults().read_latency_us,
+                        pv::BLK_OP_WRITE | pv::BLK_OP_WRITE_FUA => disk.faults().write_latency_us,
+                        _ => 0,
+                    };
+                    let delay_ns = disk.sample_io_delay_ns(base_us);
+                    if disk.should_fail_io() {
+                        (pv::BLK_STATUS_IOERR, delay_ns)
+                    } else {
+                        let st = match op {
+                            pv::BLK_OP_FLUSH => {
+                                disk.flush();
+                                pv::BLK_STATUS_OK
+                            }
+                            pv::BLK_OP_READ => {
+                                if len == 0 || len > pv::BLK_IO_MAX {
                                     pv::BLK_STATUS_IOERR
+                                } else {
+                                    let mut buf = vec![0u8; len];
+                                    if disk.read_sectors(sector, &mut buf) {
+                                        drop(disk);
+                                        self.ram_write(buf_gpa, &buf)?;
+                                        pv::BLK_STATUS_OK
+                                    } else {
+                                        pv::BLK_STATUS_IOERR
+                                    }
                                 }
                             }
-                        }
-                        pv::BLK_OP_WRITE | pv::BLK_OP_WRITE_FUA => {
-                            if len == 0 || len > pv::BLK_IO_MAX {
-                                pv::BLK_STATUS_IOERR
-                            } else {
-                                let mut buf = vec![0u8; len];
-                                self.ram.read_gpa(buf_gpa, &mut buf)?;
-                                let fua = op == pv::BLK_OP_WRITE_FUA;
-                                if disk.write_sectors(sector, &buf, fua) {
-                                    pv::BLK_STATUS_OK
-                                } else {
+                            pv::BLK_OP_WRITE | pv::BLK_OP_WRITE_FUA => {
+                                if len == 0 || len > pv::BLK_IO_MAX {
                                     pv::BLK_STATUS_IOERR
+                                } else {
+                                    let mut buf = vec![0u8; len];
+                                    self.ram.read_gpa(buf_gpa, &mut buf)?;
+                                    let fua = op == pv::BLK_OP_WRITE_FUA;
+                                    if disk.write_sectors(sector, &buf, fua) {
+                                        pv::BLK_STATUS_OK
+                                    } else {
+                                        pv::BLK_STATUS_IOERR
+                                    }
                                 }
                             }
-                        }
-                        _ => pv::BLK_STATUS_IOERR,
+                            _ => pv::BLK_STATUS_IOERR,
+                        };
+                        (st, delay_ns)
                     }
                 } else {
-                    pv::BLK_STATUS_IOERR
+                    (pv::BLK_STATUS_IOERR, 0)
                 };
+                if delay_ns > 0 {
+                    self.clock.now = self.clock.now.saturating_add(delay_ns);
+                }
                 self.ram_write(req_gpa + 4, &status.to_le_bytes())?;
             }
             pv::PORT_TIMER => {

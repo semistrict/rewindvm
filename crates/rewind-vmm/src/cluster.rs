@@ -36,7 +36,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::CheckpointId;
-use crate::disk::DiskCheckpoint;
+use crate::disk::{DiskCheckpoint, DiskFaultConfig};
 use crate::net::{
     DropReason, FaultAction, FaultKind, HidEvent, InFlightFrame, LinkOverride, NemesisConfig,
     NetEvent, NetStats, NetSwitch, NetSwitchConfig, NetSwitchState,
@@ -605,11 +605,13 @@ enum WorkerReq {
     DiskStats,
     DiskSnapshot,
     RestoreDisk(Option<crate::disk::DiskSnapshot>),
+    SetDiskFaults(DiskFaultConfig),
     Checkpoint,
     Rewind {
         id: Option<CheckpointId>,
         disk_cp: Option<usize>,
         schedule: Option<rewind_trace::schedule::Schedule>,
+        disk_faults: Option<DiskFaultConfig>,
     },
     RamHash,
     #[cfg(not(target_os = "macos"))]
@@ -958,6 +960,14 @@ fn worker_loop(
                 }
                 WorkerResp::Unit
             }
+            WorkerReq::SetDiskFaults(faults) => {
+                if let Some(d) = &disk
+                    && let Ok(mut g) = d.lock()
+                {
+                    g.set_faults(faults);
+                }
+                WorkerResp::Unit
+            }
             WorkerReq::Checkpoint => {
                 let res = (|| -> Result<(Option<CheckpointId>, Option<usize>)> {
                     let cp_id = match machine.as_mut() {
@@ -982,6 +992,7 @@ fn worker_loop(
                 id,
                 disk_cp,
                 schedule,
+                disk_faults,
             } => {
                 let res = (|| -> Result<(Option<NodeMeta>, usize)> {
                     if let Some(dcp_idx) = disk_cp
@@ -990,6 +1001,14 @@ fn worker_loop(
                         && let Ok(mut g) = d.lock()
                     {
                         g.rewind(dcp);
+                        if let Some(df) = disk_faults {
+                            g.set_faults(df);
+                        }
+                    } else if let Some(df) = disk_faults
+                        && let Some(d) = &disk
+                        && let Ok(mut g) = d.lock()
+                    {
+                        g.set_faults(df);
                     }
                     match id {
                         Some(cp_id) => {
@@ -1150,11 +1169,13 @@ mod proc_worker {
         DiskStats,
         DiskSnapshot,
         RestoreDisk(Option<crate::disk::DiskSnapshot>),
+        SetDiskFaults(DiskFaultConfig),
         Checkpoint,
         Rewind {
             id: Option<CheckpointId>,
             disk_cp: Option<usize>,
             schedule: Option<rewind_trace::schedule::Schedule>,
+            disk_faults: Option<DiskFaultConfig>,
         },
         RamHash,
         Crash,
@@ -1405,15 +1426,18 @@ mod proc_worker {
                 WorkerReq::DiskStats => WireReq::DiskStats,
                 WorkerReq::DiskSnapshot => WireReq::DiskSnapshot,
                 WorkerReq::RestoreDisk(s) => WireReq::RestoreDisk(s),
+                WorkerReq::SetDiskFaults(f) => WireReq::SetDiskFaults(f),
                 WorkerReq::Checkpoint => WireReq::Checkpoint,
                 WorkerReq::Rewind {
                     id,
                     disk_cp,
                     schedule,
+                    disk_faults,
                 } => WireReq::Rewind {
                     id,
                     disk_cp,
                     schedule,
+                    disk_faults,
                 },
                 WorkerReq::RamHash => WireReq::RamHash,
                 WorkerReq::Crash => WireReq::Crash,
@@ -1741,6 +1765,14 @@ mod proc_worker {
                     }
                     WireResp::Unit
                 }
+                WireReq::SetDiskFaults(faults) => {
+                    if let Some(d) = &disk
+                        && let Ok(mut g) = d.lock()
+                    {
+                        g.set_faults(faults);
+                    }
+                    WireResp::Unit
+                }
                 WireReq::Checkpoint => {
                     let res = (|| -> Result<(Option<CheckpointId>, Option<usize>)> {
                         let cp_id = match machine.as_mut() {
@@ -1766,6 +1798,7 @@ mod proc_worker {
                     id,
                     disk_cp,
                     schedule,
+                    disk_faults,
                 } => {
                     let res = (|| -> Result<(Option<NodeMeta>, usize)> {
                         if let Some(dcp_idx) = disk_cp
@@ -1774,6 +1807,14 @@ mod proc_worker {
                             && let Ok(mut g) = d.lock()
                         {
                             g.rewind(dcp);
+                            if let Some(df) = disk_faults {
+                                g.set_faults(df);
+                            }
+                        } else if let Some(df) = disk_faults
+                            && let Some(d) = &disk
+                            && let Ok(mut g) = d.lock()
+                        {
+                            g.set_faults(df);
                         }
                         match id {
                             Some(cp_id) => {
@@ -1935,27 +1976,58 @@ pub struct RewindStats {
     pub nodes_rewound: usize,
 }
 
+fn default_branch_fault_window() -> std::ops::Range<u64> {
+    0..u64::MAX
+}
+
 /// Branch perturbation applied when rewinding a warm cluster via
 /// [`Cluster::rewind_with_branch`].
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BranchConfig {
     /// New cluster base seed (derives switch RNG seed, buggify seed, and
     /// per-node guest kernel RNG reseeds at the branch step).
+    #[serde(default)]
     pub seed: u64,
     /// Schedule seed (`0` = unperturbed, `> 0` = per-node schedule + switch
     /// jitter/nemesis).
+    #[serde(default)]
     pub schedule: u64,
     /// Active fault window (cluster virtual nanoseconds).
+    #[serde(default = "default_branch_fault_window")]
     pub fault_window: std::ops::Range<u64>,
     /// Optional switch jitter override (ns). When `None` and `schedule != 0`
     /// with base jitter `0`, defaults to 25% of base latency.
+    #[serde(default)]
     pub jitter_ns: Option<u64>,
     /// Effective nemesis configuration for this branch (`None` disables nemesis).
+    #[serde(default)]
     pub nemesis: Option<NemesisConfig>,
     /// Whether `http://rewind/buggify/<name>` is enabled for this branch.
+    #[serde(default)]
     pub buggify_enabled: bool,
     /// Optional directed link mutations (latency, jitter, drop, duplication).
+    #[serde(default)]
     pub link_overrides: Vec<LinkOverride>,
+    /// Optional deterministic disk fault injection applied to all nodes with
+    /// virtual disks (each node derives a distinct deterministic seed from
+    /// `(disk_faults.seed ^ branch.seed, node_idx)`).
+    #[serde(default)]
+    pub disk_faults: Option<DiskFaultConfig>,
+}
+
+impl Default for BranchConfig {
+    fn default() -> Self {
+        Self {
+            seed: 0,
+            schedule: 0,
+            fault_window: default_branch_fault_window(),
+            jitter_ns: None,
+            nemesis: None,
+            buggify_enabled: false,
+            link_overrides: Vec::new(),
+            disk_faults: None,
+        }
+    }
 }
 
 struct NodeCheckpointState {
@@ -3102,9 +3174,10 @@ impl Cluster {
             z ^ (z >> 31)
         };
 
-        // Precompute per-node branch schedules & seeds when branching.
+        // Precompute per-node branch schedules, seeds, and disk faults when branching.
         let mut node_schedules: Vec<Option<rewind_trace::schedule::Schedule>> =
             vec![None; node_count];
+        let mut node_disk_faults: Vec<Option<DiskFaultConfig>> = vec![None; node_count];
         let mut node_base_seeds: Vec<u64> = cp.nodes.iter().map(|n| n.base_seed).collect();
 
         if let Some(b) = branch {
@@ -3132,6 +3205,10 @@ impl Cluster {
                     });
                 }
                 node_schedules[idx] = Some(sched);
+                if let Some(mut df) = b.disk_faults {
+                    df.seed = mix64(df.seed ^ b.seed ^ ((idx as u64 + 1).wrapping_mul(0x2545_f491_4f6c_dd1d)));
+                    node_disk_faults[idx] = Some(df);
+                }
             }
         }
 
@@ -3143,6 +3220,7 @@ impl Cluster {
                     id: ncp.machine_cp,
                     disk_cp: ncp.worker_disk_cp,
                     schedule: node_schedules[idx].clone(),
+                    disk_faults: node_disk_faults[idx],
                 })?;
             }
         }
@@ -3157,6 +3235,14 @@ impl Cluster {
                     && let Ok(mut g) = d.lock()
                 {
                     g.rewind(dcp);
+                    if let Some(df) = node_disk_faults[idx] {
+                        g.set_faults(df);
+                    }
+                } else if let Some(df) = node_disk_faults[idx]
+                    && let Some(d) = &node.disk
+                    && let Ok(mut g) = d.lock()
+                {
+                    g.set_faults(df);
                 }
                 match ncp.machine_cp {
                     Some(cp_id) => {
@@ -3618,6 +3704,36 @@ impl Cluster {
         match self.nodes.get(node) {
             Some(n) => n.disk_stats(),
             None => Ok(None),
+        }
+    }
+
+    /// Configures deterministic disk latency, jitter, I/O error, partial-flush,
+    /// and torn-write fault injection on `node`'s paravirtual block device.
+    pub fn set_disk_faults(&mut self, node: usize, faults: DiskFaultConfig) -> Result<()> {
+        let Some(live) = self.nodes.get_mut(node) else {
+            bail!("unknown node index {node}");
+        };
+        match &mut live.backend {
+            NodeBackend::Local(_) => {
+                let disk = live.disk.as_ref().with_context(|| {
+                    format!("node {} does not have a virtual disk attached", live.cfg.name)
+                })?;
+                let mut g = disk
+                    .lock()
+                    .map_err(|_| anyhow!("virtual disk lock poisoned"))?;
+                g.set_faults(faults);
+                Ok(())
+            }
+            NodeBackend::Worker(w) => {
+                w.send(WorkerReq::SetDiskFaults(faults))?;
+                match w.recv()? {
+                    WorkerResp::Unit => Ok(()),
+                    _ => bail!(
+                        "unexpected response to SetDiskFaults from node {}",
+                        live.cfg.name
+                    ),
+                }
+            }
         }
     }
 
