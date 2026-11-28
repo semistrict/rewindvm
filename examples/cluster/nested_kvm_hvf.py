@@ -3,9 +3,11 @@
 
 Demonstrates nested KVM determinism in Rewind VM:
   1. Boots an L1 Rewind VM at EL2h with HVF's platform GICv3 (`nested_kvm=True`).
-  2. Inside L1, `l2_vmm` opens `/dev/kvm`, loads an unmodified stock ARM64 Linux
-     `Image` + busybox `initrd`, rewrites `CNTV* -> CNTP*` and `MSR DAIF -> HVC`
-     at load time in RAM, and boots L2 cleanly to `L2_DONE_OK` + `poweroff -f`.
+  2. Inside L1, `l2_vmm` opens `/dev/kvm` and loads an unmodified stock ARM64
+     Linux `Image` + busybox `initrd` with a completely standard ARM64 DT
+     (L1 KVM's stage-2 executable-page rewriter handles `CNTV* -> CNTP*`,
+     `MSR DAIF -> HVC`, and timer PPI routing transparently), booting L2 cleanly
+     to `L2_DONE_OK` + `poweroff -f`.
   3. Verifies bit-for-bit replay (`c.replay(machine="every")`) and mid-L2 live
      `snapshot()` / `restore()` equivalence.
 

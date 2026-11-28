@@ -182,16 +182,14 @@ static uint8_t *build_l2_fdt(uint64_t ram_size, uint64_t initrd_start, uint64_t 
     fdt_prop_u32(&f, "phandle", 1);
     fdt_end(&f);
 
-    // Map slot 2 (EL1 virtual timer) to PPI 14 (INTID 30, physical timer) so
-    // stock L2 kernels whose CNTV_* instructions are rewritten to CNTP_* receive
-    // the deterministic hrtimer-emulated physical timer interrupt from L1 KVM!
+    // Standard ARM64 generic timer PPIs (S-EL1=29, NS-EL1=30, Virt=27, NS-EL2=26).
     fdt_begin(&f, "timer");
     fdt_prop_str(&f, "compatible", "arm,armv8-timer");
     fdt_prop(&f, "always-on", NULL, 0);
     uint32_t timer_irqs[12] = {
         1, 13, 4,   // S-EL1  (INTID 29)
         1, 14, 4,   // NS-EL1 (INTID 30)
-        1, 14, 4,   // Virt -> routed to NS-EL1 physical timer (INTID 30)
+        1, 11, 4,   // Virt   (INTID 27)
         1, 10, 4,   // NS-EL2 (INTID 26)
     };
     fdt_prop_u32s(&f, "interrupts", timer_irqs, 12);
@@ -233,70 +231,6 @@ static uint8_t *build_l2_fdt(uint64_t ram_size, uint64_t initrd_start, uint64_t 
     free(f.str);
     *out_len = total;
     return out;
-}
-
-// Rewrites virtual counter/timer system-register instructions in an unmodified
-// stock ARM64 Linux kernel Image to physical counter/timer instructions (so L1
-// KVM traps every counter read and timer write in hardware), and rewrites
-// `msr daif, Xt` / `msr daifclr, #imm` (I-bit) to fast-path EL2 `hvc #0x52xx`
-// traps so `ERET` synchronizes pending virtual IRQ delivery to the exact next
-// instruction with zero pipeline jitter!
-static size_t rewrite_cntv_to_cntp(uint8_t *buf, size_t len, size_t *daif_count) {
-    size_t count = 0;
-    size_t dcount = 0;
-    size_t n = len / 4;
-    uint32_t *insns = (uint32_t *)buf;
-    for (size_t i = 0; i < n; i++) {
-        uint32_t w = insns[i];
-        uint32_t op = w & 0xffffffe0U;
-        uint32_t rt = w & 0x1fU;
-        uint32_t nw = w;
-        if (op == 0xd51b4220U) {
-            // msr daif, Xt -> hvc #(0x5200 | rt)
-            insns[i] = 0xd4000002U | ((0x5200U | rt) << 5);
-            dcount++;
-            continue;
-        }
-        if ((w & 0xfffff0ffU) == 0xd50340ffU) {
-            // msr daifclr, #imm4 (op2=7, when clearing I bit) -> hvc #(0x5220 | imm4)
-            uint32_t imm = (w >> 8) & 0xfU;
-            if (imm & 2U) {
-                insns[i] = 0xd4000002U | ((0x5220U | imm) << 5);
-                dcount++;
-                continue;
-            }
-        }
-        switch (op) {
-        case 0xd53be040U: // mrs Xt, cntvct_el0 -> mrs Xt, cntpct_el0
-        case 0xd53be0c0U: // mrs Xt, cntvctss_el0 -> mrs Xt, cntpct_el0
-            nw = 0xd53be020U | rt;
-            break;
-        case 0xd53be300U: // mrs Xt, cntv_tval_el0 -> mrs Xt, cntp_tval_el0
-            nw = 0xd53be200U | rt;
-            break;
-        case 0xd51be300U: // msr cntv_tval_el0, Xt -> msr cntp_tval_el0, Xt
-            nw = 0xd51be200U | rt;
-            break;
-        case 0xd53be320U: // mrs Xt, cntv_ctl_el0 -> mrs Xt, cntp_ctl_el0
-            nw = 0xd53be220U | rt;
-            break;
-        case 0xd51be320U: // msr cntv_ctl_el0, Xt -> msr cntp_ctl_el0, Xt
-            nw = 0xd51be220U | rt;
-            break;
-        case 0xd53be340U: // mrs Xt, cntv_cval_el0 -> mrs Xt, cntp_cval_el0
-            nw = 0xd53be240U | rt;
-            break;
-        case 0xd51be340U: // msr cntv_cval_el0, Xt -> msr cntp_cval_el0, Xt
-            nw = 0xd51be240U | rt;
-            break;
-        default:
-            continue;
-        }
-        insns[i] = nw;
-        count++;
-    }
-    if (daif_count) *daif_count = dcount;
-    return count;
 }
 
 static uint8_t *read_file_all(const char *path, size_t *out_len) {
@@ -431,10 +365,8 @@ int main(int argc, char **argv) {
     uint64_t k_off = image_size ? text_offset : 0x80000ULL;
     if (k_off > 0x200000ULL) k_off = 0x200000ULL;
     memcpy(ram + k_off, kbuf, klen);
-    size_t daif_rewritten = 0;
-    size_t rewritten = rewrite_cntv_to_cntp(ram + k_off, klen, &daif_rewritten);
-    printf("[l2_vmm] loaded stock L2 Image (%zu bytes at 0x%llx), rewrote %zu CNTV->CNTP + %zu DAIF->HVC insns\n",
-           klen, (unsigned long long)(RAM_BASE + k_off), rewritten, daif_rewritten);
+    printf("[l2_vmm] loaded stock L2 Image (%zu bytes at 0x%llx)\n",
+           klen, (unsigned long long)(RAM_BASE + k_off));
     fflush(stdout);
     free(kbuf);
 

@@ -221,7 +221,7 @@ impl Machine {
                 net_config: config.net,
                 fb_region,
                 disk: config.disk_mib.map(|mib| {
-                    std::sync::Arc::new(std::sync::Mutex::new(crate::disk::VirtualDisk::new(mib)))
+                    Arc::new(std::sync::Mutex::new(crate::disk::VirtualDisk::new(mib)))
                 }),
                 net_rx_ring: None,
                 net_rx_slots: 0,
@@ -384,7 +384,7 @@ impl Machine {
         self.dev.cluster_mode = enabled;
     }
 
-    pub fn set_disk(&mut self, disk: std::sync::Arc<std::sync::Mutex<crate::disk::VirtualDisk>>) {
+    pub fn set_disk(&mut self, disk: Arc<std::sync::Mutex<crate::disk::VirtualDisk>>) {
         self.dev.disk = Some(disk);
     }
 
