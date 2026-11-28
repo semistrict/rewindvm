@@ -274,6 +274,7 @@ impl Machine {
             pmem_len: self.pmem.as_ref().map_or(0, |p| p.len() as u64),
             extras_len: self.extras.as_ref().map_or(0, |e| e.len() as u64),
             fb: self.config.fb,
+            gic: None,
         };
         match into {
             BootInto::Ram => boot::load(&mut self.dev.ram, &spec),
@@ -1039,6 +1040,7 @@ mod tests {
             net: None,
             fb: None,
             disk_mib: None,
+            nested_kvm: false,
         }
     }
 

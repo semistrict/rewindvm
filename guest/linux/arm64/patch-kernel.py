@@ -193,13 +193,30 @@ unsigned long rewind_get_entropy(void);
         "#include <asm/paravirt.h>\n#include <asm/hypervisor.h>",
         "<asm/hypervisor.h>",
     )
-    insert_once(
-        src,
-        "arch/arm64/kernel/time.c",
-        "\tof_clk_init(NULL);",
-        "#ifdef CONFIG_REWIND_GUEST\n\tif (rewind_running) {\n\t\trewind_timer_init();\n\t\treturn;\n\t}\n#endif\n\tof_clk_init(NULL);",
-        "rewind_timer_init",
+    time_c = src / "arch/arm64/kernel/time.c"
+    old_time_hook = "#ifdef CONFIG_REWIND_GUEST\n\tif (rewind_running) {\n\t\trewind_timer_init();\n\t\treturn;\n\t}\n#endif"
+    new_time_hook = (
+        "#ifdef CONFIG_REWIND_GUEST\n"
+        "\tif (rewind_running) {\n"
+        "\t\tif (rewind_has_gic) {\n"
+        "\t\t\tof_clk_init(NULL);\n"
+        "\t\t\ttimer_probe();\n"
+        "\t\t}\n"
+        "\t\trewind_timer_init();\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "#endif"
     )
+    if old_time_hook in time_c.read_text():
+        time_c.write_text(time_c.read_text().replace(old_time_hook, new_time_hook, 1))
+    else:
+        insert_once(
+            src,
+            "arch/arm64/kernel/time.c",
+            "\tof_clk_init(NULL);",
+            f"{new_time_hook}\n\tof_clk_init(NULL);",
+            "rewind_has_gic",
+        )
 
     # 7. arch/arm64/kernel/idle.c
     insert_once(
@@ -356,6 +373,215 @@ unsigned long rewind_get_entropy(void);
 #endif
 \tsmp_cross_call(cpumask_of(smp_processor_id()), IPI_IRQ_WORK);
 }""",
+        "CONFIG_REWIND_GUEST",
+    )
+
+    # 12. Deterministic ARM64 KVM L1 timer & counter virtualization:
+    # Drive L2 physical counter (`CNTPCT_EL0`) and software-emulated L2 timers
+    # strictly from Rewind's deterministic virtual clock (`rewind_clock_now`),
+    # and never arm L1's host hardware vtimer when running under Rewind.
+    insert_once(
+        src,
+        "arch/arm64/kvm/arch_timer.c",
+        "#include <asm/kvm_hyp.h>",
+        "#include <asm/kvm_hyp.h>\n#include <asm/hypervisor.h>",
+        "<asm/hypervisor.h>",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/arch_timer.c",
+        "u64 kvm_phys_timer_read(void)\n{\n\treturn timecounter->cc->read(timecounter->cc);\n}",
+        """u64 kvm_phys_timer_read(void)
+{
+#ifdef CONFIG_REWIND_GUEST
+\tif (rewind_running)
+\t\treturn rewind_kvm_counter_read();
+#endif
+\treturn timecounter->cc->read(timecounter->cc);
+}""",
+        "rewind_kvm_counter_read",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/arch_timer.c",
+        "\t\twrite_sysreg_el0(timer_get_ctl(ctx), SYS_CNTV_CTL);",
+        """#ifdef CONFIG_REWIND_GUEST
+\t\t/* rewind: never arm host hardware vtimer */
+\t\tif (rewind_running)
+\t\t\twrite_sysreg_el0(0, SYS_CNTV_CTL);
+\t\telse
+#endif
+\t\twrite_sysreg_el0(timer_get_ctl(ctx), SYS_CNTV_CTL);""",
+        "rewind: never arm host hardware vtimer",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/arch_timer.c",
+        "\t\twrite_sysreg_el0(timer_get_ctl(ctx), SYS_CNTP_CTL);",
+        """#ifdef CONFIG_REWIND_GUEST
+\t\t/* rewind: never arm host hardware ptimer */
+\t\tif (rewind_running)
+\t\t\twrite_sysreg_el0(0, SYS_CNTP_CTL);
+\t\telse
+#endif
+\t\twrite_sysreg_el0(timer_get_ctl(ctx), SYS_CNTP_CTL);""",
+        "rewind: never arm host hardware ptimer",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/arch_timer.c",
+        "void kvm_timer_cpu_up(void)\n{\n\tenable_percpu_irq(host_vtimer_irq, host_vtimer_irq_flags);",
+        """void kvm_timer_cpu_up(void)
+{
+#ifdef CONFIG_REWIND_GUEST
+\tif (rewind_running)
+\t\treturn;
+#endif
+\tenable_percpu_irq(host_vtimer_irq, host_vtimer_irq_flags);""",
+        "kvm_timer_cpu_up(void)\n{\n#ifdef CONFIG_REWIND_GUEST",
+    )
+    insert_once(
+        src,
+        "drivers/clocksource/arm_arch_timer.c",
+        "#include <asm/arch_timer.h>",
+        "#include <asm/arch_timer.h>\n#include <asm/hypervisor.h>",
+        "<asm/hypervisor.h>",
+    )
+    insert_once(
+        src,
+        "drivers/clocksource/arm_arch_timer.c",
+        "\tarch_timer_read_counter = rd;",
+        """#ifdef CONFIG_REWIND_GUEST
+\tif (rewind_running) {
+\t\trd = rewind_kvm_counter_read;
+\t\tscr = rewind_kvm_counter_read;
+\t}
+#endif
+\tarch_timer_read_counter = rd;""",
+        "rewind_kvm_counter_read",
+    )
+    insert_once(
+        src,
+        "drivers/clocksource/arm_arch_timer.c",
+        "\tflags = check_ppi_trigger(arch_timer_ppi[arch_timer_uses_ppi]);\n\tenable_percpu_irq(arch_timer_ppi[arch_timer_uses_ppi], flags);",
+        """#ifdef CONFIG_REWIND_GUEST
+\t/* arch_timer_starting_cpu_rewind_skip */
+\tif (rewind_running)
+\t\treturn 0;
+#endif
+\tflags = check_ppi_trigger(arch_timer_ppi[arch_timer_uses_ppi]);
+\tenable_percpu_irq(arch_timer_ppi[arch_timer_uses_ppi], flags);""",
+        "arch_timer_starting_cpu_rewind_skip",
+    )
+    insert_once(
+        src,
+        "arch/arm64/lib/delay.c",
+        "#include <clocksource/arm_arch_timer.h>",
+        "#include <clocksource/arm_arch_timer.h>\n#include <asm/hypervisor.h>",
+        "<asm/hypervisor.h>",
+    )
+    insert_once(
+        src,
+        "arch/arm64/lib/delay.c",
+        "void __delay(unsigned long cycles)\n{",
+        """void __delay(unsigned long cycles)
+{
+#ifdef CONFIG_REWIND_GUEST
+\tif (rewind_running) {
+\t\twhile (cycles--)
+\t\t\tbarrier();
+\t\treturn;
+\t}
+#endif""",
+        "CONFIG_REWIND_GUEST",
+    )
+    # 13. Synchronize pending GICv3 SPIs deterministically around KVM_RUN IRQ
+    # mask/unmask boundaries so asynchronous GIC delivery cannot slip by one L2 exit.
+    insert_once(
+        src,
+        "arch/arm64/kvm/arm.c",
+        "#include <asm/kvm_emulate.h>",
+        "#include <asm/kvm_emulate.h>\n#include <asm/hypervisor.h>",
+        "<asm/hypervisor.h>",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/arm.c",
+        "\t\tlocal_irq_disable();\n\n\t\tkvm_vgic_flush_hwstate(vcpu);",
+        """#ifdef CONFIG_REWIND_GUEST
+\t\trewind_sync_irq();
+#endif
+\t\tlocal_irq_disable();
+
+\t\tkvm_vgic_flush_hwstate(vcpu);""",
+        "rewind_sync_irq();\n#endif\n\t\tlocal_irq_disable();",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/arm.c",
+        "\t\tguest_timing_exit_irqoff();\n\n\t\tlocal_irq_enable();",
+        """\t\tguest_timing_exit_irqoff();
+
+\t\tlocal_irq_enable();
+#ifdef CONFIG_REWIND_GUEST
+\t\trewind_sync_irq();
+#endif""",
+        "local_irq_enable();\n#ifdef CONFIG_REWIND_GUEST\n\t\trewind_sync_irq();",
+    )
+    # 14. Fast-path EL2 emulation of rewritten L2 `msr daif` / `msr daifclr`
+    # (`hvc #0x5200..0x522f`): updates L2 SPSR_EL2.DAIF in EL2 and immediately
+    # ERETs back to L2 (context-synchronizing!), pinning virtual IRQ delivery
+    # to the exact instruction after IRQ unmasking with zero pipeline jitter.
+    insert_once(
+        src,
+        "arch/arm64/kvm/hyp/include/hyp/switch.h",
+        "\t/* Check if there's an exit handler and allow it to handle the exit. */\n\tif (kvm_hyp_handle_exit(vcpu, exit_code, handlers))",
+        """#ifdef CONFIG_REWIND_GUEST
+\tif (kvm_vcpu_trap_get_class(vcpu) == ESR_ELx_EC_HVC64) {
+\t\tu32 imm = kvm_vcpu_get_esr(vcpu) & 0xffff;
+\t\tif ((imm & 0xffe0) == 0x5200) {
+\t\t\tu32 rt = imm & 0x1f;
+\t\t\tu64 val = (rt < 31) ? vcpu_get_reg(vcpu, rt) : 0;
+\t\t\tu64 spsr = read_sysreg_el2(SYS_SPSR);
+\t\t\tspsr = (spsr & ~0x3c0ULL) | (val & 0x3c0ULL);
+\t\t\twrite_sysreg_el2(spsr, SYS_SPSR);
+\t\t\tgoto guest;
+\t\t} else if ((imm & 0xfff0) == 0x5220) {
+\t\t\tu64 clr = (u64)(imm & 0xf) << 6;
+\t\t\twrite_sysreg_el2(read_sysreg_el2(SYS_SPSR) & ~clr, SYS_SPSR);
+\t\t\tgoto guest;
+\t\t}
+\t}
+#endif
+\t/* Check if there's an exit handler and allow it to handle the exit. */
+\tif (kvm_hyp_handle_exit(vcpu, exit_code, handlers))""",
+        "(imm & 0xffe0) == 0x5200",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/hyp/nvhe/timer-sr.c",
+        "\tif (is_protected_kvm_enabled() ||\n\t    !kern_hyp_va(vcpu->kvm)->arch.timer_data.poffset)\n\t\tset |= CNTHCTL_EL1PCTEN;\n\telse\n\t\tclr |= CNTHCTL_EL1PCTEN;",
+        """#ifdef CONFIG_REWIND_GUEST
+\tclr |= CNTHCTL_EL1PCTEN;
+#else
+\tif (is_protected_kvm_enabled() ||
+\t    !kern_hyp_va(vcpu->kvm)->arch.timer_data.poffset)
+\t\tset |= CNTHCTL_EL1PCTEN;
+\telse
+\t\tclr |= CNTHCTL_EL1PCTEN;
+#endif""",
+        "CONFIG_REWIND_GUEST",
+    )
+    insert_once(
+        src,
+        "arch/arm64/kvm/hyp/include/hyp/switch.h",
+        "\tcase SYS_CNTPCT_EL0:\n\tcase SYS_CNTPCTSS_EL0:\n\t\tif (vcpu_has_nv(vcpu)) {",
+        """\tcase SYS_CNTPCT_EL0:
+\tcase SYS_CNTPCTSS_EL0:
+#ifdef CONFIG_REWIND_GUEST
+\t\treturn false;
+#endif
+\t\tif (vcpu_has_nv(vcpu)) {""",
         "CONFIG_REWIND_GUEST",
     )
 
