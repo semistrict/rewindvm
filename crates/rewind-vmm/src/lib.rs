@@ -91,7 +91,7 @@ pub fn process_alive(pid: u32) -> bool {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use layout::*;
 #[cfg(target_arch = "aarch64")]
-use layout::RAM_BASE;
+use layout::{PAGE_SIZE, RAM_BASE};
 use memory::Mapping;
 use pv::{Clock, GuestExit, Schedule};
 pub use rewind_trace::machine::{
@@ -1768,12 +1768,22 @@ impl Devices {
         self.ram.read(off, buf)
     }
 
-    /// Writes guest RAM at guest physical address `gpa`.
+    /// Writes guest RAM at guest physical address `gpa`, recording touched
+    /// pages in `monitor_dirty_pages` so checkpoints and in-place restores
+    /// never miss monitor DMA / RX / shared-page writes.
     pub(crate) fn ram_write(&mut self, gpa: u64, buf: &[u8]) -> Result<()> {
         let Some(off) = gpa.checked_sub(RAM_BASE) else {
             bail!("guest physical address {gpa:#x} is below RAM_BASE");
         };
-        self.ram.write(off, buf)
+        self.ram.write(off, buf)?;
+        if !buf.is_empty() {
+            let first = (off as usize) / PAGE_SIZE;
+            let last = ((off as usize).saturating_add(buf.len() - 1)) / PAGE_SIZE;
+            for p in first..=last {
+                self.monitor_dirty_pages.push(p);
+            }
+        }
+        Ok(())
     }
 
     /// Stops the machine as stalled when the guest's last exit said

@@ -17,9 +17,10 @@ use anyhow::{Context, Result};
 use rewind_core::cluster::{
     ClusterRun, ClusterRunOptions, PreparedClusterTemplate, prepare_cluster,
 };
+use rewind_core::explore::ExplorePool;
 use rewind_core::{Guest, Home, Keyframes};
 use rewind_trace::cluster::ClusterSpecFile;
-use rewind_vmm::cluster::{Cluster, ClusterObserver};
+use rewind_vmm::cluster::{BranchConfig, Cluster, ClusterObserver};
 use rewind_vmm::snapshot::{Pages, ZERO_PAGE};
 use rewind_vmm::{DirtyLog, affinity};
 
@@ -230,10 +231,12 @@ fn bench_old_record(
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("cluster")
-        && args.get(2).map(String::as_str) == Some("_worker")
-    {
-        return rewind_vmm::cluster::run_process_worker_stdio();
+    if args.get(1).map(String::as_str) == Some("cluster") {
+        match args.get(2).map(String::as_str) {
+            Some("_worker") => return rewind_vmm::cluster::run_process_worker_stdio(),
+            Some("_explore-worker") => return rewind_core::explore::run_explore_worker_stdio(),
+            _ => {}
+        }
     }
     let guest = resolve_guest()?;
     let tmp_dir = std::env::temp_dir().join(format!("rewind-bench-explore-{}", std::process::id()));
@@ -484,6 +487,153 @@ fn main() -> Result<()> {
         old_rate,
         old_rate / base_rate
     );
+
+    // 6. Step 2: In-RAM Cluster::checkpoint() / Cluster::rewind() proof & latency
+    println!("\n[6] In-RAM Cluster::checkpoint / rewind proof & latency (work-2n + guest RNG reseed):");
+    let rng_spec = make_spec(
+        "rng-branch-2n",
+        vec![
+            (
+                "n1",
+                vec![
+                    "/bin/sh",
+                    "-c",
+                    "sleep 0.05; od -An -N8 -tx8 /dev/urandom; i=0; while [ $i -lt 300 ]; do i=$((i+1)); done",
+                ],
+                "driver",
+            ),
+            (
+                "n2",
+                vec![
+                    "/bin/sh",
+                    "-c",
+                    "sleep 0.05; od -An -N8 -tx8 /dev/urandom; i=0; while [ $i -lt 300 ]; do i=$((i+1)); done",
+                ],
+                "driver",
+            ),
+        ],
+    );
+    let rng_src = serde_json::to_string(&rng_spec)?;
+    let rng_tpl =
+        PreparedClusterTemplate::prepare(&home, &guest, &rng_spec, &tmp_dir, &rng_src, &base_opts)?;
+    let mut warm_c = Cluster::boot(
+        rng_tpl.materialize_config(0, 0, 0..u64::MAX, false, false, false),
+        DirtyLog::On,
+    )?;
+    let mut noop = NoopObserver;
+    let _ = warm_c.run(&mut noop, Some(40_000_000), None)?;
+    let cp = warm_c.checkpoint()?;
+    let ram_before = warm_c.ram_hashes()?;
+
+    let run_and_hash = |cl: &mut Cluster, branch: Option<&BranchConfig>| -> Result<(f64, usize, [u8; 32])> {
+        let t0 = Instant::now();
+        let st = match branch {
+            Some(b) => cl.rewind_with_branch(cp, b)?,
+            None => cl.rewind(cp)?,
+        };
+        let rewind_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mut obs = TraceCollectObserver::new(2);
+        let _ = cl.run(&mut obs, None, None)?;
+        let mut h = blake3::Hasher::new();
+        for node_recs in &obs.records {
+            for (step, rec) in node_recs {
+                h.update(&step.to_le_bytes());
+                h.update(rec);
+            }
+        }
+        Ok((rewind_ms, st.pages_rewritten, *h.finalize().as_bytes()))
+    };
+
+    let (r1_ms, p1, hash_same_1) = run_and_hash(&mut warm_c, None)?;
+    // Verify rewind restores full guest physical RAM bit-for-bit!
+    let _ = warm_c.rewind(cp)?;
+    let ram_after_1 = warm_c.ram_hashes()?;
+    assert_eq!(ram_before, ram_after_1, "full RAM hash mismatch after rewind!");
+
+    // Also test crash-parked VM preservation on node 0!
+    warm_c.apply_fault_now(&rewind_vmm::net::FaultKind::Crash { node: 0 }, &mut noop)?;
+    let t_crash_rw = Instant::now();
+    let crash_st = warm_c.rewind(cp)?;
+    let crash_rw_ms = t_crash_rw.elapsed().as_secs_f64() * 1000.0;
+    let ram_after_crash = warm_c.ram_hashes()?;
+    assert_eq!(
+        ram_before, ram_after_crash,
+        "full RAM hash mismatch after crash + rewind!"
+    );
+
+    let (r2_ms, p2, hash_same_2) = run_and_hash(&mut warm_c, None)?;
+    assert_eq!(
+        hash_same_1, hash_same_2,
+        "trace hash diverged across identical rewinds!"
+    );
+
+    let b1 = BranchConfig {
+        seed: 101,
+        schedule: 1,
+        fault_window: 0..u64::MAX,
+        ..BranchConfig::default()
+    };
+    let b2 = BranchConfig {
+        seed: 202,
+        schedule: 1,
+        fault_window: 0..u64::MAX,
+        ..BranchConfig::default()
+    };
+    let (rb1_ms, pb1, hash_b1_a) = run_and_hash(&mut warm_c, Some(&b1))?;
+    let (_, _, hash_b2) = run_and_hash(&mut warm_c, Some(&b2))?;
+    let (_, _, hash_b1_b) = run_and_hash(&mut warm_c, Some(&b1))?;
+    assert_ne!(
+        hash_b1_a, hash_b2,
+        "different branch seeds must diverge guest RNG / trace!"
+    );
+    assert_eq!(
+        hash_b1_a, hash_b1_b,
+        "re-running same branch seed from checkpoint must be bit-for-bit identical!"
+    );
+    println!(
+        "    PASS: full-RAM bit-exact after rewind & crash+rewind; trace bit-exact; guest RNG reseed diverges & replays identically"
+    );
+    println!(
+        "    rewind latency: {:.2} ms ({p1}p), {:.2} ms ({p2}p), branch={:.2} ms ({pb1}p), after-crash={crash_rw_ms:.2} ms ({}p)",
+        r1_ms, r2_ms, rb1_ms, crash_st.pages_rewritten
+    );
+
+    // 7. Multi-process warm ExplorePool scaling (64 branches per point)
+    let warm_trials = (ncpus * 8).max(32);
+    let branches: Vec<BranchConfig> = (0..warm_trials as u64)
+        .map(|i| BranchConfig {
+            seed: i + 1,
+            schedule: i + 1,
+            fault_window: 0..u64::MAX,
+            ..BranchConfig::default()
+        })
+        .collect();
+    let pool_cfg = rng_tpl.materialize_config(0, 0, 0..u64::MAX, false, false, false);
+    println!("\n[7] Multi-process warm ExplorePool scaling ({warm_trials} branches from 40ms root):");
+    let mut pool_base_rate = 0.0;
+    for &w in &counts {
+        let mut pool = ExplorePool::spawn(&pool_cfg, 40_000_000, w)?;
+        let boot_ms = pool.avg_boot_ms();
+        let t_run = Instant::now();
+        let outcomes = pool.run_branches(&branches, None, None, |_| {})?;
+        let dur = t_run.elapsed();
+        let rate = outcomes.len() as f64 / dur.as_secs_f64();
+        if pool_base_rate == 0.0 {
+            pool_base_rate = rate;
+        }
+        let ok = outcomes.iter().filter(|o| o.passed).count();
+        let avg_rw_ms = outcomes.iter().map(|o| o.rewind_us).sum::<u64>() as f64
+            / outcomes.len().max(1) as f64
+            / 1000.0;
+        println!(
+            "    WARM POOL (multi-proc, pinned) j={:>2}: {:>6.2}s  ({:>6.1} branches/s, {:.2}x vs j=1, {:.2}x vs 1-core cold, avg_rewind={avg_rw_ms:.2}ms, boot={boot_ms:.0}ms, ok={ok}/{warm_trials})",
+            w,
+            dur.as_secs_f64(),
+            rate,
+            rate / pool_base_rate,
+            rate / base_rate
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
     Ok(())

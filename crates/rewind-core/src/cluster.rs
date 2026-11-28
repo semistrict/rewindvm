@@ -2391,7 +2391,7 @@ pub(crate) fn judge_cluster_node(
     )
 }
 
-fn judge_cluster_node_with_assertions(
+pub(crate) fn judge_cluster_node_with_assertions(
     role: NodeRole,
     stop_when: StopWhen,
     cluster_stop: ClusterStop,
@@ -2424,7 +2424,7 @@ fn judge_cluster_node_with_assertions(
     }
 }
 
-fn append_cluster_stop_failure(
+pub(crate) fn append_cluster_stop_failure(
     stop: ClusterStop,
     stop_when: StopWhen,
     failure_reasons: &mut Vec<String>,
@@ -2442,13 +2442,13 @@ fn append_cluster_stop_failure(
 
 /// Zero-I/O observer that tracks only exit statuses and failed SDK assertions
 /// on the fly for fast in-memory exploration trials.
-struct InMemoryJudgeObserver {
-    statuses: Vec<Option<i32>>,
-    failed_assertions: Vec<Vec<FailedAssertion>>,
+pub(crate) struct InMemoryJudgeObserver {
+    pub(crate) statuses: Vec<Option<i32>>,
+    pub(crate) failed_assertions: Vec<Vec<FailedAssertion>>,
 }
 
 impl InMemoryJudgeObserver {
-    fn new(nodes: usize) -> Self {
+    pub(crate) fn new(nodes: usize) -> Self {
         Self {
             statuses: vec![None; nodes],
             failed_assertions: vec![Vec::new(); nodes],

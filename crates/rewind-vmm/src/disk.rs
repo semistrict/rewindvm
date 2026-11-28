@@ -16,6 +16,7 @@
 //! deterministic with zero host filesystem side effects.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -52,13 +53,26 @@ pub struct DiskSnapshot {
     pub stats: DiskStats,
 }
 
+/// O(1) copy-on-write in-memory checkpoint of a [`VirtualDisk`].
+///
+/// Shares unmodified 4 KiB committed blocks via [`Arc`] so checkpointing and
+/// rewinding a large disk copies zero block data; subsequent writes copy only
+/// the modified blocks via [`Arc::make_mut`].
+#[derive(Clone, Debug)]
+pub struct DiskCheckpoint {
+    capacity_bytes: u64,
+    committed: BTreeMap<u64, Arc<[u8; BLOCK_SIZE]>>,
+    dirty: BTreeMap<u64, [u8; SECTOR_SIZE]>,
+    stats: DiskStats,
+}
+
 /// Sparse, deterministic virtual block device with volatile write-cache
-/// power-loss semantics.
+/// power-loss semantics and copy-on-write checkpoints.
 #[derive(Clone, Debug)]
 pub struct VirtualDisk {
     capacity_bytes: u64,
-    /// Durable storage (4 KiB sparse blocks), survives `on_power_loss()`.
-    committed: BTreeMap<u64, Box<[u8; BLOCK_SIZE]>>,
+    /// Durable storage (4 KiB sparse CoW blocks), survives `on_power_loss()`.
+    committed: BTreeMap<u64, Arc<[u8; BLOCK_SIZE]>>,
     /// Volatile write cache (512-byte sectors), dropped on `on_power_loss()`.
     dirty: BTreeMap<u64, [u8; SECTOR_SIZE]>,
     stats: DiskStats,
@@ -207,10 +221,30 @@ impl VirtualDisk {
             let blk = self
                 .committed
                 .entry(blk_idx)
-                .or_insert_with(|| Box::new([0u8; BLOCK_SIZE]));
-            blk[b_off] = b;
+                .or_insert_with(|| Arc::new([0u8; BLOCK_SIZE]));
+            Arc::make_mut(blk)[b_off] = b;
         }
         true
+    }
+
+    /// Captures an O(1) copy-on-write in-memory checkpoint sharing all
+    /// unmodified 4 KiB committed blocks via [`Arc`].
+    pub fn checkpoint(&self) -> DiskCheckpoint {
+        DiskCheckpoint {
+            capacity_bytes: self.capacity_bytes,
+            committed: self.committed.clone(),
+            dirty: self.dirty.clone(),
+            stats: self.stats(),
+        }
+    }
+
+    /// Rewinds the disk back to an in-memory [`DiskCheckpoint`] without copying
+    /// committed 4 KiB block payloads.
+    pub fn rewind(&mut self, cp: &DiskCheckpoint) {
+        self.capacity_bytes = cp.capacity_bytes;
+        self.committed = cp.committed.clone();
+        self.dirty = cp.dirty.clone();
+        self.stats = cp.stats;
     }
 
     /// Captures a serializable deterministic snapshot of both committed and
@@ -234,9 +268,9 @@ impl VirtualDisk {
         self.committed.clear();
         for (k, v) in &snap.committed {
             if v.len() == BLOCK_SIZE {
-                let mut arr = Box::new([0u8; BLOCK_SIZE]);
+                let mut arr = [0u8; BLOCK_SIZE];
                 arr.copy_from_slice(v);
-                self.committed.insert(*k, arr);
+                self.committed.insert(*k, Arc::new(arr));
             }
         }
         self.dirty.clear();
@@ -256,8 +290,8 @@ impl VirtualDisk {
         let blk = self
             .committed
             .entry(blk_idx)
-            .or_insert_with(|| Box::new([0u8; BLOCK_SIZE]));
-        blk[off..off + SECTOR_SIZE].copy_from_slice(data);
+            .or_insert_with(|| Arc::new([0u8; BLOCK_SIZE]));
+        Arc::make_mut(blk)[off..off + SECTOR_SIZE].copy_from_slice(data);
     }
 }
 
@@ -324,5 +358,32 @@ mod tests {
         assert_eq!(out, a);
         assert!(disk.read_sectors(5, &mut out));
         assert_eq!(out, b);
+    }
+
+    #[test]
+    fn checkpoint_shares_unmodified_blocks_and_rewinds_cow() {
+        let mut disk = VirtualDisk::new(4);
+        let blk0 = [0xAAu8; SECTOR_SIZE];
+        let blk1 = [0xBBu8; SECTOR_SIZE];
+        assert!(disk.write_sectors(0, &blk0, true));
+        assert!(disk.write_sectors(8, &blk1, true));
+        let cp = disk.checkpoint();
+
+        // Block 0 and block 1 are shared via Arc right after checkpoint.
+        assert!(Arc::ptr_eq(&disk.committed[&0], &cp.committed[&0]));
+        assert!(Arc::ptr_eq(&disk.committed[&1], &cp.committed[&1]));
+
+        // Mutate block 1 only; block 0 remains shared, block 1 copies on write.
+        let mut_blk1 = [0xCCu8; SECTOR_SIZE];
+        assert!(disk.write_sectors(8, &mut_blk1, true));
+        assert!(Arc::ptr_eq(&disk.committed[&0], &cp.committed[&0]));
+        assert!(!Arc::ptr_eq(&disk.committed[&1], &cp.committed[&1]));
+
+        // Rewind restores original block 1 and shares Arc again.
+        disk.rewind(&cp);
+        assert!(Arc::ptr_eq(&disk.committed[&1], &cp.committed[&1]));
+        let mut out = [0u8; SECTOR_SIZE];
+        assert!(disk.read_sectors(8, &mut out));
+        assert_eq!(out, blk1);
     }
 }

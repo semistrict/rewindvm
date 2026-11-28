@@ -20,13 +20,14 @@
 use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::layout::{PAGE_SIZE, RAM_BASE};
 use crate::snapshot::{CpuState, DeviceState, Pages};
-use crate::{Machine, Origin};
+use crate::{Machine, Origin, Stop};
 
 /// A checkpoint, by its place in the order they were taken.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CheckpointId(usize);
 
 /// A guest page number.
@@ -148,7 +149,25 @@ struct Checkpoint {
     /// the switches up to the checkpoint that no batch holds yet pending.
     io: Option<rewind_trace::io_records::Encoder>,
     switches: Option<rewind_trace::switches::Encoder>,
+    schedule: rewind_trace::schedule::Schedule,
+    idle: bool,
+    net_rx_pending: bool,
+    stop: Option<Stop>,
     pages: KeptPages,
+}
+
+/// Empty page store used by [`Machine::rewind_local`] on machines that booted
+/// from scratch (where every origin page comes from `checkpoints.booted`).
+struct BootOnlyPages;
+
+impl Pages for BootOnlyPages {
+    fn put_all(&mut self, _pages: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
+        bail!("BootOnlyPages does not store pages")
+    }
+
+    fn get(&self, _hash: &[u8; 32], _out: &mut [u8]) -> Result<()> {
+        bail!("rewind_local requires a machine booted from scratch (not restored from external store)")
+    }
 }
 
 /// A machine's checkpoints, and where its memory is relative to them.
@@ -170,15 +189,20 @@ pub(crate) struct Checkpoints {
 }
 
 impl Machine {
-    /// Reads KVM's dirty log, which it clears, and notes the pages it
-    /// names as written since the anchor. Returns their numbers. A
-    /// machine without the log cannot say which pages changed, so asking
-    /// one is an error rather than an empty answer.
+    /// Reads KVM's dirty log (and drains any monitor-written dirty pages),
+    /// notes them as written since the anchor, and returns their deduplicated
+    /// page numbers.
     pub(crate) fn dirty_pages(&mut self) -> Result<Vec<usize>> {
         if self.dirty_log == crate::DirtyLog::Off {
             bail!("the machine runs without a dirty log");
         }
-        let pages = self.drain_dirty_log()?;
+        let mut pages = self.drain_dirty_log()?;
+        let had_monitor = !self.dev.monitor_dirty_pages.is_empty();
+        pages.append(&mut self.dev.monitor_dirty_pages);
+        if had_monitor {
+            pages.sort_unstable();
+            pages.dedup();
+        }
         self.checkpoints
             .since
             .extend(pages.iter().map(|&i| i as Page));
@@ -186,6 +210,39 @@ impl Machine {
             self.dev.ram.mark_page(page);
         }
         Ok(pages)
+    }
+
+    /// Whether this machine has any in-memory checkpoints recorded.
+    pub fn has_checkpoints(&self) -> bool {
+        !self.checkpoints.taken.is_empty()
+    }
+
+    /// Replaces the machine's active perturbation & guest-RNG reseed schedule
+    /// (used when branching from a checkpoint with a fresh seed/schedule).
+    pub fn set_schedule(&mut self, schedule: rewind_trace::schedule::Schedule) {
+        self.dev.schedule = schedule;
+    }
+
+    /// Returns a deterministic 256-bit hash of all guest physical RAM bytes
+    /// (for full-RAM rewind equivalence verification tests).
+    pub fn ram_hash(&self) -> [u8; 32] {
+        let mut s: [u64; 4] = [
+            0xcbf2_9ce4_8422_2325,
+            0x9e37_79b9_7f4a_7c15,
+            0xbf58_476d_1ce4_e5b9,
+            0x94d0_49bb_1331_11eb,
+        ];
+        for (i, &chunk) in self.dev.ram.as_slice().as_chunks::<8>().0.iter().enumerate() {
+            let word = u64::from_le_bytes(chunk);
+            let lane = &mut s[i & 3];
+            *lane = (*lane ^ word).wrapping_mul(0x0100_0000_01b3);
+            *lane ^= *lane >> 31;
+        }
+        let mut out = [0u8; 32];
+        for (i, lane) in s.iter().enumerate() {
+            out[i * 8..(i + 1) * 8].copy_from_slice(&lane.to_le_bytes());
+        }
+        out
     }
 
     /// The page the monitor writes into itself, which the dirty log does
@@ -223,6 +280,10 @@ impl Machine {
             devices,
             io: self.dev.io.clone(),
             switches: self.dev.switches.clone(),
+            schedule: self.dev.schedule.clone(),
+            idle: self.dev.idle,
+            net_rx_pending: self.dev.net_rx_pending,
+            stop: self.dev.stop,
             pages,
         });
         self.checkpoints.anchor = Some(id);
@@ -244,12 +305,24 @@ impl Machine {
         self.checkpoints.taken[id.0].step
     }
 
+    /// Puts a booted machine back as it was at checkpoint `id` purely in RAM
+    /// (zero external page store I/O), returning how many guest pages were
+    /// rewritten.
+    pub fn rewind_local(&mut self, id: CheckpointId) -> Result<usize> {
+        self.rewind_count(id, &BootOnlyPages)
+    }
+
     /// Puts the machine back as it was at checkpoint `id`, in place. The
     /// pages of a machine restored from keyframes come from `pages` when
     /// no checkpoint holds them. Takes out every int3 a debugger wrote,
     /// since the memory under them is the checkpoint's now, and leaves
     /// the debugger's traps to be set again.
     pub fn rewind(&mut self, id: CheckpointId, pages: &dyn Pages) -> Result<()> {
+        let _ = self.rewind_count(id, pages)?;
+        Ok(())
+    }
+
+    fn rewind_count(&mut self, id: CheckpointId, pages: &dyn Pages) -> Result<usize> {
         self.complete_pending_exit()?;
         let int3s: Vec<u64> = self.int3s.replaced.keys().copied().collect();
         for physical in int3s {
@@ -271,6 +344,7 @@ impl Machine {
                 .and_then(|s| s.checked_sub(RAM_BASE))
                 .map(|off| (off as usize / PAGE_SIZE) as Page),
         );
+        let rewritten = back.len();
         for page in back {
             let source = self.checkpoints.tree.source(id, page);
             if source == Source::Origin {
@@ -291,20 +365,30 @@ impl Machine {
         // The vCPU, the interrupt controllers and the monitor's state, and
         // a dirty log that starts afresh from the checkpoint's memory.
         let checkpoint = &self.checkpoints.taken[id.0];
-        let (cpu, irqchips, devices, io, switches) = (
+        let (cpu, irqchips, devices, io, switches, schedule, idle, net_rx_pending, stop) = (
             checkpoint.cpu.clone(),
             checkpoint.irqchips.clone(),
             checkpoint.devices.clone(),
             checkpoint.io.clone(),
             checkpoint.switches.clone(),
+            checkpoint.schedule.clone(),
+            checkpoint.idle,
+            checkpoint.net_rx_pending,
+            checkpoint.stop,
         );
         self.apply_state(&cpu, &irqchips, &devices)?;
         self.dev.io = io;
         self.dev.switches = switches;
+        self.dev.schedule = schedule;
+        self.dev.idle = idle;
+        self.dev.net_rx_pending = net_rx_pending;
+        self.dev.stop = stop;
+        self.dev.tx_pending = None;
+        self.dev.tx_queue.clear();
         self.dirty_pages()?;
         self.checkpoints.since.clear();
         self.checkpoints.anchor = Some(id);
-        Ok(())
+        Ok(rewritten)
     }
 
     /// Anchors a machine's memory origin to a just-captured full keyframe's
