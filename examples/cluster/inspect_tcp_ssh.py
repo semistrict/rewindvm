@@ -1,30 +1,36 @@
 #!/usr/bin/env python3
-"""General network-protocol inspection on a read-only Rewind cluster fork.
+"""General network-protocol inspection on a read-only Rewind cluster fork
+using **zero-port direct Python async streams** over gRPC ``Tunnel``.
 
-Demonstrates forwarding **arbitrary TCP protocols** (interactive TCP / SSH-style
-shell banner, HTTP, PostgreSQL, Redis, NATS, Chrome CDP, etc.) from the host
-into a read-only in-memory fork of a recorded cluster at any virtual timestamp:
+Demonstrates inspecting arbitrary TCP protocols (interactive TCP / SSH-style
+line protocols, HTTP, PostgreSQL, Redis, NATS, Chrome CDP, etc.) inside a
+read-only in-memory fork of a recorded cluster at any virtual timestamp —
+**without binding any local TCP port**:
 
   1. Records a tiny 1-node cluster running two TCP services inside the VM:
        - port 8080: an HTTP status endpoint
        - port 2222: an interactive bidirectional line protocol (same L4 TCP
-         transport used by `sshd` / `ssh -p <port> user@127.0.0.1`)
+         transport used by ``sshd`` / ``ssh``)
   2. Finishes recording the cluster cleanly to disk.
-  3. Opens a **read-only in-memory fork** at a past virtual timestamp using
-     `Cluster.forward_fork(...)` forwarding BOTH ports at once.
-  4. Talks to both services from outside host Python over normal host TCP
-     sockets, verifying full-duplex streaming + multi-KB payloads + zero
-     mutation to the recorded cluster on disk.
+  3. Opens a **read-only in-memory fork** at a past virtual timestamp via
+     ``Cluster.inspect(cluster_id, at_ms=ready_ms)``.
+  4. Dials BOTH guest services directly as Python async streams via
+     ``reader, writer = await session.open_connection("svc", port)``
+     multiplexed over the single gRPC ``Tunnel`` HTTP/2 connection — zero
+     local TCP ports opened!
 
-You can equally use the CLI with real OpenSSH (`sshd` on port 22 inside a VM):
-    rewind cluster forward <cluster> --at-ms 5000 -L 2222:node1:22
+Run with ``uv``:
+    uv run --with grpcio --with protobuf python3 examples/cluster/inspect_tcp_ssh.py
+
+For external CLI tools like real OpenSSH (``sshd`` on port 22 inside a VM),
+use CLI ``-L`` forwarding or ``async with session.local_proxy("node1", 22)``:
+    rewind cluster inspect <cluster> --at-ms 5000 -L 2222:node1:22
     ssh -p 2222 root@127.0.0.1
 """
 
 import asyncio
 import json
 import sys
-import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -106,28 +112,30 @@ async def main() -> None:
         run = await c.finish(verdict="passed")
         cluster_id = run["id"]
 
-    # 2. Open a READ-ONLY in-memory fork at `ready_ms` (before shutdown!) and
-    #    forward BOTH ports from the host simultaneously.
-    async with Cluster.forward_fork(
-        cluster_id,
-        at_ms=ready_ms,
-        forwards=[("svc", 8080, 0), ("svc", 2222, 0)],
-    ) as fwd:
-        http_url = fwd.url("svc", 8080)
-        ssh_host, ssh_port = fwd.addr("svc", 2222)
+    # 2. Open a READ-ONLY in-memory fork at `ready_ms` (before shutdown!) with
+    #    ZERO local TCP ports — every connection is a native gRPC bidi stream!
+    async with Cluster.inspect(cluster_id, at_ms=ready_ms) as session:
+        assert session.forwards == []
 
-        # Test multi-segment (>8 KiB) HTTP JSON response from outside Python.
-        def get_http() -> dict:
-            with urllib.request.urlopen(f"{http_url}/inspect?from=host", timeout=10) as r:
-                return json.loads(r.read().decode("utf-8"))
-
-        http_data = await asyncio.to_thread(get_http)
+        # 2a. Multi-segment (>8 KiB) HTTP JSON request directly over gRPC Tunnel stream.
+        http_r, http_w = await session.open_connection("svc", 8080)
+        http_w.write(
+            b"GET /inspect?from=grpc-stream HTTP/1.1\r\n"
+            b"Host: svc\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        await http_w.drain()
+        raw_http = await asyncio.wait_for(http_r.read(), timeout=10)
+        http_w.close()
+        await http_w.wait_closed()
+        _, body = raw_http.split(b"\r\n\r\n", 1)
+        http_data = json.loads(body.decode("utf-8"))
         assert http_data["service"] == "guest-http", http_data
-        assert http_data["path"] == "/inspect?from=host", http_data
+        assert http_data["path"] == "/inspect?from=grpc-stream", http_data
         assert len(http_data["payload"]) == 8192
 
-        # Test interactive full-duplex TCP/SSH-style banner + command loop.
-        reader, writer = await asyncio.open_connection(ssh_host, ssh_port)
+        # 2b. Full-duplex interactive TCP / SSH-style session directly over gRPC Tunnel.
+        reader, writer = await session.open_connection("svc", 2222)
         banner = (await asyncio.wait_for(reader.readline(), timeout=10)).decode().strip()
         assert banner == "SSH-2.0-RewindMock_1.0", banner
 
@@ -148,6 +156,7 @@ async def main() -> None:
             {
                 "cluster_id": cluster_id,
                 "fork_at_ms": ready_ms,
+                "local_tcp_ports_bound": 0,
                 "http_bytes": len(http_data["payload"]),
                 "ssh_banner": banner,
                 "ssh_replies": [reply1, reply2],

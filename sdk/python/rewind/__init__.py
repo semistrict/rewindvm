@@ -1,8 +1,7 @@
 """Async Python SDK for Rewind VM multi-node deterministic cluster simulation.
 
-Speaks NDJSON-RPC 2.0 to ``rewind cluster serve`` over stdin/stdout (default)
-or a Unix domain socket using ``asyncio``. Zero third-party dependencies —
-stdlib only.
+Speaks gRPC (``rewind.cluster.v1.ClusterService``) to ``rewind cluster serve``
+over a Unix domain socket (default) or TCP using ``grpc.aio``.
 
 Example::
 
@@ -21,7 +20,8 @@ Example::
 """
 
 from . import guest
-from .cluster import Cluster, ClusterForward
+from .cluster import Cluster, ClusterInspection, LocalTcpProxy
+from .grpc_client import TunnelReader, TunnelWriter
 from .hid import (
     ABS_X,
     ABS_Y,
@@ -48,11 +48,14 @@ from .types import (
 __all__ = [
     "Cluster",
     "ClusterError",
-    "ClusterForward",
+    "ClusterInspection",
     "DeadlockError",
+    "LocalTcpProxy",
     "Nemesis",
     "NodeHandle",
     "SignalEvent",
+    "TunnelReader",
+    "TunnelWriter",
     "guest",
     "EV_SYN",
     "EV_KEY",

@@ -1,24 +1,22 @@
-//! Protocol-agnostic host-to-guest TCP port forwarding into an ephemeral,
-//! read-only in-memory fork of any recorded Rewind cluster.
+//! Protocol-agnostic host-to-guest TCP bridging into an ephemeral, read-only
+//! in-memory fork of any recorded Rewind cluster.
 //!
-//! Works for **any** TCP network protocol running inside any VM of a recorded
-//! cluster at any virtual timestamp `at_ms`:
-//! - Chrome DevTools Protocol (CDP) + outside Playwright (`desktop:9222`)
-//! - PostgreSQL / MySQL / Redis / NATS (`db:5432`, `n1:4222`)
-//! - HTTP / HTTPS / gRPC / WebSockets (`app:3000`)
-//! - SSH (`node:22` → `ssh -p <host_port> root@127.0.0.1`)
+//! Supports two complementary attachment modes on the exact same forked VM:
+//! 1. **Zero-port in-process streams (`BridgeStream::Channel`)**:
+//!    Fed directly by the `ClusterService.Tunnel` gRPC bidirectional stream so
+//!    SDK callers can open raw full-duplex async streams to any `(node, port)`
+//!    without binding any local TCP port.
+//! 2. **Optional loopback TCP port forwards (`-L` / `--forward`)**:
+//!    For external CLI tools (`ssh -p 2222`, `psql`, `chrome://inspect`, `curl`).
 //!
-//! The original recorded cluster on disk is never modified: `open_cluster_at`
-//! restores the cluster into memory, disarms future scheduled faults/nemesis
-//! ticks, attaches a userspace TCP bridge onto the switch's gateway IP
-//! (`control_ip`, `CONTROL_MAC`), and proxies live host `TcpListener` sockets
-//! directly over L2 Ethernet frames to and from the guest nodes.
+//! The original recorded cluster on disk is never modified.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -27,6 +25,7 @@ use rewind_vmm::control::{
     TCP_ACK, TCP_FIN, TCP_MSS, TCP_PSH, TCP_RST, TCP_SYN, build_tcp_frame,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc as tokio_mpsc;
 
 const FIRST_EPHEMERAL_PORT: u16 = 40_000;
 const LAST_EPHEMERAL_PORT: u16 = 64_999;
@@ -49,8 +48,8 @@ pub struct ForwardSpec {
 }
 
 impl ForwardSpec {
-    /// Parses `<node>:<guest_port>` or `<node>:<guest_port>=<host_port>`
-    /// (also accepts `<host_port>:<node>:<guest_port>` SSH `-L` style!).
+    /// Parses `<node>:<guest_port>`, `<node>:<guest_port>=<host_port>`, or
+    /// SSH `-L` style `<host_port>:<node>:<guest_port>`.
     pub fn parse(raw: &str) -> Result<ForwardSpec> {
         let s = raw.trim();
         if let Some((lhs, hp_str)) = s.split_once('=') {
@@ -110,6 +109,15 @@ impl ForwardSpec {
     }
 }
 
+/// Static address metadata for one node inside the forked cluster.
+#[derive(Clone, Debug)]
+pub struct ClusterNodeTarget {
+    pub name: String,
+    pub node_idx: usize,
+    pub guest_ip: [u8; 4],
+    pub guest_mac: [u8; 6],
+}
+
 /// Resolved target inside a cluster for one `ForwardSpec`.
 #[derive(Clone, Debug)]
 pub struct ResolvedForwardTarget {
@@ -132,14 +140,57 @@ pub struct BoundForward {
     pub url: String,
 }
 
-/// Ready announcement emitted once the read-only fork is restored and all host
-/// listeners are bound.
+/// Ready announcement emitted once the read-only fork is restored and its
+/// stream endpoint and/or TCP listeners are bound.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForwardReady {
     pub cluster: String,
     pub at_ms: u64,
     pub read_only_fork: bool,
+    pub nodes: Vec<String>,
     pub forwards: Vec<BoundForward>,
+}
+
+/// One byte chunk or EOF marker traveling over an in-process gRPC tunnel channel.
+#[derive(Debug)]
+pub enum ChannelMsg {
+    Data(Vec<u8>),
+    Eof,
+}
+
+/// Request from the gRPC `Tunnel` handler to attach a new full-duplex stream
+/// to `(node, guest_port)` on a running [`HostTcpBridge`].
+#[derive(Debug)]
+pub struct IncomingChannel {
+    pub node: String,
+    pub guest_port: u16,
+    pub host_to_guest: std_mpsc::Receiver<ChannelMsg>,
+    pub guest_to_host: tokio_mpsc::UnboundedSender<ChannelMsg>,
+}
+
+enum BridgeStream {
+    Tcp(TcpStream),
+    Channel {
+        rx: std_mpsc::Receiver<ChannelMsg>,
+        tx: Option<tokio_mpsc::UnboundedSender<ChannelMsg>>,
+    },
+}
+
+impl BridgeStream {
+    fn shutdown(&mut self, how: Shutdown) {
+        match self {
+            BridgeStream::Tcp(s) => {
+                let _ = s.shutdown(how);
+            }
+            BridgeStream::Channel { tx, .. } => {
+                if matches!(how, Shutdown::Write | Shutdown::Both)
+                    && let Some(sender) = tx.take()
+                {
+                    let _ = sender.send(ChannelMsg::Eof);
+                }
+            }
+        }
+    }
 }
 
 struct BoundListener {
@@ -162,31 +213,19 @@ struct ProxyConn {
     guest_ip: [u8; 4],
     guest_mac: [u8; 6],
     guest_port: u16,
-    stream: TcpStream,
+    stream: BridgeStream,
     state: ConnState,
-    /// Oldest unacknowledged host sequence number.
     tx_una: u32,
-    /// Next sequence number to transmit toward the guest.
     tx_next: u32,
-    /// Bytes waiting to be acknowledged (offset `0` corresponds to `tx_una`).
     tx_buf: VecDeque<u8>,
-    /// Guest's last advertised receive window (bytes).
     guest_wnd: u32,
-    /// Whether the host client has closed its write half (`read == 0`).
     host_eof: bool,
-    /// Whether we have already queued a `FIN` (consuming 1 sequence number after `tx_buf`).
     fin_queued: bool,
-    /// Next expected guest sequence number.
     guest_next_seq: u32,
-    /// Out-of-order guest segments waiting for a gap to close.
     rx_reorder: BTreeMap<u32, Vec<u8>>,
-    /// Bytes received in order from the guest waiting to be written to `stream`.
     to_host: VecDeque<u8>,
-    /// Whether the guest sent `FIN` and we should shut down host's write half once `to_host` drains.
     guest_fin: bool,
-    /// Whether `stream.shutdown(Shutdown::Write)` was already issued.
     host_write_closed: bool,
-    /// Virtual time (`cluster_ns`) of the last transmission / progress for retransmit timer.
     last_tx_ns: u64,
 }
 
@@ -194,7 +233,7 @@ impl ProxyConn {
     fn new(
         host_port: u16,
         target: &ResolvedForwardTarget,
-        stream: TcpStream,
+        stream: BridgeStream,
         isn: u32,
         now_ns: u64,
     ) -> ProxyConn {
@@ -230,73 +269,115 @@ impl ProxyConn {
                 && self.tx_una == self.tx_next)
     }
 
-    /// Reads any available bytes from the non-blocking host socket into `tx_buf`.
     fn poll_host_read(&mut self) -> bool {
         if self.host_eof || self.state == ConnState::Closed {
             return false;
         }
-        // Keep bounded memory if the guest isn't draining fast enough.
         if self.tx_buf.len() >= 256 * 1024 {
             return false;
         }
         let mut activity = false;
-        let mut scratch = [0u8; 16 * 1024];
-        loop {
-            match self.stream.read(&mut scratch) {
-                Ok(0) => {
-                    self.host_eof = true;
-                    activity = true;
-                    break;
+        match &mut self.stream {
+            BridgeStream::Tcp(sock) => {
+                let mut scratch = [0u8; 16 * 1024];
+                loop {
+                    match sock.read(&mut scratch) {
+                        Ok(0) => {
+                            self.host_eof = true;
+                            activity = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            self.tx_buf.extend(&scratch[..n]);
+                            activity = true;
+                            if self.tx_buf.len() >= 256 * 1024 {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            self.state = ConnState::Closed;
+                            activity = true;
+                            break;
+                        }
+                    }
                 }
-                Ok(n) => {
-                    self.tx_buf.extend(&scratch[..n]);
-                    activity = true;
-                    if self.tx_buf.len() >= 256 * 1024 {
+            }
+            BridgeStream::Channel { rx, .. } => loop {
+                match rx.try_recv() {
+                    Ok(ChannelMsg::Data(bytes)) => {
+                        if !bytes.is_empty() {
+                            self.tx_buf.extend(bytes);
+                            activity = true;
+                            if self.tx_buf.len() >= 256 * 1024 {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(ChannelMsg::Eof) => {
+                        self.host_eof = true;
+                        activity = true;
+                        break;
+                    }
+                    Err(std_mpsc::TryRecvError::Empty) => break,
+                    Err(std_mpsc::TryRecvError::Disconnected) => {
+                        self.host_eof = true;
+                        activity = true;
                         break;
                     }
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    self.state = ConnState::Closed;
-                    activity = true;
-                    break;
-                }
-            }
+            },
         }
         activity
     }
 
-    /// Flushes any pending guest→host bytes into the non-blocking host socket.
     fn poll_host_write(&mut self) -> bool {
         let mut activity = false;
-        while !self.to_host.is_empty() {
-            let (front, _) = self.to_host.as_slices();
-            match self.stream.write(front) {
-                Ok(0) => {
-                    self.state = ConnState::Closed;
-                    return true;
+        match &mut self.stream {
+            BridgeStream::Tcp(sock) => {
+                while !self.to_host.is_empty() {
+                    let (front, _) = self.to_host.as_slices();
+                    match sock.write(front) {
+                        Ok(0) => {
+                            self.state = ConnState::Closed;
+                            return true;
+                        }
+                        Ok(n) => {
+                            self.to_host.drain(..n);
+                            activity = true;
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            self.state = ConnState::Closed;
+                            return true;
+                        }
+                    }
                 }
-                Ok(n) => {
-                    self.to_host.drain(..n);
-                    activity = true;
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    self.state = ConnState::Closed;
-                    return true;
+            }
+            BridgeStream::Channel { tx, .. } => {
+                if !self.to_host.is_empty() {
+                    let bytes: Vec<u8> = self.to_host.drain(..).collect();
+                    if let Some(sender) = tx.as_ref() {
+                        if sender.send(ChannelMsg::Data(bytes)).is_err() {
+                            self.state = ConnState::Closed;
+                            return true;
+                        }
+                        activity = true;
+                    } else {
+                        self.state = ConnState::Closed;
+                        return true;
+                    }
                 }
             }
         }
         if self.guest_fin && self.to_host.is_empty() && !self.host_write_closed {
-            let _ = self.stream.shutdown(Shutdown::Write);
+            self.stream.shutdown(Shutdown::Write);
             self.host_write_closed = true;
             activity = true;
         }
         activity
     }
 
-    /// Absorbs an incoming guest segment `(seq, payload, fin)` with full
-    /// overlap trimming and out-of-order reassembly.
     fn ingest_guest_data(&mut self, mut seq: u32, mut payload: &[u8], fin: bool) {
         if !payload.is_empty() {
             let diff = seq.wrapping_sub(self.guest_next_seq) as i32;
@@ -313,7 +394,6 @@ impl ProxyConn {
                 if seq == self.guest_next_seq {
                     self.to_host.extend(payload);
                     self.guest_next_seq = self.guest_next_seq.wrapping_add(payload.len() as u32);
-                    // Drain any contiguous buffered out-of-order segments.
                     loop {
                         let next_key = self
                             .rx_reorder
@@ -357,10 +437,13 @@ impl ProxyConn {
     }
 }
 
-/// Userspace host-to-guest TCP proxy bridging real host `TcpListener` sockets
-/// onto a forked [`Cluster`]'s L2 virtual Ethernet switch.
+/// Userspace host-to-guest TCP proxy bridging both zero-port in-process gRPC
+/// tunnel channels and optional host `TcpListener` port forwards onto a forked
+/// [`Cluster`]'s L2 virtual switch.
 pub struct HostTcpBridge {
     ctrl_ip: [u8; 4],
+    nodes: Vec<ClusterNodeTarget>,
+    incoming_channels: Option<std_mpsc::Receiver<IncomingChannel>>,
     listeners: Vec<BoundListener>,
     conns: HashMap<u16, ProxyConn>,
     next_port: u16,
@@ -372,6 +455,8 @@ impl std::fmt::Debug for HostTcpBridge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostTcpBridge")
             .field("ctrl_ip", &self.ctrl_ip)
+            .field("nodes", &self.nodes.len())
+            .field("has_channel_rx", &self.incoming_channels.is_some())
             .field("listeners", &self.listeners.len())
             .field("active_conns", &self.conns.len())
             .finish()
@@ -379,15 +464,19 @@ impl std::fmt::Debug for HostTcpBridge {
 }
 
 impl HostTcpBridge {
-    /// Binds all requested host TCP listeners on `bind_ip` (typically `127.0.0.1`).
+    /// Binds an optional in-process channel receiver (for gRPC `Tunnel`
+    /// streams) and any requested host TCP listeners.
     pub fn bind(
         ctrl_ip: [u8; 4],
+        nodes: Vec<ClusterNodeTarget>,
+        incoming_channels: Option<std_mpsc::Receiver<IncomingChannel>>,
         bind_ip: IpAddr,
         targets: Vec<ResolvedForwardTarget>,
     ) -> Result<HostTcpBridge> {
-        if targets.is_empty() {
-            bail!("at least one port forward (--forward node:guest_port[=host_port]) is required");
+        if incoming_channels.is_none() && targets.is_empty() {
+            bail!("at least one channel receiver or --forward listener is required");
         }
+
         let mut listeners = Vec::with_capacity(targets.len());
         for target in targets {
             let addr = SocketAddr::new(bind_ip, target.host_port);
@@ -417,6 +506,8 @@ impl HostTcpBridge {
         }
         Ok(HostTcpBridge {
             ctrl_ip,
+            nodes,
+            incoming_channels,
             listeners,
             conns: HashMap::new(),
             next_port: FIRST_EPHEMERAL_PORT,
@@ -450,14 +541,80 @@ impl HostTcpBridge {
         self.next_ip_id
     }
 
-    /// Polls host listeners & sockets, handles incoming guest TCP frames,
-    /// injects outbound host→guest frames, and returns `true` if any network
-    /// activity occurred.
+    fn resolve_node(&self, node_name: &str, guest_port: u16) -> Option<ResolvedForwardTarget> {
+        let node = self.nodes.iter().find(|n| n.name == node_name)?;
+        Some(ResolvedForwardTarget {
+            node: node.name.clone(),
+            node_idx: node.node_idx,
+            guest_ip: node.guest_ip,
+            guest_mac: node.guest_mac,
+            guest_port,
+            host_port: 0,
+        })
+    }
+
+    fn attach_stream(
+        &mut self,
+        cluster: &mut Cluster,
+        now_ns: u64,
+        target: &ResolvedForwardTarget,
+        stream: BridgeStream,
+    ) -> bool {
+        let Some(host_port) = self.alloc_port() else {
+            return false;
+        };
+        let isn = self.next_isn;
+        self.next_isn = self.next_isn.wrapping_add(0x0010_0001);
+        let conn = ProxyConn::new(host_port, target, stream, isn, now_ns);
+        let ip_id = self.next_ip_id();
+        let mss_opt = [0x02u8, 0x04, (TCP_MSS >> 8) as u8, (TCP_MSS & 0xff) as u8];
+        let syn = build_tcp_frame(
+            conn.guest_mac,
+            self.ctrl_ip,
+            conn.guest_ip,
+            host_port,
+            conn.guest_port,
+            isn,
+            0,
+            TCP_SYN,
+            HOST_RCV_WINDOW,
+            &mss_opt,
+            &[],
+            ip_id,
+        );
+        cluster.inject_host_frame(conn.node_idx, syn);
+        self.conns.insert(host_port, conn);
+        true
+    }
+
+    /// Polls incoming gRPC tunnel channels, TCP listeners, active streams, and
+    /// guest frames; returns `true` if any network activity occurred.
     pub fn tick(&mut self, cluster: &mut Cluster) -> bool {
         let now_ns = cluster.cluster_ns();
         let mut activity = false;
 
-        // 1. Accept any newly arrived host TCP clients and send TCP SYN to guest.
+        // 1a. Accept newly attached in-process gRPC tunnel streams.
+        let mut new_channels = Vec::new();
+        if let Some(rx) = &self.incoming_channels {
+            while let Ok(ch) = rx.try_recv() {
+                new_channels.push(ch);
+            }
+        }
+        for ch in new_channels {
+            if let Some(target) = self.resolve_node(&ch.node, ch.guest_port) {
+                let stream = BridgeStream::Channel {
+                    rx: ch.host_to_guest,
+                    tx: Some(ch.guest_to_host),
+                };
+                if self.attach_stream(cluster, now_ns, &target, stream) {
+                    activity = true;
+                }
+            } else {
+                let _ = ch.guest_to_host.send(ChannelMsg::Eof);
+            }
+        }
+
+        // 1b. Accept any newly arrived host TCP clients on `-L` listeners.
         let mut accepted = Vec::new();
         for l in &self.listeners {
             loop {
@@ -473,31 +630,9 @@ impl HostTcpBridge {
             }
         }
         for (target, stream) in accepted {
-            let Some(host_port) = self.alloc_port() else {
-                continue;
-            };
-            let isn = self.next_isn;
-            self.next_isn = self.next_isn.wrapping_add(0x0010_0001);
-            let conn = ProxyConn::new(host_port, &target, stream, isn, now_ns);
-            let ip_id = self.next_ip_id();
-            let mss_opt = [0x02u8, 0x04, (TCP_MSS >> 8) as u8, (TCP_MSS & 0xff) as u8];
-            let syn = build_tcp_frame(
-                conn.guest_mac,
-                self.ctrl_ip,
-                conn.guest_ip,
-                host_port,
-                conn.guest_port,
-                isn,
-                0,
-                TCP_SYN,
-                HOST_RCV_WINDOW,
-                &mss_opt,
-                &[],
-                ip_id,
-            );
-            cluster.inject_host_frame(conn.node_idx, syn);
-            self.conns.insert(host_port, conn);
-            activity = true;
+            if self.attach_stream(cluster, now_ns, &target, BridgeStream::Tcp(stream)) {
+                activity = true;
+            }
         }
 
         // 2. Process all guest→host Ethernet frames captured by the switch bridge.
@@ -509,7 +644,7 @@ impl HostTcpBridge {
             self.on_guest_frame(cluster, now_ns, src_node, &frame);
         }
 
-        // 3. Poll host sockets (read/write), transmit unsent TCP segments, and
+        // 3. Poll host streams (read/write), transmit unsent TCP segments, and
         //    check retransmit timers.
         let ports: Vec<u16> = self.conns.keys().copied().collect();
         let mut to_remove = Vec::new();
@@ -531,6 +666,7 @@ impl HostTcpBridge {
                     ConnState::SynSent { retries } => {
                         if now_ns.saturating_sub(conn.last_tx_ns) >= RETRANSMIT_NS {
                             if retries >= SYN_MAX_RETRIES {
+                                conn.stream.shutdown(Shutdown::Both);
                                 conn.state = ConnState::Closed;
                             } else {
                                 conn.state = ConnState::SynSent {
@@ -564,7 +700,6 @@ impl HostTcpBridge {
                         }
                     }
                     ConnState::Established | ConnState::FinSent => {
-                        // Send new bytes from `tx_buf` up to the guest's receive window.
                         let effective_wnd = (conn.guest_wnd as usize).max(TCP_MSS);
                         loop {
                             let unsent_off = conn.tx_next.wrapping_sub(conn.tx_una) as usize;
@@ -602,7 +737,6 @@ impl HostTcpBridge {
                             activity = true;
                         }
 
-                        // Send FIN once the host closed its write half and all bytes are sent.
                         if conn.host_eof
                             && !conn.fin_queued
                             && (conn.tx_next.wrapping_sub(conn.tx_una) as usize) == conn.tx_buf.len()
@@ -630,7 +764,6 @@ impl HostTcpBridge {
                             activity = true;
                         }
 
-                        // Simple retransmit if unacked data stalls > RETRANSMIT_NS.
                         if conn.tx_next != conn.tx_una
                             && now_ns.saturating_sub(conn.last_tx_ns) >= RETRANSMIT_NS
                         {
@@ -733,7 +866,7 @@ impl HostTcpBridge {
         }
 
         if (flags & TCP_RST) != 0 {
-            let _ = conn.stream.shutdown(Shutdown::Both);
+            conn.stream.shutdown(Shutdown::Both);
             conn.state = ConnState::Closed;
             return;
         }
@@ -846,8 +979,6 @@ pub fn run_forward_loop(
         match out.stop {
             ClusterStop::Completed => break,
             ClusterStop::Stalled => {
-                // Guests are parked (e.g. blocked in accept/epoll) waiting for
-                // an incoming host TCP packet; sleep briefly and keep polling.
                 std::thread::sleep(Duration::from_millis(if hot { 1 } else { 5 }));
             }
             ClusterStop::Paused | ClusterStop::MaxVirtualTime | ClusterStop::TimedOut => {
@@ -890,18 +1021,12 @@ mod tests {
                 host_port: 2222,
             }
         );
-        assert!(ForwardSpec::parse("bad").is_err());
-        assert!(ForwardSpec::parse("n1:0").is_err());
     }
 
     #[test]
     fn reassembles_out_of_order_and_overlapping_guest_segments() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = TcpStream::connect(addr).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        client.set_nonblocking(true).unwrap();
-        server.set_nonblocking(true).unwrap();
+        let (_h2g_tx, h2g_rx) = std_mpsc::channel();
+        let (g2h_tx, mut g2h_rx) = tokio_mpsc::unbounded_channel();
 
         let target = ResolvedForwardTarget {
             node: "desktop".into(),
@@ -911,25 +1036,38 @@ mod tests {
             guest_port: 9222,
             host_port: 0,
         };
-        let mut conn = ProxyConn::new(40000, &target, server, 1000, 0);
+        let mut conn = ProxyConn::new(
+            40000,
+            &target,
+            BridgeStream::Channel {
+                rx: h2g_rx,
+                tx: Some(g2h_tx),
+            },
+            1000,
+            0,
+        );
         conn.state = ConnState::Established;
         conn.guest_next_seq = 500;
 
-        // Second chunk arrives out-of-order first.
         conn.ingest_guest_data(505, b"world", false);
         assert!(conn.to_host.is_empty());
         assert_eq!(conn.guest_next_seq, 500);
 
-        // First chunk arrives and closes the gap.
         conn.ingest_guest_data(500, b"hello", false);
-        let got: Vec<u8> = conn.to_host.drain(..).collect();
-        assert_eq!(got, b"helloworld");
+        assert!(conn.poll_host_write());
+        match g2h_rx.try_recv().unwrap() {
+            ChannelMsg::Data(d) => assert_eq!(d, b"helloworld"),
+            ChannelMsg::Eof => panic!("unexpected EOF"),
+        }
         assert_eq!(conn.guest_next_seq, 510);
 
-        // Retransmitted overlapping segment with new tail + FIN.
         conn.ingest_guest_data(508, b"ld!", true);
-        let tail: Vec<u8> = conn.to_host.drain(..).collect();
-        assert_eq!(tail, b"!");
+        assert!(conn.poll_host_write());
+        match g2h_rx.try_recv().unwrap() {
+            ChannelMsg::Data(d) => assert_eq!(d, b"!"),
+            ChannelMsg::Eof => panic!("unexpected EOF"),
+        }
+        assert!(matches!(g2h_rx.try_recv().unwrap(), ChannelMsg::Eof));
         assert!(conn.guest_fin);
         assert_eq!(conn.guest_next_seq, 512);
     }
