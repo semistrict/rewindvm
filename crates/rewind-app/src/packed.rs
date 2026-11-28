@@ -299,6 +299,19 @@ impl Engine for Answering {
             cancel,
         )
     }
+
+    fn cluster_frame_strip(
+        &self,
+        cluster_dir: &Path,
+        node: &str,
+        fps: u32,
+        max_width: u32,
+        show_input: bool,
+        cancel: &Cancel,
+    ) -> EngineResult<()> {
+        self.inner
+            .cluster_frame_strip(cluster_dir, node, fps, max_width, show_input, cancel)
+    }
 }
 
 #[cfg(test)]

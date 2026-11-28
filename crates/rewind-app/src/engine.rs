@@ -455,6 +455,22 @@ pub trait Engine: Send + Sync {
             message: "Video export requires the desktop rewind engine.".into(),
         })
     }
+
+    /// Runs a single linear replay pass (`rewind cluster frames`) to build a
+    /// low-res, deduplicated WebP scrub strip under `clusters/<id>/frames/<node>/`.
+    fn cluster_frame_strip(
+        &self,
+        _cluster_dir: &Path,
+        _node: &str,
+        _fps: u32,
+        _max_width: u32,
+        _show_input: bool,
+        _cancel: &Cancel,
+    ) -> EngineResult<()> {
+        Err(EngineError::Unanswered {
+            message: "Frame strip indexing requires the desktop rewind engine.".into(),
+        })
+    }
 }
 
 /// gdb's setting that lets its output scroll the terminal pane rather than
@@ -1248,6 +1264,45 @@ impl Engine for CliEngine {
         }
         if show_timestamp {
             args.push("--timestamp".into());
+        }
+        let mut noop = |_: &str| {};
+        let out = self.streamed(&args, cancel, &mut noop)?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(out.refusal())
+        }
+    }
+
+    fn cluster_frame_strip(
+        &self,
+        cluster_dir: &Path,
+        node: &str,
+        fps: u32,
+        max_width: u32,
+        show_input: bool,
+        cancel: &Cancel,
+    ) -> EngineResult<()> {
+        let id = cluster_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| EngineError::Failed {
+                command: "rewind cluster frames".into(),
+                message: format!("invalid cluster path {}", cluster_dir.display()),
+            })?;
+        let mut args: Vec<OsString> = vec![
+            "cluster".into(),
+            "frames".into(),
+            id.into(),
+            "--node".into(),
+            node.into(),
+            "--fps".into(),
+            fps.to_string().into(),
+            "--max-width".into(),
+            max_width.to_string().into(),
+        ];
+        if !show_input {
+            args.push("--no-input".into());
         }
         let mut noop = |_: &str| {};
         let out = self.streamed(&args, cancel, &mut noop)?;
