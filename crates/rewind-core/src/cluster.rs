@@ -1369,6 +1369,117 @@ impl ClusterRun {
         })
     }
 
+    /// Replays this cluster run in one linear pass and builds a low-resolution,
+    /// content-deduplicated WebP scrub strip under `clusters/<id>/frames/<node>/`
+    /// for instant 60 fps timeline scrubbing in `rewind-app`.
+    pub fn export_frame_strip(
+        &self,
+        home: &Home,
+        node_name: &str,
+        fps: u32,
+        max_width: u32,
+        show_input: bool,
+    ) -> Result<crate::frame_strip::FrameStripStats> {
+        if fps == 0 || fps > 60 {
+            bail!("fps must be between 1 and 60 (got {fps})");
+        }
+        let node_idx = self
+            .manifest
+            .nodes
+            .iter()
+            .position(|n| n.name == node_name)
+            .with_context(|| {
+                let names: Vec<&str> = self
+                    .manifest
+                    .nodes
+                    .iter()
+                    .map(|n| n.name.as_str())
+                    .collect();
+                format!(
+                    "cluster {} has no node {node_name:?} (nodes: {})",
+                    self.manifest.id,
+                    names.join(", ")
+                )
+            })?;
+        let node = &self.manifest.nodes[node_idx];
+        if !node.display {
+            bail!(
+                "node {node_name:?} in cluster {} was recorded without display=true (no /dev/fb0)",
+                self.manifest.id
+            );
+        }
+
+        let width = node
+            .display_width
+            .unwrap_or(rewind_vmm::pv::FB_DEFAULT_WIDTH);
+        let height = node
+            .display_height
+            .unwrap_or(rewind_vmm::pv::FB_DEFAULT_HEIGHT);
+        let end_ns = self.manifest.outcome.as_ref().map(|o| o.cluster_ns);
+
+        let mut cluster = self.open_cluster_at(home, 0)?;
+        let mut noop = NoopObserver;
+        let mut hid_overlay = if show_input {
+            let network: NetSwitchConfig =
+                serde_json::from_value(self.manifest.network_json.clone())
+                    .context("decoding cluster network configuration for HID overlay")?;
+            Some(crate::video_overlay::HidOverlay::from_faults(
+                &network.faults,
+                node_idx,
+            ))
+        } else {
+            None
+        };
+
+        let mut writer = crate::frame_strip::FrameStripWriter::create(
+            &self.dir, node_name, fps, max_width, show_input,
+        )?;
+        let mut scratch = Vec::new();
+        let mut frames = 0u64;
+
+        loop {
+            let target_ns = frames.saturating_mul(1_000_000_000) / u64::from(fps);
+            if let Some(end) = end_ns
+                && target_ns > end
+            {
+                break;
+            }
+            let outcome = if target_ns > cluster.cluster_ns() || frames == 0 {
+                Some(cluster.run(&mut noop, Some(target_ns), None)?)
+            } else {
+                None
+            };
+
+            let fb = cluster.read_node_framebuffer(node_idx)?;
+            let (fw, fh) = match &fb {
+                Some((info, pixels)) => {
+                    pack_bgr0_frame(info.width, info.height, info.stride, pixels, &mut scratch);
+                    (info.width, info.height)
+                }
+                None => {
+                    let needed = (width as usize) * (height as usize) * 4;
+                    scratch.resize(needed, 0);
+                    scratch.fill(0);
+                    (width, height)
+                }
+            };
+
+            if let Some(overlay) = hid_overlay.as_mut() {
+                overlay.draw(&mut scratch, fw, fh, target_ns);
+            }
+            writer.push_bgr0(target_ns / 1_000_000, fw, fh, &scratch)?;
+            frames += 1;
+
+            if let Some(o) = outcome
+                && o.stop != ClusterStop::Paused
+            {
+                break;
+            }
+        }
+
+        writer.finish()
+    }
+
     /// Executes and records a [`PreparedCluster`] into `home`.
     pub fn record(
         home: &Home,

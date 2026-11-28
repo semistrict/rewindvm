@@ -1,16 +1,17 @@
-//! The Screen right-hand tab: deterministic guest framebuffer (`/dev/fb0`)
-//! viewer synchronized with the cluster virtual-time playhead, paravirtual HID
-//! overlay (`--show-input`), playback controls, PNG/MP4 export, and a clickable
-//! HID input event timeline (mouse clicks, keypresses, scrolls, moves).
+//! The Screen right-hand tab: instant 60 fps low-res WebP scrub strip
+//! (`clusters/<id>/frames/<node>/`) synchronized with the cluster virtual-time
+//! playhead, optional full-resolution on-demand HD frame rendering, playback
+//! controls, PNG/MP4 export, and a clickable HID input event timeline.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
     Context, Div, FontWeight, Image, ImageFormat, ObjectFit, ScrollStrategy, SharedString,
     UniformListScrollHandle, div, img, prelude::*, px, rgb, rgba, uniform_list,
 };
+use serde::Deserialize;
 
 use crate::cluster::{ClusterData, ClusterHidAction, HidActionKind, format_virtual_ns};
 use crate::engine::{Cancel, EngineError};
@@ -19,11 +20,14 @@ use crate::theme::{self, layout, size};
 use crate::ui::scrubber::{NoticeAction, NoticeTone, Scrubber};
 use crate::ui::tabs::RightTab;
 
-/// Maximum cached decoded framebuffer frames kept in memory per cluster.
-const MAX_CACHED_FRAMES: usize = 64;
+/// Maximum cached full-res on-demand HD frames kept in memory.
+const MAX_CACHED_HD_FRAMES: usize = 32;
 
-/// Step size in virtual milliseconds during Play mode.
-const PLAY_STEP_MS: u64 = 500;
+/// Default low-res WebP scrub strip sample rate (10 fps = 100 ms steps).
+const STRIP_FPS: u32 = 10;
+
+/// Default maximum width in pixels for the low-res WebP scrub strip (16:9 -> 480x270).
+const STRIP_MAX_WIDTH: u32 = 480;
 
 /// Filter for the Screen tab's recorded HID input timeline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -35,7 +39,87 @@ pub enum HidFilter {
     All,
 }
 
-/// Cache key for a rendered cluster framebuffer frame.
+#[derive(Deserialize)]
+struct StripEntryDisk {
+    ms: u64,
+    file: String,
+}
+
+#[derive(Deserialize)]
+struct StripIndexDisk {
+    version: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    show_input: bool,
+    frames: Vec<StripEntryDisk>,
+}
+
+/// Decoded, deduplicated low-res WebP scrub strip held in RAM for 0 ms scrubbing.
+struct LoadedStrip {
+    cluster_dir: PathBuf,
+    node_name: String,
+    width: u32,
+    height: u32,
+    fps: u32,
+    show_input: bool,
+    total_bytes: u64,
+    /// Sorted `(virtual_ms, filename)` timeline entries.
+    samples: Vec<(u64, String)>,
+    /// Unique decoded `Image` objects keyed by filename (identical frames share one `Arc`).
+    images: HashMap<String, Arc<Image>>,
+}
+
+impl LoadedStrip {
+    fn load(cluster_dir: &Path, node_name: &str) -> Option<LoadedStrip> {
+        let dir = cluster_dir.join("frames").join(node_name);
+        let idx_bytes = std::fs::read(dir.join("index.json")).ok()?;
+        let idx: StripIndexDisk = serde_json::from_slice(&idx_bytes).ok()?;
+        if idx.version != 1 || idx.frames.is_empty() {
+            return None;
+        }
+        let mut images: HashMap<String, Arc<Image>> = HashMap::new();
+        let mut total_bytes = idx_bytes.len() as u64;
+        for entry in &idx.frames {
+            if !images.contains_key(&entry.file) {
+                let webp = std::fs::read(dir.join(&entry.file)).ok()?;
+                total_bytes += webp.len() as u64;
+                images.insert(
+                    entry.file.clone(),
+                    Arc::new(Image::from_bytes(ImageFormat::Webp, webp)),
+                );
+            }
+        }
+        let samples = idx.frames.into_iter().map(|e| (e.ms, e.file)).collect();
+        Some(LoadedStrip {
+            cluster_dir: cluster_dir.to_path_buf(),
+            node_name: node_name.to_string(),
+            width: idx.width,
+            height: idx.height,
+            fps: idx.fps,
+            show_input: idx.show_input,
+            total_bytes,
+            samples,
+            images,
+        })
+    }
+
+    fn matches(&self, cluster_dir: &Path, node_name: &str, show_input: bool) -> bool {
+        self.cluster_dir == cluster_dir
+            && self.node_name == node_name
+            && self.show_input == show_input
+    }
+
+    /// Nearest frame at or before `at_ms` (0 ms O(log N) lookup).
+    fn frame_at(&self, at_ms: u64) -> Option<(u64, Arc<Image>)> {
+        let pos = self.samples.partition_point(|(ms, _)| *ms <= at_ms);
+        let idx = pos.saturating_sub(1);
+        let (ms, file) = self.samples.get(idx)?;
+        Some((*ms, self.images.get(file)?.clone()))
+    }
+}
+
+/// Cache key for a full-resolution on-demand HD framebuffer frame.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FrameKey {
     pub cluster_dir: PathBuf,
@@ -51,6 +135,14 @@ struct InFlightFrame {
     cancel: Cancel,
 }
 
+struct InFlightStrip {
+    request: Request,
+    cluster_dir: PathBuf,
+    node_name: String,
+    show_input: bool,
+    cancel: Cancel,
+}
+
 /// UI state for the Screen tab inside `Scrubber`.
 pub struct ScreenPanel {
     pub node_idx: Option<usize>,
@@ -59,10 +151,14 @@ pub struct ScreenPanel {
     pub hid_filter: HidFilter,
     pub hid_scroll: UniformListScrollHandle,
     pub playing: bool,
-    current: Option<(FrameKey, Arc<Image>)>,
-    cache: HashMap<FrameKey, Arc<Image>>,
-    cache_order: VecDeque<FrameKey>,
-    loading: Option<InFlightFrame>,
+    /// In-memory low-res WebP scrub strip (0 ms dragging + 10 fps playback).
+    strip: Option<LoadedStrip>,
+    building_strip: Option<InFlightStrip>,
+    /// Currently displayed image + whether it is full-res HD.
+    current: Option<(u64, bool, Arc<Image>)>,
+    hd_cache: HashMap<FrameKey, Arc<Image>>,
+    hd_cache_order: VecDeque<FrameKey>,
+    loading_hd: Option<InFlightFrame>,
     error: Option<String>,
     exporting: Option<String>,
 }
@@ -76,10 +172,12 @@ impl Default for ScreenPanel {
             hid_filter: HidFilter::Actions,
             hid_scroll: UniformListScrollHandle::new(),
             playing: false,
+            strip: None,
+            building_strip: None,
             current: None,
-            cache: HashMap::new(),
-            cache_order: VecDeque::new(),
-            loading: None,
+            hd_cache: HashMap::new(),
+            hd_cache_order: VecDeque::new(),
+            loading_hd: None,
             error: None,
             exporting: None,
         }
@@ -87,30 +185,36 @@ impl Default for ScreenPanel {
 }
 
 impl ScreenPanel {
-    /// Cancels any in-flight frame replay process and pauses playback.
+    /// Cancels any in-flight HD frame or strip build and pauses playback.
     pub fn cancel_in_flight(&mut self) {
-        if let Some(flight) = self.loading.take() {
+        if let Some(flight) = self.loading_hd.take() {
             flight.cancel.cancel();
+        }
+        if let Some(strip) = self.building_strip.take() {
+            strip.cancel.cancel();
         }
         self.playing = false;
     }
 
-    fn cache_insert(&mut self, key: FrameKey, image: Arc<Image>) {
-        if !self.cache.contains_key(&key) {
-            if self.cache_order.len() >= MAX_CACHED_FRAMES
-                && let Some(oldest) = self.cache_order.pop_front()
+    fn hd_cache_insert(&mut self, key: FrameKey, image: Arc<Image>) {
+        if !self.hd_cache.contains_key(&key) {
+            if self.hd_cache_order.len() >= MAX_CACHED_HD_FRAMES
+                && let Some(oldest) = self.hd_cache_order.pop_front()
             {
-                self.cache.remove(&oldest);
+                self.hd_cache.remove(&oldest);
             }
-            self.cache_order.push_back(key.clone());
+            self.hd_cache_order.push_back(key.clone());
         }
-        self.cache.insert(key, image);
+        self.hd_cache.insert(key, image);
     }
 }
 
 impl Scrubber {
-    /// Ensures the Screen tab's framebuffer image matches the current cluster
-    /// virtual timestamp and toggle settings.
+    /// Updates the Screen tab immediately when the playhead moves:
+    /// - If the low-res WebP scrub strip is loaded, swaps the frame in 0 ms.
+    /// - If the strip is already on disk, loads it in ~2 ms and swaps immediately.
+    /// - Otherwise kicks off ONE single background pass to build & cache the
+    ///   low-res WebP strip on disk so every scrub afterward is 0 ms instant.
     pub(super) fn screen_playhead_moved(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session.as_ref() else {
             return;
@@ -132,7 +236,163 @@ impl Scrubber {
         self.screen_panel.node_idx = Some(node_idx);
 
         let now_ns = self.current_cluster_ns().unwrap_or(0);
-        // Quantize to 10 ms buckets so nearby scrubber steps hit the cache.
+        let at_ms = now_ns / 1_000_000;
+        let node_name = cluster.nodes[node_idx].name.clone();
+        let show_input = self.screen_panel.show_input;
+        let show_timestamp = self.screen_panel.show_timestamp;
+
+        // If an exact HD frame is already cached for this moment, prefer it.
+        let hd_key = FrameKey {
+            cluster_dir: cluster.dir.clone(),
+            node_name: node_name.clone(),
+            at_ms: (at_ms / 10) * 10,
+            show_input,
+            show_timestamp,
+        };
+        if let Some(hd) = self.screen_panel.hd_cache.get(&hd_key).cloned() {
+            self.screen_panel.current = Some((hd_key.at_ms, true, hd));
+            self.screen_panel.error = None;
+            cx.notify();
+            return;
+        }
+
+        // 1. Check in-memory WebP strip first (0 ms O(log N) lookup).
+        if !self
+            .screen_panel
+            .strip
+            .as_ref()
+            .is_some_and(|s| s.matches(&cluster.dir, &node_name, show_input))
+        {
+            // Try loading an existing cached WebP strip from disk (~2 ms).
+            if let Some(loaded) = LoadedStrip::load(&cluster.dir, &node_name)
+                && loaded.show_input == show_input
+            {
+                self.screen_panel.strip = Some(loaded);
+            } else {
+                self.screen_panel.strip = None;
+            }
+        }
+
+        if let Some(strip) = self.screen_panel.strip.as_ref()
+            && !show_timestamp
+            && let Some((sample_ms, image)) = strip.frame_at(at_ms)
+        {
+            self.screen_panel.current = Some((sample_ms, false, image));
+            self.screen_panel.error = None;
+            cx.notify();
+            return;
+        }
+
+        // 2. No matching strip yet: kick off ONE background pass to build the
+        //    low-res WebP scrub strip on disk (480p, 10 fps, deduplicated).
+        if !show_timestamp {
+            self.ensure_screen_strip(cluster.dir.clone(), node_name, show_input, cx);
+        } else {
+            self.request_hd_screen_frame(cx);
+        }
+    }
+
+    fn ensure_screen_strip(
+        &mut self,
+        cluster_dir: PathBuf,
+        node_name: String,
+        show_input: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.screen_panel.building_strip.as_ref().is_some_and(|b| {
+            b.cluster_dir == cluster_dir && b.node_name == node_name && b.show_input == show_input
+        }) {
+            return;
+        }
+        if let Some(prev) = self.screen_panel.building_strip.take() {
+            prev.cancel.cancel();
+        }
+
+        let request = self.requests.issue();
+        let cancel = Cancel::default();
+        self.screen_panel.building_strip = Some(InFlightStrip {
+            request,
+            cluster_dir: cluster_dir.clone(),
+            node_name: node_name.clone(),
+            show_input,
+            cancel: cancel.clone(),
+        });
+        self.screen_panel.error = None;
+        cx.notify();
+
+        let engine = self.engine.clone();
+        let dir_for_bg = cluster_dir.clone();
+        let node_for_bg = node_name.clone();
+        let task = cx.background_executor().spawn(async move {
+            engine.cluster_frame_strip(
+                &dir_for_bg,
+                &node_for_bg,
+                STRIP_FPS,
+                STRIP_MAX_WIDTH,
+                show_input,
+                &cancel,
+            )?;
+            Ok(LoadedStrip::load(&dir_for_bg, &node_for_bg))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let result: Result<Option<LoadedStrip>, EngineError> = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let matches = this
+                    .screen_panel
+                    .building_strip
+                    .as_ref()
+                    .is_some_and(|b| b.request == request);
+                if !matches {
+                    return;
+                }
+                this.screen_panel.building_strip = None;
+                match result {
+                    Ok(Some(loaded)) => {
+                        let now_ms = this.current_cluster_ns().unwrap_or(0) / 1_000_000;
+                        if let Some((sample_ms, image)) = loaded.frame_at(now_ms) {
+                            this.screen_panel.current = Some((sample_ms, false, image));
+                        }
+                        this.screen_panel.strip = Some(loaded);
+                        this.screen_panel.error = None;
+                        if this.screen_panel.playing && this.right_tab == RightTab::Screen {
+                            this.schedule_screen_play_tick(cx);
+                        }
+                    }
+                    Ok(None) => {
+                        this.screen_panel.error =
+                            Some("Frame strip completed but index.json was empty.".into());
+                    }
+                    Err(EngineError::Cancelled) => {}
+                    Err(e) => {
+                        this.screen_panel.playing = false;
+                        this.screen_panel.error = Some(e.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Renders a single exact full-resolution (`1280×720`) frame at the current
+    /// playhead millisecond on demand.
+    fn request_hd_screen_frame(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let Some(cluster) = session.cluster.clone() else {
+            return;
+        };
+        let Some(node_idx) = self
+            .screen_panel
+            .node_idx
+            .filter(|&i| cluster.nodes.get(i).is_some_and(|n| n.display))
+            .or_else(|| cluster.default_display_node(session.cluster_node))
+        else {
+            return;
+        };
+        let now_ns = self.current_cluster_ns().unwrap_or(0);
         let at_ms = (now_ns / 10_000_000) * 10;
         let node_name = cluster.nodes[node_idx].name.clone();
         let key = FrameKey {
@@ -142,35 +402,26 @@ impl Scrubber {
             show_input: self.screen_panel.show_input,
             show_timestamp: self.screen_panel.show_timestamp,
         };
-
-        if let Some(cached) = self.screen_panel.cache.get(&key).cloned() {
-            if let Some(flight) = self.screen_panel.loading.take() {
-                flight.cancel.cancel();
-            }
-            self.screen_panel.current = Some((key, cached));
+        if let Some(cached) = self.screen_panel.hd_cache.get(&key).cloned() {
+            self.screen_panel.current = Some((at_ms, true, cached));
             self.screen_panel.error = None;
             cx.notify();
-            if self.screen_panel.playing {
-                self.schedule_screen_play_tick(cx);
-            }
             return;
         }
-
         if self
             .screen_panel
-            .loading
+            .loading_hd
             .as_ref()
             .is_some_and(|f| f.key == key)
         {
             return;
         }
-        if let Some(prev) = self.screen_panel.loading.take() {
+        if let Some(prev) = self.screen_panel.loading_hd.take() {
             prev.cancel.cancel();
         }
-
         let request = self.requests.issue();
         let cancel = Cancel::default();
-        self.screen_panel.loading = Some(InFlightFrame {
+        self.screen_panel.loading_hd = Some(InFlightFrame {
             request,
             key: key.clone(),
             cancel: cancel.clone(),
@@ -192,32 +443,28 @@ impl Scrubber {
                 &cancel,
             )
         });
-
         cx.spawn(async move |this, cx| {
             let result = render.await;
             let _ = this.update(cx, |this, cx| {
                 let matches = this
                     .screen_panel
-                    .loading
+                    .loading_hd
                     .as_ref()
                     .is_some_and(|f| f.request == request);
                 if !matches {
                     return;
                 }
-                this.screen_panel.loading = None;
+                this.screen_panel.loading_hd = None;
                 match result {
                     Ok(bytes) => {
                         let image = Arc::new(Image::from_bytes(ImageFormat::Bmp, bytes));
-                        this.screen_panel.cache_insert(key.clone(), image.clone());
-                        this.screen_panel.current = Some((key, image));
+                        this.screen_panel
+                            .hd_cache_insert(key.clone(), image.clone());
+                        this.screen_panel.current = Some((key.at_ms, true, image));
                         this.screen_panel.error = None;
-                        if this.screen_panel.playing && this.right_tab == RightTab::Screen {
-                            this.schedule_screen_play_tick(cx);
-                        }
                     }
                     Err(EngineError::Cancelled) => {}
                     Err(e) => {
-                        this.screen_panel.playing = false;
                         this.screen_panel.error = Some(e.to_string());
                     }
                 }
@@ -228,9 +475,14 @@ impl Scrubber {
     }
 
     fn schedule_screen_play_tick(&self, cx: &mut Context<Self>) {
+        let step_ms = self
+            .screen_panel
+            .strip
+            .as_ref()
+            .map_or(100, |s| (1000 / s.fps.max(1)) as u64);
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(120))
+                .timer(std::time::Duration::from_millis(step_ms))
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !this.screen_panel.playing || this.right_tab != RightTab::Screen {
@@ -241,13 +493,14 @@ impl Scrubber {
                     return;
                 };
                 let now_ns = this.current_cluster_ns().unwrap_or(0);
-                let next_ns = now_ns.saturating_add(PLAY_STEP_MS * 1_000_000);
+                let next_ns = now_ns.saturating_add(step_ms * 1_000_000);
                 if next_ns >= cluster.total_ns {
                     this.screen_panel.playing = false;
                     this.jump_to_cluster_ns(cluster.total_ns, cx);
                     return;
                 }
                 this.jump_to_cluster_ns(next_ns, cx);
+                this.schedule_screen_play_tick(cx);
             });
         })
         .detach();
@@ -274,11 +527,9 @@ impl Scrubber {
         let Some(cluster) = self.session.as_ref().and_then(|s| s.cluster.clone()) else {
             return;
         };
-        let Some(node_idx) = self
-            .screen_panel
-            .node_idx
-            .or_else(|| cluster.default_display_node(self.session.as_ref().and_then(|s| s.cluster_node)))
-        else {
+        let Some(node_idx) = self.screen_panel.node_idx.or_else(|| {
+            cluster.default_display_node(self.session.as_ref().and_then(|s| s.cluster_node))
+        }) else {
             return;
         };
         let node_name = cluster.nodes[node_idx].name.clone();
@@ -348,8 +599,9 @@ impl Scrubber {
         .detach();
     }
 
-    /// Renders the Screen right-hand tab: display viewport, playback & overlay
-    /// controls, PNG/MP4 export, and clickable HID input timeline.
+    /// Renders the Screen right-hand tab: instant low-res WebP scrub viewer,
+    /// HD exact-frame button, playback controls, PNG/MP4 export, and clickable
+    /// HID input timeline.
     pub(super) fn render_screen_tab(&mut self, cx: &mut Context<Self>) -> Option<Div> {
         let session = self.session.as_ref()?;
         let cluster: Arc<ClusterData> = session.cluster.clone()?;
@@ -363,11 +615,11 @@ impl Scrubber {
             .filter(|&i| cluster.nodes.get(i).is_some_and(|n| n.display))
             .unwrap_or(display_nodes[0]);
         let node = &cluster.nodes[active_display];
-        let width = node.display_width.unwrap_or(1280);
-        let height = node.display_height.unwrap_or(720);
+        let native_w = node.display_width.unwrap_or(1280);
+        let native_h = node.display_height.unwrap_or(720);
         let now_ns = self.current_cluster_ns().unwrap_or(0);
 
-        // 1. Top toolbar: node selector, resolution, overlay toggles, export buttons
+        // 1. Top toolbar: node selector, toggles, HD exact button, export buttons
         let mut toolbar = div()
             .flex_none()
             .flex()
@@ -411,7 +663,7 @@ impl Scrubber {
                         theme::TEXT
                     }))
                     .cursor_pointer()
-                    .child(format!("{} · {}×{}", n.name, width, height))
+                    .child(format!("{} · {}×{}", n.name, native_w, native_h))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.screen_panel.node_idx = Some(idx_val);
                         this.screen_playhead_moved(cx);
@@ -455,6 +707,15 @@ impl Scrubber {
         } else {
             right_controls = right_controls
                 .child(screen_button(
+                    "screen-render-hd",
+                    "HD",
+                    self.fonts.mono.clone(),
+                    cx.listener(|this, _, _, cx| {
+                        this.screen_panel.playing = false;
+                        this.request_hd_screen_frame(cx);
+                    }),
+                ))
+                .child(screen_button(
                     "screen-save-png",
                     "Save PNG",
                     self.fonts.mono.clone(),
@@ -473,6 +734,15 @@ impl Scrubber {
         // 2. Playback & virtual-time stepping strip
         let playing = self.screen_panel.playing;
         let play_label = if playing { "Pause" } else { "Play" };
+        let strip_badge = self.screen_panel.strip.as_ref().map(|s| {
+            format!(
+                "{}×{} WebP · {} frames · {:.0} KB",
+                s.width,
+                s.height,
+                s.images.len(),
+                s.total_bytes as f64 / 1024.0
+            )
+        });
         let playback = div()
             .flex_none()
             .flex()
@@ -509,7 +779,11 @@ impl Scrubber {
                         cx.listener(|this, _, _, cx| {
                             this.screen_panel.playing = !this.screen_panel.playing;
                             if this.screen_panel.playing {
-                                this.screen_playhead_moved(cx);
+                                if this.screen_panel.strip.is_some() {
+                                    this.schedule_screen_play_tick(cx);
+                                } else {
+                                    this.screen_playhead_moved(cx);
+                                }
                             }
                             cx.notify();
                         }),
@@ -529,14 +803,29 @@ impl Scrubber {
             )
             .child(
                 div()
-                    .font_family(self.fonts.mono.clone())
-                    .text_size(px(size::TEXT_SMALL))
-                    .text_color(rgb(theme::AMBER_PALE))
-                    .child(format!(
-                        "VT {} / {}",
-                        format_virtual_ns(now_ns),
-                        format_virtual_ns(cluster.total_ns)
-                    )),
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .when_some(strip_badge, |d, badge| {
+                        d.child(
+                            div()
+                                .font_family(self.fonts.mono.clone())
+                                .text_size(px(10.0))
+                                .text_color(rgb(theme::MUTED))
+                                .child(badge),
+                        )
+                    })
+                    .child(
+                        div()
+                            .font_family(self.fonts.mono.clone())
+                            .text_size(px(size::TEXT_SMALL))
+                            .text_color(rgb(theme::AMBER_PALE))
+                            .child(format!(
+                                "VT {} / {}",
+                                format_virtual_ns(now_ns),
+                                format_virtual_ns(cluster.total_ns)
+                            )),
+                    ),
             );
 
         // 3. Main framebuffer display viewport
@@ -550,7 +839,7 @@ impl Scrubber {
             .p(px(12.0))
             .bg(rgb(theme::BG));
 
-        if let Some((frame_key, image)) = &self.screen_panel.current {
+        if let Some((_sample_ms, is_hd, image)) = &self.screen_panel.current {
             viewport = viewport.child(
                 div()
                     .size_full()
@@ -568,7 +857,31 @@ impl Scrubber {
                             .object_fit(ObjectFit::Contain),
                     ),
             );
-            if self.screen_panel.loading.is_some() {
+            if *is_hd {
+                viewport = viewport.child(
+                    div()
+                        .absolute()
+                        .top(px(18.0))
+                        .left(px(18.0))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(rgba(0x141418D8))
+                        .border_1()
+                        .border_color(rgb(theme::GREEN_SOFT))
+                        .font_family(self.fonts.mono.clone())
+                        .text_size(px(10.0))
+                        .text_color(rgb(theme::GREEN_SOFT))
+                        .child(format!("HD {}×{}", native_w, native_h)),
+                );
+            }
+            if self.screen_panel.loading_hd.is_some() || self.screen_panel.building_strip.is_some()
+            {
+                let msg = if self.screen_panel.building_strip.is_some() {
+                    "Indexing 480p WebP scrub strip (one-time)…"
+                } else {
+                    "Rendering HD frame…"
+                };
                 viewport = viewport.child(
                     div()
                         .absolute()
@@ -583,11 +896,7 @@ impl Scrubber {
                         .font_family(self.fonts.mono.clone())
                         .text_size(px(11.0))
                         .text_color(rgb(theme::AMBER_PALE))
-                        .child(format!(
-                            "Rendering {}… (showing {}ms)",
-                            format_virtual_ns(now_ns),
-                            frame_key.at_ms
-                        )),
+                        .child(msg),
                 );
             }
         } else if let Some(err) = &self.screen_panel.error {
@@ -622,15 +931,16 @@ impl Scrubber {
                 div()
                     .font_family(self.fonts.mono.clone())
                     .text_size(px(size::TEXT_SMALL))
-                    .text_color(rgb(theme::MUTED))
-                    .child(if self.screen_panel.loading.is_some() {
+                    .text_color(rgb(theme::AMBER_PALE))
+                    .child(if self.screen_panel.building_strip.is_some() {
                         format!(
-                            "Replaying {} to {} for /dev/fb0…",
-                            node.name,
-                            format_virtual_ns(now_ns)
+                            "Building low-res WebP scrub strip for {} (one-time pass)…",
+                            node.name
                         )
+                    } else if self.screen_panel.loading_hd.is_some() {
+                        format!("Rendering HD frame at {}…", format_virtual_ns(now_ns))
                     } else {
-                        "Click Play or scrub the timeline to render /dev/fb0".into()
+                        "Click Play or scrub the timeline to view /dev/fb0".into()
                     }),
             );
         }
