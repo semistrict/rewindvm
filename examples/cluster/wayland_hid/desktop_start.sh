@@ -82,43 +82,7 @@ CDP_PROXY_PID=""
 if [ "${REWIND_CDP_PORT:-9222}" != "0" ]; then
   CDP_LOCAL_PORT=$(( ${REWIND_CDP_PORT:-9222} + 1 ))
   CDP_ARGS="--remote-debugging-port=${CDP_LOCAL_PORT}"
-  # Chromium 124+ binds CDP strictly on 127.0.0.1; expose a passive TCP relay on
-  # 0.0.0.0:<port> -> 127.0.0.1:<port+1> so `rewind cluster forward` can inspect
-  # CDP from outside host Playwright on any read-only fork with zero idle CPU.
-  python3 - "${REWIND_CDP_PORT:-9222}" "$CDP_LOCAL_PORT" >/dev/null 2>&1 <<'PY' &
-import select, socket, sys, threading
-ext_port, local_port = int(sys.argv[1]), int(sys.argv[2])
-srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(("0.0.0.0", ext_port))
-srv.listen(16)
-def relay(a, b):
-    try:
-        while True:
-            r, _, _ = select.select([a, b], [], [])
-            for src in r:
-                dst = b if src is a else a
-                data = src.recv(65536)
-                if not data:
-                    return
-                dst.sendall(data)
-    except OSError:
-        pass
-    finally:
-        for s in (a, b):
-            try:
-                s.close()
-            except OSError:
-                pass
-while True:
-    c, _ = srv.accept()
-    try:
-        u = socket.create_connection(("127.0.0.1", local_port), timeout=5)
-    except OSError:
-        c.close()
-        continue
-    threading.Thread(target=relay, args=(c, u), daemon=True).start()
-PY
+  python3 /build/cdp_relay.py "${REWIND_CDP_PORT:-9222}" "$CDP_LOCAL_PORT" >/dev/null 2>&1 &
   CDP_PROXY_PID=$!
 fi
 

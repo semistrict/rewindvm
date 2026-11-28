@@ -38,48 +38,7 @@ sys.path.insert(0, str(REPO_ROOT / "sdk" / "python"))
 
 from rewind import Cluster
 
-GUEST_SCRIPT = r"""import http.server, json, socketserver, threading, urllib.request
-
-class HttpHandler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        body = json.dumps({
-            "service": "guest-http",
-            "path": self.path,
-            "payload": "X" * 8192,
-        }).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-    def log_message(self, *args):
-        pass
-
-class LineHandler(socketserver.StreamRequestHandler):
-    def handle(self):
-        self.wfile.write(b"SSH-2.0-RewindMock_1.0\r\n")
-        self.wfile.flush()
-        for raw in self.rfile:
-            cmd = raw.decode("utf-8", "replace").strip()
-            if cmd == "quit":
-                self.wfile.write(b"BYE\n")
-                self.wfile.flush()
-                break
-            self.wfile.write(f"EXEC_OK:{cmd}\n".encode())
-            self.wfile.flush()
-
-class ReuseTCP(socketserver.ThreadingTCPServer):
-    allow_reuse_address = True
-
-http_srv = ReuseTCP(("0.0.0.0", 8080), HttpHandler)
-ssh_srv = ReuseTCP(("0.0.0.0", 2222), LineHandler)
-threading.Thread(target=http_srv.serve_forever, daemon=True).start()
-threading.Thread(target=ssh_srv.serve_forever, daemon=True).start()
-
-# Signal host that both services are listening, then park on a barrier.
-urllib.request.urlopen("http://rewind/signal/ready").read()
-urllib.request.urlopen("http://rewind/barrier/shutdown").read()
-"""
+GUEST_SERVICES_PATH = Path(__file__).resolve().parent / "inspect_tcp_ssh" / "services.py"
 
 
 async def main() -> None:
@@ -99,7 +58,7 @@ async def main() -> None:
             ["python3", "-u", "/build/services.py"],
             ip="10.0.0.1",
             role="driver",
-            files={"/build/services.py": GUEST_SCRIPT},
+            files={"/build/services.py": GUEST_SERVICES_PATH.read_text()},
             **node_kwargs,
         )
         await c.start()
