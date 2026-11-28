@@ -215,7 +215,7 @@ fn put_pages(
 #[derive(Debug)]
 pub struct PreparedKeyframe {
     step: u64,
-    parent: Option<u64>,
+    pub(crate) parent: Option<u64>,
     cpu: CpuState,
     irqchips: Vec<Vec<u8>>,
     devices: DeviceState,

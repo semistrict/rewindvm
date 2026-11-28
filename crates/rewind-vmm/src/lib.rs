@@ -11,6 +11,7 @@
 //! the guest stops, reporting each record the guest emits to an
 //! [`Observer`] along with the step it arrived on.
 
+pub mod affinity;
 #[cfg(target_arch = "aarch64")]
 pub mod arm64;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -768,7 +769,7 @@ impl Machine {
                 fb_region,
                 disk: config
                     .disk_mib
-                    .map(|mib| std::sync::Arc::new(std::sync::Mutex::new(crate::disk::VirtualDisk::new(mib)))),
+                    .map(|mib| std::sync::Arc::new(std::sync::Mutex::new(disk::VirtualDisk::new(mib)))),
                 net_rx_ring: None,
                 net_rx_slots: 0,
                 tx_queue: std::collections::VecDeque::new(),
@@ -948,11 +949,11 @@ impl Machine {
         self.dev.cluster_mode = enabled;
     }
 
-    pub fn set_disk(&mut self, disk: std::sync::Arc<std::sync::Mutex<crate::disk::VirtualDisk>>) {
+    pub fn set_disk(&mut self, disk: std::sync::Arc<std::sync::Mutex<disk::VirtualDisk>>) {
         self.dev.disk = Some(disk);
     }
 
-    pub fn disk_stats(&self) -> Option<crate::disk::DiskStats> {
+    pub fn disk_stats(&self) -> Option<disk::DiskStats> {
         self.dev
             .disk
             .as_ref()

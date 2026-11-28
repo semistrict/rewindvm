@@ -2112,68 +2112,16 @@ impl ClusterSession {
         );
 
         let dir = self.home.clusters().join(id.as_str());
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
-        }
-        fs::create_dir_all(&dir)?;
 
-        // Write per-node trace.bin files and binary network.bin.
-        for (idx, name) in self.node_names.iter().enumerate() {
-            let ndir = dir.join(CLUSTER_NODES_DIR).join(name);
-            fs::create_dir_all(&ndir)?;
-            let mut writer = TraceWriter::new(File::create(
-                ndir.join(rewind_trace::manifest::TRACE),
-            )?);
-            for (step, rec) in &self.recorder.node_records[idx] {
-                writer.record(*step, rec)?;
-            }
-            writer.finish()?;
-        }
-        {
-            let mut net_log = NetLogWriter::new(File::create(dir.join(CLUSTER_NETWORK_LOG))?);
-            for ev in &self.recorder.net_events {
-                net_log.record(ev)?;
-            }
-            net_log.finish()?;
-        }
-        if self.keyframes_mode == Keyframes::Take {
-            let mut pinned_faults: Vec<&ScheduledFault> = net_cfg
-                .faults
-                .iter()
-                .filter(|f| f.at_step.is_some())
-                .collect();
-            pinned_faults.sort_by_key(|f| (f.at_step.unwrap_or(0), f.at_ns));
-
-            for ckf in &mut self.keyframes {
-                // `next_timed_fault_idx` was already tracked live on the switch.
-                // Advance `next_pinned_fault_idx` to the count of interactive
-                // faults whose `at_step < ckf.cluster_step` (each `apply_fault_now`
-                // records `at_step = S` and immediately bumps `cluster_step` to
-                // `S + 1`, so strictly `<` is exact even for snapshot -> fault ->
-                // snapshot sequences).
-                ckf.switch.next_pinned_fault_idx = pinned_faults
-                    .iter()
-                    .take_while(|f| f.at_step.is_some_and(|s| s < ckf.cluster_step))
-                    .count();
-                save_cluster_keyframe(&dir, ckf)?;
-            }
-        }
-
-        // Compute combined trace hash, per-node manifests, and verdict.
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&fs::read(dir.join(CLUSTER_NETWORK_LOG))?);
-
+        // Compute per-node verdicts and cluster verdict purely in memory first,
+        // so exploration trials matching the baseline verdict can skip writing
+        // trace/network/manifest files to disk completely.
         let outcome = self.cluster.current_outcome(self.last_stop);
         let mut node_results = Vec::with_capacity(self.node_names.len());
         let mut failure_reasons = Vec::new();
 
         for (idx, nm) in self.prepared.manifest.nodes.iter().enumerate() {
-            let ndir = dir.join(CLUSTER_NODES_DIR).join(&nm.name);
-            let trace_bytes = fs::read(ndir.join(rewind_trace::manifest::TRACE))?;
-            hasher.update(&trace_bytes);
-            let node_trace_hash = blake3::hash(&trace_bytes).to_hex().to_string();
             let trace = Trace::decode(&self.recorder.node_records[idx])?;
-
             let no = &outcome.nodes[idx];
             let status = self.recorder.statuses[idx];
             let role = parse_role(Some(&nm.role))?;
@@ -2190,39 +2138,6 @@ impl ClusterSession {
                     failure_reasons.push(format!("node {}: {}", nm.name, format_reason(r)));
                 }
             }
-
-            let node_manifest = Manifest {
-                version: MANIFEST_VERSION,
-                id: nm.spec.id(),
-                name: format!("{}/{}", self.prepared.manifest.name, nm.name),
-                created: self.prepared.manifest.created,
-                source: Source::Image {
-                    root: nm
-                        .spec
-                        .image
-                        .as_ref()
-                        .map_or_else(|| "initramfs".into(), |p| p.display().to_string()),
-                },
-                spec: nm.spec.clone(),
-                parent: None,
-                shared_keyframes: None,
-                outcome: Some(RunOutcome {
-                    stop: TraceStop::PoweredOff,
-                    step: no.steps,
-                    virtual_ns: no.local_ns,
-                    wall_ms,
-                    status,
-                }),
-                verdict: node_verdict.clone(),
-                trace_hash: Some(node_trace_hash),
-                first_difference: None,
-                recorded_by: crate::VERSION.to_string(),
-            };
-            crate::image::write_atomic(
-                &ndir.join(MANIFEST),
-                &serde_json::to_vec_pretty(&node_manifest)?,
-            )?;
-
             node_results.push(ClusterNodeResult {
                 name: nm.name.clone(),
                 role: nm.role.clone(),
@@ -2260,6 +2175,114 @@ impl ClusterSession {
             }
         };
 
+        let skip_disk = self.keyframes_mode == Keyframes::Skip
+            && match std::env::var("REWIND_SKIP_RECORD_IF_PASSED").as_deref() {
+                Ok("all" | "*") => true,
+                Ok("1" | "true") => verdict.passed(),
+                Ok("0" | "false") => !verdict.passed(),
+                _ => false,
+            };
+
+        let trace_hash = if skip_disk {
+            None
+        } else {
+            if dir.exists() {
+                fs::remove_dir_all(&dir)?;
+            }
+            fs::create_dir_all(&dir)?;
+
+            // Write per-node trace.bin files and binary network.bin.
+            for (idx, name) in self.node_names.iter().enumerate() {
+                let ndir = dir.join(CLUSTER_NODES_DIR).join(name);
+                fs::create_dir_all(&ndir)?;
+                let mut writer = TraceWriter::new(File::create(
+                    ndir.join(rewind_trace::manifest::TRACE),
+                )?);
+                for (step, rec) in &self.recorder.node_records[idx] {
+                    writer.record(*step, rec)?;
+                }
+                writer.finish()?;
+            }
+            {
+                let mut net_log = NetLogWriter::new(File::create(dir.join(CLUSTER_NETWORK_LOG))?);
+                for ev in &self.recorder.net_events {
+                    net_log.record(ev)?;
+                }
+                net_log.finish()?;
+            }
+            if self.keyframes_mode == Keyframes::Take {
+                let mut pinned_faults: Vec<&ScheduledFault> = net_cfg
+                    .faults
+                    .iter()
+                    .filter(|f| f.at_step.is_some())
+                    .collect();
+                pinned_faults.sort_by_key(|f| (f.at_step.unwrap_or(0), f.at_ns));
+
+                for ckf in &mut self.keyframes {
+                    // `next_timed_fault_idx` was already tracked live on the switch.
+                    // Advance `next_pinned_fault_idx` to the count of interactive
+                    // faults whose `at_step < ckf.cluster_step` (each `apply_fault_now`
+                    // records `at_step = S` and immediately bumps `cluster_step` to
+                    // `S + 1`, so strictly `<` is exact even for snapshot -> fault ->
+                    // snapshot sequences).
+                    ckf.switch.next_pinned_fault_idx = pinned_faults
+                        .iter()
+                        .take_while(|f| f.at_step.is_some_and(|s| s < ckf.cluster_step))
+                        .count();
+                    save_cluster_keyframe(&dir, ckf)?;
+                }
+            }
+
+            // Compute combined trace hash and write per-node manifests.
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&fs::read(dir.join(CLUSTER_NETWORK_LOG))?);
+
+            for (idx, nm) in self.prepared.manifest.nodes.iter().enumerate() {
+                let ndir = dir.join(CLUSTER_NODES_DIR).join(&nm.name);
+                let trace_bytes = fs::read(ndir.join(rewind_trace::manifest::TRACE))?;
+                hasher.update(&trace_bytes);
+                let node_trace_hash = blake3::hash(&trace_bytes).to_hex().to_string();
+
+                let no = &outcome.nodes[idx];
+                let status = self.recorder.statuses[idx];
+                let node_verdict = node_results[idx].verdict.clone();
+
+                let node_manifest = Manifest {
+                    version: MANIFEST_VERSION,
+                    id: nm.spec.id(),
+                    name: format!("{}/{}", self.prepared.manifest.name, nm.name),
+                    created: self.prepared.manifest.created,
+                    source: Source::Image {
+                        root: nm
+                            .spec
+                            .image
+                            .as_ref()
+                            .map_or_else(|| "initramfs".into(), |p| p.display().to_string()),
+                    },
+                    spec: nm.spec.clone(),
+                    parent: None,
+                    shared_keyframes: None,
+                    outcome: Some(RunOutcome {
+                        stop: TraceStop::PoweredOff,
+                        step: no.steps,
+                        virtual_ns: no.local_ns,
+                        wall_ms,
+                        status,
+                    }),
+                    verdict: node_verdict,
+                    trace_hash: Some(node_trace_hash),
+                    first_difference: None,
+                    recorded_by: crate::VERSION.to_string(),
+                };
+                crate::image::write_atomic(
+                    &ndir.join(MANIFEST),
+                    &serde_json::to_vec_pretty(&node_manifest)?,
+                )?;
+            }
+
+            Some(hasher.finalize().to_hex().to_string())
+        };
+
         let mut manifest = self.prepared.manifest.clone();
         manifest.id = id.clone();
         manifest.max_virtual_ns = Some(final_ns);
@@ -2280,14 +2303,16 @@ impl ClusterSession {
             restarts: outcome.net_stats.restarts,
         });
         manifest.verdict = verdict;
-        manifest.trace_hash = Some(hasher.finalize().to_hex().to_string());
+        manifest.trace_hash = trace_hash;
         manifest.probes = self.cluster.probes().clone();
         manifest.buggify_sites = self.cluster.buggify_sites().clone();
 
-        crate::image::write_atomic(
-            &dir.join(CLUSTER_MANIFEST),
-            &serde_json::to_vec_pretty(&manifest)?,
-        )?;
+        if !skip_disk {
+            crate::image::write_atomic(
+                &dir.join(CLUSTER_MANIFEST),
+                &serde_json::to_vec_pretty(&manifest)?,
+            )?;
+        }
 
         // If launched by `rewind cluster check -- <script>`, report the
         // recorded run ID and verdict back to the check coordinator.
@@ -2298,6 +2323,9 @@ impl ClusterSession {
                 "id": manifest.id.as_str(),
                 "passed": manifest.verdict.passed(),
                 "cluster_ns": final_ns,
+                "recorded": !skip_disk,
+                "tx_frames": outcome.net_stats.tx_frames,
+                "dropped_frames": outcome.net_stats.dropped_frames,
             });
             let _ = crate::image::write_atomic(
                 &PathBuf::from(result_file),

@@ -4,7 +4,8 @@
 
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -464,6 +465,8 @@ struct ScriptTrial {
     passed: bool,
     run: Option<ClusterRun>,
     cluster_ns: u64,
+    tx_frames: u64,
+    dropped_frames: u64,
     differs: bool,
 }
 
@@ -472,6 +475,16 @@ struct TrialResultFile {
     id: String,
     passed: bool,
     cluster_ns: u64,
+    #[serde(default = "default_recorded")]
+    recorded: bool,
+    #[serde(default)]
+    tx_frames: u64,
+    #[serde(default)]
+    dropped_frames: u64,
+}
+
+fn default_recorded() -> bool {
+    true
 }
 
 static TRIAL_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -489,6 +502,8 @@ fn run_script_trial(
     from_ms: Option<u64>,
     until_ms: Option<u64>,
     keyframes: bool,
+    force_sequential: bool,
+    skip_record_if_passed: Option<&str>,
 ) -> Result<ScriptTrial> {
     let seq = TRIAL_SEQ.fetch_add(1, Ordering::Relaxed);
     let result_path = std::env::temp_dir().join(format!(
@@ -513,6 +528,14 @@ fn run_script_trial(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if force_sequential && std::env::var_os("REWIND_CLUSTER_PARALLEL").is_none() {
+        cmd.env("REWIND_CLUSTER_PARALLEL", "0");
+    }
+    if let Some(mode) = skip_record_if_passed {
+        cmd.env("REWIND_SKIP_RECORD_IF_PASSED", mode);
+    } else {
+        cmd.env_remove("REWIND_SKIP_RECORD_IF_PASSED");
+    }
     if let Some(c) = clock {
         cmd.env(
             "REWIND_CLOCK",
@@ -543,8 +566,8 @@ fn run_script_trial(
     let _ = std::fs::remove_file(&result_path);
 
     let run = match &parsed {
-        Some(r) => ClusterRun::find(home, &r.id).ok(),
-        None => None,
+        Some(r) if r.recorded => ClusterRun::find(home, &r.id).ok(),
+        _ => None,
     };
     let passed = match &parsed {
         Some(r) => output.status.success() && r.passed,
@@ -559,12 +582,21 @@ fn run_script_trial(
         }
     };
     let cluster_ns = parsed.as_ref().map_or(0, |r| r.cluster_ns);
+    let (tx_frames, dropped_frames) = match &parsed {
+        Some(r) => (r.tx_frames, r.dropped_frames),
+        None => run
+            .as_ref()
+            .and_then(|r| r.manifest.outcome.as_ref())
+            .map_or((0, 0), |o| (o.tx_frames, o.dropped_frames)),
+    };
     Ok(ScriptTrial {
         seed,
         schedule,
         passed,
         run,
         cluster_ns,
+        tx_frames,
+        dropped_frames,
         differs: false,
     })
 }
@@ -576,7 +608,6 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
         std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
-            .min(4)
     });
 
     // 1. Run unperturbed baseline (schedule 0, nemesis off, keyframes on).
@@ -592,6 +623,8 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
         None,
         None,
         true,
+        false,
+        None,
     )?;
     let base_passed = baseline.passed;
 
@@ -606,8 +639,16 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
         }
     }
 
-    let workers = jobs.max(1);
-    let mut entries: Vec<ScriptTrial> = Vec::new();
+    let workers = jobs.max(1).min(work.len().max(1));
+    let force_sequential = workers > 1;
+    let skip_mode = if base_passed { "1" } else { "0" };
+    let pin_cpus = if workers > 1 && rewind_vmm::affinity::pin_enabled() {
+        rewind_vmm::affinity::allowed_cpus()
+    } else {
+        Vec::new()
+    };
+
+    let mut entries: Vec<ScriptTrial> = Vec::with_capacity(work.len());
     let mut first_diff: Option<ScriptTrial> = None;
 
     let bin_ref = &rewind_bin;
@@ -615,14 +656,37 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
     let clock = args.clock;
     let nemesis = args.nemesis;
     let buggify = args.buggify;
+    let run_all = args.all;
 
-    for chunk in work.chunks(workers) {
-        let results: Vec<Result<ScriptTrial>> = std::thread::scope(|s| {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|&(seed, sched)| {
-                    s.spawn(move || {
-                        let mut t = run_script_trial(
+    if !work.is_empty() {
+        let next_idx = AtomicUsize::new(0);
+        let stop_flag = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel::<Result<ScriptTrial>>();
+        let work_ref = &work;
+        let next_ref = &next_idx;
+        let stop_ref = &stop_flag;
+        let cpus_ref = &pin_cpus;
+        let mut first_err: Option<anyhow::Error> = None;
+
+        std::thread::scope(|s| {
+            for worker_id in 0..workers {
+                let tx = tx.clone();
+                s.spawn(move || {
+                    if !cpus_ref.is_empty() {
+                        rewind_vmm::affinity::pin_current_thread(
+                            cpus_ref[worker_id % cpus_ref.len()],
+                        );
+                    }
+                    loop {
+                        if !run_all && stop_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= work_ref.len() {
+                            break;
+                        }
+                        let (seed, sched) = work_ref[idx];
+                        let res = run_script_trial(
                             home,
                             bin_ref,
                             cmd_ref,
@@ -634,33 +698,53 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
                             None,
                             None,
                             false,
-                        )?;
-                        t.differs = t.passed != base_passed;
-                        Ok(t)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("cluster check worker panicked"))
-                .collect()
+                            force_sequential,
+                            Some(skip_mode),
+                        )
+                        .map(|mut t| {
+                            t.differs = t.passed != base_passed;
+                            if t.differs && !run_all {
+                                stop_ref.store(true, Ordering::Release);
+                            }
+                            t
+                        });
+                        if res.is_err() {
+                            stop_ref.store(true, Ordering::Release);
+                        }
+                        if tx.send(res).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+
+            for msg in rx {
+                match msg {
+                    Ok(entry) => {
+                        if !args.json && (entry.differs || args.all) {
+                            print_trial_line(&entry);
+                        }
+                        if entry.differs {
+                            if !args.all {
+                                stop_flag.store(true, Ordering::Release);
+                            }
+                            if first_diff.is_none() {
+                                first_diff = Some(entry.clone());
+                            }
+                        }
+                        entries.push(entry);
+                    }
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                        stop_flag.store(true, Ordering::Release);
+                    }
+                }
+            }
         });
 
-        for res in results {
-            let entry = res?;
-            if !args.json && (entry.differs || args.all) {
-                print_trial_line(&entry);
-            }
-            if entry.differs && first_diff.is_none() {
-                first_diff = Some(entry.clone());
-            }
-            entries.push(entry);
-            if !args.all && first_diff.is_some() {
-                break;
-            }
-        }
-        if !args.all && first_diff.is_some() {
-            break;
+        if let Some(err) = first_err {
+            return Err(err);
         }
     }
 
@@ -675,14 +759,22 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
         let sched = diff.schedule;
         let narrowed = rewind_core::check::narrow(
             (0, end_ms + 1),
-            workers,
+            jobs.max(1),
             diff.clone(),
             |windows| {
+                let probe_seq = windows.len() > 1;
+                let cpus_ref = &pin_cpus;
                 let res: Vec<Result<ScriptTrial>> = std::thread::scope(|s| {
                     let handles: Vec<_> = windows
                         .iter()
-                        .map(|&(from_ms, until_ms)| {
+                        .enumerate()
+                        .map(|(i, &(from_ms, until_ms))| {
                             s.spawn(move || {
+                                if !cpus_ref.is_empty() {
+                                    rewind_vmm::affinity::pin_current_thread(
+                                        cpus_ref[i % cpus_ref.len()],
+                                    );
+                                }
                                 run_script_trial(
                                     home,
                                     bin_ref,
@@ -695,6 +787,8 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
                                     Some(from_ms),
                                     Some(until_ms),
                                     false,
+                                    probe_seq,
+                                    Some("all"),
                                 )
                             })
                         })
@@ -722,6 +816,8 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
             Some(narrowed.from),
             Some(narrowed.until),
             true,
+            false,
+            None,
         )?;
         narrowed_info = Some((seed, sched, narrowed.from, narrowed.until, final_trial.run));
     }
@@ -780,14 +876,9 @@ fn print_trial_line(t: &ScriptTrial) {
     let status = if t.passed { "passed" } else { "FAILED" };
     let ms = t.cluster_ns as f64 / 1_000_000.0;
     let id = t.run.as_ref().map_or("-", |r| r.manifest.id.as_str());
-    let (tx, drops) = t
-        .run
-        .as_ref()
-        .and_then(|r| r.manifest.outcome.as_ref())
-        .map_or((0, 0), |o| (o.tx_frames, o.dropped_frames));
     println!(
         "seed {:>2} schedule {:>3}: {:<10} {:>8.1}ms  {:>5} tx ({} drop)  cluster {id}",
-        t.seed, t.schedule, status, ms, tx, drops
+        t.seed, t.schedule, status, ms, t.tx_frames, t.dropped_frames
     );
 }
 

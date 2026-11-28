@@ -1074,9 +1074,13 @@ mod proc_worker {
         Crashed(u64),
     }
 
+    const FRAME_MAGIC: [u8; 4] = *b"RWW1";
+    const WORKER_ACTIVE_ENV: &str = "REWIND_CLUSTER_WORKER_ACTIVE";
+
     fn write_frame<W: Write, T: Serialize>(w: &mut W, msg: &T) -> Result<()> {
         let bytes = bincode::serialize(msg).context("serializing cluster worker IPC message")?;
         let len = u32::try_from(bytes.len()).context("cluster worker IPC message exceeds 4 GiB")?;
+        w.write_all(&FRAME_MAGIC)?;
         w.write_all(&len.to_le_bytes())?;
         w.write_all(&bytes)?;
         w.flush()?;
@@ -1084,13 +1088,19 @@ mod proc_worker {
     }
 
     fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(r: &mut R) -> Result<Option<T>> {
-        let mut len_b = [0u8; 4];
-        match r.read_exact(&mut len_b) {
+        let mut hdr = [0u8; 8];
+        match r.read_exact(&mut hdr) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e).context("reading cluster worker IPC length"),
+            Err(e) => return Err(e).context("reading cluster worker IPC header"),
         }
-        let len = u32::from_le_bytes(len_b) as usize;
+        if hdr[..4] != FRAME_MAGIC {
+            bail!(
+                "invalid cluster worker IPC magic {:?} (worker binary did not run `cluster _worker`)",
+                &hdr[..4]
+            );
+        }
+        let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
         let mut buf = vec![0u8; len];
         r.read_exact(&mut buf)
             .context("reading cluster worker IPC payload")?;
@@ -1109,12 +1119,21 @@ mod proc_worker {
 
     impl NodeWorker {
         pub(super) fn spawn(idx: usize, name: String) -> Result<NodeWorker> {
+            if std::env::var_os(WORKER_ACTIVE_ENV).is_some() {
+                bail!(
+                    "refusing to recursively spawn macOS HVF cluster worker for node {name}: \
+                     the spawned binary ignored `cluster _worker` (dispatch \
+                     `rewind_vmm::cluster::run_process_worker_stdio()` or set \
+                     `REWIND_CLUSTER_WORKER_BIN` to the `rewind` executable)"
+                );
+            }
             let exe = match std::env::var_os("REWIND_CLUSTER_WORKER_BIN") {
                 Some(p) if !p.is_empty() => PathBuf::from(p),
                 _ => std::env::current_exe().context("locating current rewind executable")?,
             };
             let mut child = Command::new(&exe)
                 .args(["cluster", "_worker"])
+                .env(WORKER_ACTIVE_ENV, "1")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
@@ -1140,38 +1159,49 @@ mod proc_worker {
                 .name(reader_name)
                 .spawn(move || {
                     let mut r = BufReader::new(child_stdout);
-                    while let Ok(Some(wire)) = read_frame::<_, WireResp>(&mut r) {
-                        let resp = match wire {
-                            WireResp::Meta(r) => WorkerResp::Meta(r.map_err(|e| anyhow!(e))),
-                            WireResp::RestoredInPlace(r) => {
-                                WorkerResp::RestoredInPlace(r.map_err(|e| anyhow!(e)))
+                    loop {
+                        match read_frame::<_, WireResp>(&mut r) {
+                            Ok(Some(wire)) => {
+                                let resp = match wire {
+                                    WireResp::Meta(r) => {
+                                        WorkerResp::Meta(r.map_err(|e| anyhow!(e)))
+                                    }
+                                    WireResp::RestoredInPlace(r) => {
+                                        WorkerResp::RestoredInPlace(r.map_err(|e| anyhow!(e)))
+                                    }
+                                    WireResp::Slice(r) => {
+                                        WorkerResp::Slice(Box::new((*r).map_err(|e| anyhow!(e))))
+                                    }
+                                    WireResp::DeliverRx(r) => {
+                                        WorkerResp::DeliverRx(r.map_err(|e| anyhow!(e)))
+                                    }
+                                    WireResp::Keyframe(r) => {
+                                        WorkerResp::Keyframe(Box::new((*r).map_err(|e| anyhow!(e))))
+                                    }
+                                    WireResp::PreparedKeyframe(r) => WorkerResp::PreparedKeyframe(
+                                        Box::new((*r).map_err(|e| anyhow!(e))),
+                                    ),
+                                    WireResp::NonDestructive(r) => WorkerResp::NonDestructive(
+                                        Box::new((*r).map_err(|e| anyhow!(e))),
+                                    ),
+                                    WireResp::Encoders(e) => WorkerResp::Encoders(e),
+                                    WireResp::DiskStats(s) => WorkerResp::DiskStats(s),
+                                    WireResp::DiskSnapshot(s) => WorkerResp::DiskSnapshot(s),
+                                    WireResp::Framebuffer(r) => WorkerResp::Framebuffer(Box::new(
+                                        (*r).map_err(|e| anyhow!(e)),
+                                    )),
+                                    WireResp::Unit => WorkerResp::Unit,
+                                    WireResp::Crashed(s) => WorkerResp::Crashed(s),
+                                };
+                                if resp_tx.send(resp).is_err() {
+                                    break;
+                                }
                             }
-                            WireResp::Slice(r) => {
-                                WorkerResp::Slice(Box::new((*r).map_err(|e| anyhow!(e))))
+                            Ok(None) => break,
+                            Err(e) => {
+                                let _ = resp_tx.send(WorkerResp::Meta(Err(e)));
+                                break;
                             }
-                            WireResp::DeliverRx(r) => {
-                                WorkerResp::DeliverRx(r.map_err(|e| anyhow!(e)))
-                            }
-                            WireResp::Keyframe(r) => {
-                                WorkerResp::Keyframe(Box::new((*r).map_err(|e| anyhow!(e))))
-                            }
-                            WireResp::PreparedKeyframe(r) => {
-                                WorkerResp::PreparedKeyframe(Box::new((*r).map_err(|e| anyhow!(e))))
-                            }
-                            WireResp::NonDestructive(r) => {
-                                WorkerResp::NonDestructive(Box::new((*r).map_err(|e| anyhow!(e))))
-                            }
-                            WireResp::Encoders(e) => WorkerResp::Encoders(e),
-                            WireResp::DiskStats(s) => WorkerResp::DiskStats(s),
-                            WireResp::DiskSnapshot(s) => WorkerResp::DiskSnapshot(s),
-                            WireResp::Framebuffer(r) => {
-                                WorkerResp::Framebuffer(Box::new((*r).map_err(|e| anyhow!(e))))
-                            }
-                            WireResp::Unit => WorkerResp::Unit,
-                            WireResp::Crashed(s) => WorkerResp::Crashed(s),
-                        };
-                        if resp_tx.send(resp).is_err() {
-                            break;
                         }
                     }
                 })
@@ -1610,6 +1640,52 @@ mod proc_worker {
         drop(machine.take());
         let _ = reader.join();
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn read_frame_rejects_non_protocol_stdout() {
+            let mut garbage: &[u8] = b"=== Rewind Exploration Baseline ===\n";
+            let err = read_frame::<_, WireResp>(&mut garbage)
+                .err()
+                .expect("non-protocol stdout must be rejected");
+            assert!(
+                err.to_string().contains("invalid cluster worker IPC magic"),
+                "unexpected error: {err}"
+            );
+        }
+
+        #[test]
+        fn write_and_read_frame_roundtrip() {
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &WireResp::Crashed(42)).unwrap();
+            let mut slice = buf.as_slice();
+            match read_frame::<_, WireResp>(&mut slice).unwrap() {
+                Some(WireResp::Crashed(42)) => {}
+                _ => panic!("unexpected frame variant"),
+            }
+        }
+
+        #[test]
+        fn spawn_refuses_recursive_worker_fork_bomb() {
+            // SAFETY: unit test scoped to verifying the recursion guard; restored immediately.
+            unsafe {
+                std::env::set_var(WORKER_ACTIVE_ENV, "1");
+            }
+            let res = NodeWorker::spawn(0, "n1".into());
+            // SAFETY: unit test restores `WORKER_ACTIVE_ENV` immediately after `spawn` returns.
+            unsafe {
+                std::env::remove_var(WORKER_ACTIVE_ENV);
+            }
+            let err = res.err().expect("must refuse recursive spawn");
+            assert!(
+                err.to_string().contains("refusing to recursively spawn"),
+                "unexpected error: {err}"
+            );
+        }
     }
 }
 
