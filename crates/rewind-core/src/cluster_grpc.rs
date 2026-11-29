@@ -71,9 +71,6 @@ pub struct ServeDefaults {
     pub cpu: CpuModel,
     pub clock: ClockSource,
     pub workdir: PathBuf,
-    /// Optional discovery JSON file (e.g. `<REWIND_HOME>/api.json`) to remove
-    /// on shutdown if its `"pid"` field still matches this server's PID.
-    pub discovery_file: Option<PathBuf>,
 }
 
 /// Bind target for `rewind cluster serve`.
@@ -116,7 +113,6 @@ const MAX_SUN_PATH_LEN: usize = 107;
 #[derive(Debug)]
 struct OwnedUnixSocket {
     path: PathBuf,
-    discovery_file: Option<PathBuf>,
     ephemeral_dir: Option<PathBuf>,
     #[cfg(unix)]
     lock_path: PathBuf,
@@ -131,7 +127,6 @@ struct OwnedUnixSocket {
 impl OwnedUnixSocket {
     fn bind(
         path: PathBuf,
-        discovery_file: Option<PathBuf>,
         ephemeral_dir: Option<PathBuf>,
     ) -> Result<(tokio::net::UnixListener, Self)> {
         #[cfg(unix)]
@@ -327,7 +322,6 @@ impl OwnedUnixSocket {
                 .with_context(|| format!("reading metadata of bound socket {}", path.display()))?;
             let owned = Self {
                 path,
-                discovery_file,
                 ephemeral_dir,
                 lock_path,
                 dev: meta.dev(),
@@ -343,7 +337,6 @@ impl OwnedUnixSocket {
                 .with_context(|| format!("binding gRPC Unix socket at {}", path.display()))?;
             let owned = Self {
                 path,
-                discovery_file,
                 ephemeral_dir,
             };
             Ok((listener, owned))
@@ -353,9 +346,6 @@ impl OwnedUnixSocket {
 
 impl Drop for OwnedUnixSocket {
     fn drop(&mut self) {
-        if let Some(disc) = &self.discovery_file {
-            remove_owned_discovery_file(disc, std::process::id());
-        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
@@ -381,43 +371,6 @@ impl Drop for OwnedUnixSocket {
     }
 }
 
-/// Acquires the shared discovery lock (`<dir>/.api.json.lock`) and removes
-/// `path` only if its JSON `"pid"` field still matches `owner_pid`.
-fn remove_owned_discovery_file(path: &Path, owner_pid: u32) {
-    #[cfg(unix)]
-    let _lock = {
-        use std::fs::OpenOptions;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let lock_path = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.join(".api.json.lock"))
-            .unwrap_or_else(|| PathBuf::from(".api.json.lock"));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&lock_path)
-            .ok();
-        if let Some(ref f) = file {
-            let _ = f.lock();
-        }
-        file
-    };
-
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return;
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return;
-    };
-    if val.get("pid").and_then(Value::as_u64) == Some(u64::from(owner_pid)) {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
 async fn serve_grpc_async(
     bind: GrpcBind,
     defaults: ServeDefaults,
@@ -427,7 +380,6 @@ async fn serve_grpc_async(
     let shutdown_tx = Arc::new(shutdown_tx);
     let (worker_tx, worker_handle) = spawn_session_worker(defaults.clone());
     let inspections = Arc::new(InspectionRegistry::new());
-    let discovery_file = defaults.discovery_file.clone();
 
     if exit_on_stdin_eof {
         let tx = Arc::clone(&shutdown_tx);
@@ -505,7 +457,7 @@ async fn serve_grpc_async(
                         None
                     };
                     let (listener, _owned_socket) =
-                        OwnedUnixSocket::bind(path.clone(), discovery_file, ephemeral_dir)?;
+                        OwnedUnixSocket::bind(path.clone(), ephemeral_dir)?;
                     if *shutdown_rx.borrow() {
                         Ok(())
                     } else {
@@ -2952,7 +2904,7 @@ mod tests {
         // Regular files must never be unlinked.
         let regular = dir.join("important.txt");
         std::fs::write(&regular, "keep me").unwrap();
-        let err = OwnedUnixSocket::bind(regular.clone(), None, None).unwrap_err();
+        let err = OwnedUnixSocket::bind(regular.clone(), None).unwrap_err();
         assert!(
             err.to_string().contains("non-socket"),
             "unexpected error: {err:#}"
@@ -2961,45 +2913,32 @@ mod tests {
 
         // Overlong socket paths (> MAX_SUN_PATH_LEN) must be rejected before binding.
         let too_long = dir.join(format!("{}.sock", "a".repeat(120)));
-        let err = OwnedUnixSocket::bind(too_long, None, None).unwrap_err();
+        let err = OwnedUnixSocket::bind(too_long, None).unwrap_err();
         assert!(
             err.to_string().contains("too long"),
             "expected too-long error, got: {err:#}"
         );
 
-        // Binding sets mode 0600, prevents a concurrent second bind, and removes
-        // owned discovery file on drop.
+        // Binding sets mode 0600 and prevents a concurrent second bind.
         let sock = dir.join("rewind.sock");
-        let disc = dir.join("api.json");
-        std::fs::write(&disc, format!(r#"{{"pid": {}}}"#, std::process::id())).unwrap();
         {
-            let (_listener, _owned) =
-                OwnedUnixSocket::bind(sock.clone(), Some(disc.clone()), None).unwrap();
+            let (_listener, _owned) = OwnedUnixSocket::bind(sock.clone(), None).unwrap();
             let mode = std::fs::symlink_metadata(&sock).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
 
             // Second concurrent bind must fail without unlinking the first socket.
-            let second = OwnedUnixSocket::bind(sock.clone(), None, None);
+            let second = OwnedUnixSocket::bind(sock.clone(), None);
             assert!(second.is_err());
             assert!(sock.exists());
         }
         assert!(!sock.exists(), "socket should be unlinked on drop");
-        assert!(!disc.exists(), "owned api.json should be unlinked on drop");
-
-        // Unrelated discovery file (different PID) must not be removed on drop.
-        std::fs::write(&disc, r#"{"pid": 99999999}"#).unwrap();
-        {
-            let (_listener, _owned) =
-                OwnedUnixSocket::bind(sock.clone(), Some(disc.clone()), None).unwrap();
-        }
-        assert!(disc.exists(), "foreign api.json must be preserved");
 
         // Ephemeral sockets clean up their lockfile and owned directory on drop.
         let eph_dir = PathBuf::from(format!("/tmp/rwd-eph-{}", std::process::id()));
         let eph_sock = eph_dir.join("s.sock");
         {
             let (_listener, _owned) =
-                OwnedUnixSocket::bind(eph_sock.clone(), None, Some(eph_dir.clone())).unwrap();
+                OwnedUnixSocket::bind(eph_sock.clone(), Some(eph_dir.clone())).unwrap();
             assert!(eph_sock.exists());
         }
         assert!(!eph_dir.exists(), "ephemeral socket dir + lock should be removed");

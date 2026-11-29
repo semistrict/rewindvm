@@ -24,11 +24,12 @@ const BACKDROP_A: u32 = 0x0b0d_11cc;
 /// `Space` / `Escape`) inside the API & CLI installer modal.
 pub(super) struct ApiDialogFocus {
     pub backdrop: FocusHandle,
-    pub preset_user: FocusHandle,
     pub preset_sys: FocusHandle,
+    pub preset_user: FocusHandle,
     pub choose_dir: FocusHandle,
     pub uninstall: FocusHandle,
     pub install: FocusHandle,
+    pub copy_path_hint: FocusHandle,
     pub copy_socket: FocusHandle,
     pub copy_py_wheel: FocusHandle,
     pub copy_py_sdk: FocusHandle,
@@ -41,17 +42,18 @@ impl ApiDialogFocus {
     pub(super) fn new<V>(cx: &mut Context<V>) -> Self {
         Self {
             backdrop: cx.focus_handle(),
-            preset_user: cx.focus_handle().tab_stop(true).tab_index(1),
-            preset_sys: cx.focus_handle().tab_stop(true).tab_index(2),
+            preset_sys: cx.focus_handle().tab_stop(true).tab_index(1),
+            preset_user: cx.focus_handle().tab_stop(true).tab_index(2),
             choose_dir: cx.focus_handle().tab_stop(true).tab_index(3),
             uninstall: cx.focus_handle().tab_stop(true).tab_index(4),
             install: cx.focus_handle().tab_stop(true).tab_index(5),
-            copy_socket: cx.focus_handle().tab_stop(true).tab_index(6),
-            copy_py_wheel: cx.focus_handle().tab_stop(true).tab_index(7),
-            copy_py_sdk: cx.focus_handle().tab_stop(true).tab_index(8),
-            copy_sdk_dir: cx.focus_handle().tab_stop(true).tab_index(9),
-            copy_proto: cx.focus_handle().tab_stop(true).tab_index(10),
-            done: cx.focus_handle().tab_stop(true).tab_index(11),
+            copy_path_hint: cx.focus_handle().tab_stop(true).tab_index(6),
+            copy_socket: cx.focus_handle().tab_stop(true).tab_index(7),
+            copy_py_wheel: cx.focus_handle().tab_stop(true).tab_index(8),
+            copy_py_sdk: cx.focus_handle().tab_stop(true).tab_index(9),
+            copy_sdk_dir: cx.focus_handle().tab_stop(true).tab_index(10),
+            copy_proto: cx.focus_handle().tab_stop(true).tab_index(11),
+            done: cx.focus_handle().tab_stop(true).tab_index(12),
         }
     }
 }
@@ -71,7 +73,7 @@ fn a11y_click(
 impl Scrubber {
     pub(super) fn open_api_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.api_dialog_open = true;
-        window.focus(&self.api_dialog_focus.preset_user, cx);
+        window.focus(&self.api_dialog_focus.preset_sys, cx);
         cx.notify();
     }
 
@@ -124,18 +126,19 @@ impl Scrubber {
                 this.cli_installing = false;
                 match result {
                     Ok(out) => {
-                        let mut detail = format!("Linked {}", out.link_path.display());
-                        if let Some(rc) = out.updated_rc {
-                            detail.push_str(&format!(
-                                " and added to PATH in {} (open a new terminal to use `rewind`)",
-                                rc.display()
-                            ));
-                        } else {
-                            detail.push_str(" (already on PATH)");
-                        }
+                        let detail = match out.path_snippet {
+                            Some(snippet) => format!(
+                                "Linked {} — add to your shell profile: {snippet}",
+                                out.link_path.display()
+                            ),
+                            None => format!(
+                                "Linked {} (already on PATH)",
+                                out.link_path.display()
+                            ),
+                        };
                         this.notify_user(
                             NoticeTone::Info,
-                            "Installed 'rewind' in PATH",
+                            "Installed 'rewind' CLI",
                             detail,
                             cx,
                         );
@@ -172,17 +175,9 @@ impl Scrubber {
                 this.cli_installing = false;
                 match result {
                     Ok(out) => {
-                        let mut parts = Vec::new();
-                        if let Some(link) = out.removed_link {
-                            parts.push(format!("Removed {}", link.display()));
-                        }
-                        if let Some(rc) = out.cleaned_rc {
-                            parts.push(format!("cleaned PATH in {}", rc.display()));
-                        }
-                        let body = if parts.is_empty() {
-                            "Nothing to remove.".to_string()
-                        } else {
-                            parts.join("; ")
+                        let body = match out.removed_link {
+                            Some(link) => format!("Removed {}", link.display()),
+                            None => "Nothing to remove.".to_string(),
                         };
                         this.notify_user(
                             NoticeTone::Info,
@@ -412,6 +407,8 @@ impl Scrubber {
         let cli_path_for_uninstall_a11y = cli_path.clone();
         let cli_path_for_uninstall_key = cli_path.clone();
 
+        let path_hint = cli_install::path_export_snippet(&self.cli_install_dir);
+
         let install_section = div()
             .flex()
             .flex_col()
@@ -462,20 +459,20 @@ impl Scrubber {
                     .items_center()
                     .gap(px(size::BUTTON_GAP))
                     .child(preset_chip(
+                        "cli-preset-sys",
+                        "/usr/local/bin (on PATH)",
+                        sys_dir.clone(),
+                        self.cli_install_dir == sys_dir,
+                        &self.api_dialog_focus.preset_sys,
+                        1,
+                        cx,
+                    ))
+                    .child(preset_chip(
                         "cli-preset-user",
                         "~/.local/bin (no sudo)",
                         user_dir.clone(),
                         self.cli_install_dir == user_dir,
                         &self.api_dialog_focus.preset_user,
-                        1,
-                        cx,
-                    ))
-                    .child(preset_chip(
-                        "cli-preset-sys",
-                        "/usr/local/bin (system)",
-                        sys_dir.clone(),
-                        self.cli_install_dir == sys_dir,
-                        &self.api_dialog_focus.preset_sys,
                         2,
                         cx,
                     ))
@@ -487,8 +484,6 @@ impl Scrubber {
                         )
                         .aria_label("Choose install folder")
                         .track_focus(&self.api_dialog_focus.choose_dir)
-                        .tab_stop(true)
-                        .tab_index(3)
                         .focus(|s| s.border_color(rgb(theme::AMBER_HI)))
                         .child("Choose folder\u{2026}")
                         .on_action(cx.listener(|this, _: &ApiActivate, _, cx| {
@@ -605,7 +600,72 @@ impl Scrubber {
                                     }),
                             ),
                     ),
-            );
+            )
+            .when_some(path_hint, |section, snippet| {
+                let copy_key = snippet.clone();
+                let copy_a11y = snippet.clone();
+                let copy_click = snippet.clone();
+                section.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(size::BUTTON_GAP))
+                        .pt(px(2.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(mono.clone())
+                                .text_size(px(size::TEXT_SMALL))
+                                .text_color(rgb(theme::MUTED))
+                                .overflow_x_hidden()
+                                .child(format!("Not on PATH — add to profile: {snippet}")),
+                        )
+                        .child(
+                            button("cli-copy-path", ButtonStyle::Neutral, Availability::Enabled)
+                                .aria_label("Copy PATH export command")
+                                .track_focus(&self.api_dialog_focus.copy_path_hint)
+                                .focus(|s| s.border_color(rgb(theme::AMBER_HI)))
+                                .child("Copy PATH")
+                                .on_action(cx.listener(move |this, _: &ApiActivate, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_key.clone(),
+                                    ));
+                                    this.notify_user(
+                                        NoticeTone::Info,
+                                        "Copied PATH command",
+                                        copy_key.clone(),
+                                        cx,
+                                    );
+                                }))
+                                .on_a11y_action(
+                                    AccessibleAction::Click,
+                                    a11y_click(cx, move |this, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_a11y.clone(),
+                                        ));
+                                        this.notify_user(
+                                            NoticeTone::Info,
+                                            "Copied PATH command",
+                                            copy_a11y.clone(),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_click.clone(),
+                                    ));
+                                    this.notify_user(
+                                        NoticeTone::Info,
+                                        "Copied PATH command",
+                                        copy_click.clone(),
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+            });
 
         let copy_row = |id: &'static str,
                         caption: &'static str,

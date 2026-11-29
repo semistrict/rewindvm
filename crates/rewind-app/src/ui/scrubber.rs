@@ -604,7 +604,7 @@ impl Scrubber {
                 let snap = d.snapshot();
                 crate::cli_install::find_existing_install_dir(Path::new(&snap.bundle.rewind_bin))
             })
-            .unwrap_or_else(crate::cli_install::default_user_bin_dir);
+            .unwrap_or_else(|| crate::cli_install::InstallPreset::SystemLocal.dir());
         let mut this = Scrubber {
             _on_quit: on_quit,
             recent_filter,

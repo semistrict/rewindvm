@@ -21,7 +21,7 @@ use rewind_app::engine::CliEngine;
 use rewind_app::run::Session;
 use rewind_app::ui::{self, Launch, RightColumn};
 
-const USAGE: &str = "usage: rewind-app [<run>] [--compare <run>] [--step <n>] [--source] [--socket <path>] [--no-api]\n       rewind-app --install-cli [<dir>]\n       rewind-app --uninstall-cli [<dir>]\n       rewind-app --license <file | ->\n\na run is a run directory, a .rwd export, an https URL of one, or a bare trace file;\n--source opens the source panel at the step;\n--socket exposes the cluster gRPC API on a specific Unix domain socket;\n--no-api disables the embedded gRPC Unix domain socket server;\n--install-cli symlinks the bundled rewind CLI into <dir> (default ~/.local/bin) and adds it to PATH;\n--uninstall-cli removes the rewind CLI symlink and PATH entry;\n--license registers with the license block in a file, or - for standard input, and exits";
+const USAGE: &str = "usage: rewind-app [<run>] [--compare <run>] [--step <n>] [--source] [--socket <path>] [--no-api]\n       rewind-app --install-cli [<dir>]\n       rewind-app --uninstall-cli [<dir>]\n       rewind-app --license <file | ->\n\na run is a run directory, a .rwd export, an https URL of one, or a bare trace file;\n--source opens the source panel at the step;\n--socket exposes the cluster gRPC API on a specific Unix domain socket;\n--no-api disables the embedded gRPC Unix domain socket server;\n--install-cli symlinks the bundled rewind CLI into <dir> (default ~/.local/bin);\n--uninstall-cli removes the rewind CLI symlink from <dir>;\n--license registers with the license block in a file, or - for standard input, and exits";
 
 /// The --license value that means standard input.
 const STDIN: &str = "-";
@@ -200,11 +200,10 @@ fn main() -> ExitCode {
                         out.link_path.display(),
                         out.target.display()
                     );
-                    if let Some(rc) = out.updated_rc {
+                    if let Some(snippet) = out.path_snippet {
                         println!(
-                            "rewind-app: added {} to PATH in {}",
-                            out.dir.display(),
-                            rc.display()
+                            "rewind-app: {} is not on PATH; add it with:\n  {snippet}",
+                            out.dir.display()
                         );
                     }
                     ExitCode::SUCCESS
@@ -225,9 +224,6 @@ fn main() -> ExitCode {
                 Ok(out) => {
                     if let Some(link) = out.removed_link {
                         println!("rewind-app: removed {}", link.display());
-                    }
-                    if let Some(rc) = out.cleaned_rc {
-                        println!("rewind-app: cleaned PATH entry from {}", rc.display());
                     }
                     ExitCode::SUCCESS
                 }

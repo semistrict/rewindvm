@@ -81,9 +81,6 @@ pub(crate) struct ClusterServeArgs {
     /// Exit automatically when stdin reaches EOF (for SDK-managed lifecycles).
     #[arg(long = "exit-on-stdin-eof", hide = true)]
     pub(crate) exit_on_stdin_eof: bool,
-    /// Optional discovery metadata file (e.g. `api.json`) to remove on exit when owned by this PID.
-    #[arg(long = "discovery-file", value_name = "PATH", hide = true)]
-    pub(crate) discovery_file: Option<PathBuf>,
     /// CPU model shown to every node (`v3`, `v3-compat`, or `host`).
     #[arg(long, value_enum)]
     pub(crate) cpu: Option<CpuArg>,
@@ -548,7 +545,6 @@ fn cmd_serve(home: &Home, args: ClusterServeArgs) -> Result<ExitCode> {
         cpu: resolve_cpu(args.cpu)?,
         clock: resolve_clock(home, &guest, args.clock)?,
         workdir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-        discovery_file: args.discovery_file,
     };
     let bind = if let Some(addr) = args.listen {
         GrpcBind::Tcp(addr)

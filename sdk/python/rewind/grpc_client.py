@@ -100,49 +100,30 @@ async def _unix_socket_live_async(path: Path) -> bool:
     return True
 
 
-def _candidate_app_sockets() -> list[Path]:
-    candidates: list[Path] = []
-    home = _rewind_home()
-    api_json = home / "api.json"
-    if api_json.is_file():
-        try:
-            data = json.loads(api_json.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                sock_str = data.get("socket")
-                if isinstance(sock_str, str) and sock_str.strip():
-                    candidates.append(Path(sock_str))
-        except (OSError, ValueError, TypeError):
-            pass
-    default_sock = home / "rewind.sock"
-    if default_sock not in candidates:
-        candidates.append(default_sock)
-    return candidates
-
-
 def default_app_socket() -> Optional[str]:
     """Returns the live Unix domain socket exposed by a running ``Rewind VM.app``
-    (or ``REWIND_CLUSTER_SOCK``), or ``None`` if no live socket is found."""
+    (``REWIND_CLUSTER_SOCK``, or ``<REWIND_HOME>/rewind.sock``), or ``None`` if
+    no live socket is found."""
     env_sock = os.environ.get("REWIND_CLUSTER_SOCK")
     if env_sock:
         return env_sock
 
-    for candidate in _candidate_app_sockets():
-        if _unix_socket_live(candidate):
-            return str(candidate)
+    default_sock = _rewind_home() / "rewind.sock"
+    if _unix_socket_live(default_sock):
+        return str(default_sock)
     return None
 
 
 async def discover_app_socket() -> Optional[str]:
-    """Async equivalent of :func:`default_app_socket` that probes discovery
-    metadata and Unix sockets without blocking the running asyncio event loop."""
+    """Async equivalent of :func:`default_app_socket` that probes the default
+    Unix socket without blocking the running asyncio event loop."""
     env_sock = os.environ.get("REWIND_CLUSTER_SOCK")
     if env_sock:
         return env_sock
 
-    candidates = await asyncio.to_thread(_candidate_app_sockets)
-    for candidate in candidates:
-        if await _unix_socket_live_async(candidate):
-            return str(candidate)
+    default_sock = _rewind_home() / "rewind.sock"
+    if await _unix_socket_live_async(default_sock):
+        return str(default_sock)
     return None
 
 

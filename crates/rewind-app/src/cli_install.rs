@@ -1,16 +1,14 @@
 //! Installs or uninstalls a symlink to the bundled `rewind` CLI in a directory
-//! (such as `~/.local/bin`, `/usr/local/bin`, or any user-chosen folder) and
-//! ensures that directory is on the user's shell `PATH`, similar to VS Code's
-//! "Install 'code' command in PATH".
+//! (such as `/usr/local/bin`, `~/.local/bin`, or any user-chosen folder),
+//! similar to VS Code's "Install 'code' command in PATH".
+//!
+//! Never mutates user shell dotfiles (`.zshrc`, `.bash_profile`, `config.fish`).
+//! For `/usr/local/bin` (already in macOS `/etc/paths`) the symlink works
+//! immediately; for directories not yet on `PATH`, callers receive a shell-quoted
+//! snippet to copy or add to their profile.
 
-use std::fs::OpenOptions;
-use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Trailing marker appended to lines this app writes to a shell rc file so
-/// updates are idempotent and uninstall removes only what we added.
-const RC_MARKER: &str = "# Added by Rewind VM";
 
 /// Standard macOS system paths already included by `/usr/libexec/path_helper`.
 const SYSTEM_PATHS: [&str; 4] = ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin"];
@@ -18,17 +16,17 @@ const SYSTEM_PATHS: [&str; 4] = ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbi
 /// Preset install destinations offered in the UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallPreset {
-    /// `~/.local/bin` — user-local, no admin prompt; added to shell rc if needed.
-    UserLocal,
     /// `/usr/local/bin` — system-wide, already in macOS `/etc/paths` (VS Code default).
     SystemLocal,
+    /// `~/.local/bin` — user-local, no admin prompt.
+    UserLocal,
 }
 
 impl InstallPreset {
     pub fn dir(self) -> PathBuf {
         match self {
-            InstallPreset::UserLocal => default_user_bin_dir(),
             InstallPreset::SystemLocal => PathBuf::from("/usr/local/bin"),
+            InstallPreset::UserLocal => default_user_bin_dir(),
         }
     }
 }
@@ -57,23 +55,22 @@ pub enum InstallState {
     Occupied { link_path: PathBuf },
 }
 
-/// Result of installing the CLI into a directory.
+/// Result of installing the CLI symlink into a directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallOutcome {
     pub dir: PathBuf,
     pub link_path: PathBuf,
     pub target: PathBuf,
-    /// Shell rc file updated with a PATH entry, or `None` if already on PATH.
-    pub updated_rc: Option<PathBuf>,
+    /// Copyable PATH export snippet when `dir` is not already on `PATH` / `/etc/paths`.
+    pub path_snippet: Option<String>,
     /// True when macOS administrator elevation was used.
     pub used_admin: bool,
 }
 
-/// Result of uninstalling the CLI from a directory.
+/// Result of uninstalling the CLI symlink from a directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UninstallOutcome {
     pub removed_link: Option<PathBuf>,
-    pub cleaned_rc: Option<PathBuf>,
 }
 
 /// POSIX single-quote escaping safe for arbitrary filesystem paths (including
@@ -200,10 +197,10 @@ pub fn inspect_install(dir: &Path, bundled_cli: &Path) -> InstallState {
 }
 
 /// Finds an existing Rewind VM–managed symlink across standard locations
-/// (`~/.local/bin` and `/usr/local/bin`), preferring an exact match for
+/// (`/usr/local/bin` and `~/.local/bin`), preferring an exact match for
 /// `bundled_cli` and never matching unrelated package-manager symlinks.
 pub fn find_existing_install_dir(bundled_cli: &Path) -> Option<PathBuf> {
-    let presets = [InstallPreset::UserLocal.dir(), InstallPreset::SystemLocal.dir()];
+    let presets = [InstallPreset::SystemLocal.dir(), InstallPreset::UserLocal.dir()];
     for dir in &presets {
         if matches!(
             inspect_install(dir, bundled_cli),
@@ -229,6 +226,82 @@ pub fn find_existing_install_dir(bundled_cli: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Returns a shell-quoted PATH snippet for `dir` when `dir` is not already in
+/// `/etc/paths` or the current `PATH` environment variable, or `None` if it is
+/// already on `PATH` (e.g. `/usr/local/bin`).
+pub fn path_export_snippet(dir: &Path) -> Option<String> {
+    let abs = resolve_install_dir(dir).ok()?;
+    if is_already_on_path(&abs) {
+        return None;
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let shell_env = std::env::var("SHELL").ok();
+    format_path_snippet(shell_env.as_deref(), &abs, home.as_deref())
+}
+
+fn format_path_snippet(shell_env: Option<&str>, dir: &Path, home: Option<&Path>) -> Option<String> {
+    let abs = dir.display().to_string();
+    if abs.contains('\n') || abs.contains('\r') || abs.contains('\0') {
+        return None;
+    }
+    let shell = shell_env
+        .and_then(|s| Path::new(s).file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("zsh");
+    let is_fish = shell == "fish";
+    if !is_fish && abs.contains(':') {
+        return None;
+    }
+
+    let rel_under_home = home
+        .and_then(|h| dir.strip_prefix(h).ok())
+        .map(|r| r.display().to_string());
+    let safe_dq = |s: &str| {
+        !s.chars()
+            .any(|c| matches!(c, '$' | '`' | '"' | '\\' | '\n' | '\r' | '\0'))
+    };
+
+    if is_fish {
+        let arg = match rel_under_home {
+            Some(ref rel) if rel.is_empty() => "\"$HOME\"".to_string(),
+            Some(ref rel) if safe_dq(rel) => format!("\"$HOME/{rel}\""),
+            Some(ref rel) => format!("\"$HOME\"{}", fish_quote(&format!("/{rel}"))),
+            None => fish_quote(&abs),
+        };
+        Some(format!("fish_add_path --path {arg}"))
+    } else {
+        let expr = match rel_under_home {
+            Some(ref rel) if rel.is_empty() => "\"$HOME:$PATH\"".to_string(),
+            Some(ref rel) if safe_dq(rel) => format!("\"$HOME/{rel}:$PATH\""),
+            Some(ref rel) => format!("\"$HOME\"{}:\"$PATH\"", shell_quote(&format!("/{rel}"))),
+            None => format!("{}:\"$PATH\"", shell_quote(&abs)),
+        };
+        Some(format!("export PATH={expr}"))
+    }
+}
+
+fn is_already_on_path(dir: &Path) -> bool {
+    let trimmed = dir.to_string_lossy().trim_end_matches('/').to_string();
+    if SYSTEM_PATHS.contains(&trimmed.as_str()) {
+        return true;
+    }
+    if let Ok(etc_paths) = std::fs::read_to_string("/etc/paths")
+        && etc_paths
+            .lines()
+            .any(|l| l.trim().trim_end_matches('/') == trimmed)
+    {
+        return true;
+    }
+    if let Some(path_var) = std::env::var_os("PATH")
+        && std::env::split_paths(&path_var).any(|entry| paths_match(&entry, dir))
+    {
+        return true;
+    }
+    false
+}
+
 /// Resolves a possibly-relative install directory into an absolute path while
 /// preserving OS symlink traversal semantics for `..` components.
 fn resolve_install_dir(dir: &Path) -> Result<PathBuf, String> {
@@ -245,9 +318,6 @@ fn resolve_install_dir(dir: &Path) -> Result<PathBuf, String> {
     Ok(resolve_preserving_symlinks(&abs))
 }
 
-/// Walks `abs` component by component, canonicalizing existing prefixes before
-/// applying `..` so `symlink/../bin` resolves relative to the symlink's target
-/// directory just like the OS filesystem does.
 fn resolve_preserving_symlinks(abs: &Path) -> PathBuf {
     let mut cur = PathBuf::new();
     for comp in abs.components() {
@@ -269,9 +339,7 @@ fn resolve_preserving_symlinks(abs: &Path) -> PathBuf {
     cur
 }
 
-/// Installs `<dir>/rewind -> bundled_cli` and ensures `<dir>` is on the user's
-/// shell `PATH`. Preflights profile validation before mutating the symlink so
-/// profile errors cannot leave the symlink and shell rc out of sync.
+/// Installs `<dir>/rewind -> bundled_cli`.
 #[cfg(not(target_family = "wasm"))]
 pub fn install_cli(dir: &Path, bundled_cli: &Path) -> Result<InstallOutcome, String> {
     let abs_dir = resolve_install_dir(dir)?;
@@ -286,10 +354,6 @@ pub fn install_cli(dir: &Path, bundled_cli: &Path) -> Result<InstallOutcome, Str
             target.display()
         ));
     }
-
-    // Preflight the shell profile read/format before touching the filesystem
-    // symlink so unreadable/invalid profiles fail cleanly with no side effects.
-    let rc_plan = plan_shell_path_add(&abs_dir)?;
 
     let link_path = abs_dir.join("rewind");
     let existing_raw_target = match std::fs::symlink_metadata(&link_path) {
@@ -346,36 +410,21 @@ pub fn install_cli(dir: &Path, bundled_cli: &Path) -> Result<InstallOutcome, Str
         }
     };
 
-    let updated_rc = match apply_shell_path_plan(rc_plan) {
-        Ok(rc) => rc,
-        Err(err) => {
-            // Roll back a newly-created symlink if writing the profile failed.
-            if existing_raw_target.is_none() && !used_admin {
-                let _ = std::fs::remove_file(&link_path);
-            }
-            return Err(err);
-        }
-    };
+    let path_snippet = path_export_snippet(&abs_dir);
     Ok(InstallOutcome {
         dir: abs_dir,
         link_path,
         target,
-        updated_rc,
+        path_snippet,
         used_admin,
     })
 }
 
-/// Removes `<dir>/rewind` (only if it is a symlink owned by Rewind VM) and
-/// strips any matching `# Added by Rewind VM` line for `<dir>` from the user's
-/// shell rc file.
+/// Removes `<dir>/rewind` (only if it is a symlink owned by Rewind VM).
 #[cfg(not(target_family = "wasm"))]
 pub fn uninstall_cli(dir: &Path, bundled_cli: &Path) -> Result<UninstallOutcome, String> {
     let abs_dir = resolve_install_dir(dir)?;
     let link_path = abs_dir.join("rewind");
-
-    // Preflight profile removal BEFORE removing the symlink so a profile read
-    // error never leaves the link removed while keeping the stale PATH line.
-    let rc_plan = plan_shell_path_remove(&abs_dir)?;
 
     let removed_link = match std::fs::symlink_metadata(&link_path) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -425,15 +474,7 @@ pub fn uninstall_cli(dir: &Path, bundled_cli: &Path) -> Result<UninstallOutcome,
         }
     };
 
-    // Only apply the exact-directory managed PATH cleanup when we removed our
-    // symlink OR when no symlink exists at `abs_dir` (allowing clean retries of
-    // a previously interrupted uninstall without touching any other directory's
-    // PATH entry).
-    let cleaned_rc = apply_shell_path_plan(rc_plan)?;
-    Ok(UninstallOutcome {
-        removed_link,
-        cleaned_rc,
-    })
+    Ok(UninstallOutcome { removed_link })
 }
 
 #[cfg(target_family = "wasm")]
@@ -487,7 +528,6 @@ fn create_symlink_direct(
                     "destination symlink changed while installing",
                 ));
             }
-            // Atomically replace via a unique staging symlink in `dir`.
             static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp_link = dir.join(format!(".rewind.link.{}.{seq}", std::process::id()));
@@ -532,23 +572,12 @@ fn create_symlink_macos_admin(
     let q_link = shell_quote(&link_path.display().to_string());
     let q_target = shell_quote(&target.display().to_string());
     let shell_cmd = match expected_existing_raw {
-        None => {
-            // Fresh install: strictly refuse if anything appeared while waiting
-            // for admin authorization (no rm, no ln -f).
-            format!(
-                "mkdir -p {q_dir} && if [ -e {q_link} ] || [ -L {q_link} ]; then echo 'destination appeared during authorization' >&2; exit 1; fi && ln -s {q_target} {q_link}"
-            )
-        }
+        None => format!(
+            "mkdir -p {q_dir} && if [ -e {q_link} ] || [ -L {q_link} ]; then echo 'destination appeared during authorization' >&2; exit 1; fi && ln -s {q_target} {q_link}"
+        ),
         Some(expected_raw) => {
-            // Replacement: re-verify the exact pre-validated symlink target
-            // right before atomic rename, refusing if it changed to a real file
-            // or a different symlink.
             let q_expected = shell_quote(&expected_raw.display().to_string());
-            let tmp_name = format!(
-                "{}/.rewind.link.{}",
-                dir.display(),
-                std::process::id()
-            );
+            let tmp_name = format!("{}/.rewind.link.{}", dir.display(), std::process::id());
             let q_tmp = shell_quote(&tmp_name);
             format!(
                 "mkdir -p {q_dir} && if [ ! -L {q_link} ]; then echo 'destination is no longer a symlink' >&2; exit 1; fi && if [ \"$(readlink {q_link})\" != {q_expected} ]; then echo 'symlink target changed during authorization' >&2; exit 1; fi && rm -f {q_tmp} && ln -s {q_target} {q_tmp} && mv -f {q_tmp} {q_link}"
@@ -595,566 +624,6 @@ fn applescript_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// Which shell profile file to update for the user's login shell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ShellKind {
-    Zsh,
-    Bash,
-    Fish,
-    Posix,
-}
-
-fn detect_shell(
-    shell_env: Option<&str>,
-    home: &Path,
-    zdotdir: Option<&Path>,
-    xdg_config_home: Option<&Path>,
-) -> (ShellKind, PathBuf) {
-    let name = shell_env
-        .and_then(|s| Path::new(s).file_name())
-        .and_then(|n| n.to_str())
-        .unwrap_or("zsh");
-    match name {
-        "zsh" => (ShellKind::Zsh, zdotdir.unwrap_or(home).join(".zshrc")),
-        "bash" => {
-            // Respect Bash's login-file lookup order so we never create
-            // `.bash_profile` and silently shadow an existing `.bash_login` or `.profile`.
-            for candidate in [".bash_profile", ".bash_login", ".profile"] {
-                let p = home.join(candidate);
-                if p.exists() {
-                    return (ShellKind::Bash, p);
-                }
-            }
-            if cfg!(target_os = "macos") {
-                (ShellKind::Bash, home.join(".bash_profile"))
-            } else {
-                (ShellKind::Bash, home.join(".bashrc"))
-            }
-        }
-        "fish" => {
-            let base = xdg_config_home
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| home.join(".config"));
-            (ShellKind::Fish, base.join("fish/config.fish"))
-        }
-        _ => (ShellKind::Posix, home.join(".profile")),
-    }
-}
-
-fn detect_shell_from_env(home: &Path) -> (ShellKind, PathBuf) {
-    let shell_env = std::env::var("SHELL").ok();
-    let zdotdir = std::env::var_os("ZDOTDIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let xdg_config = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    detect_shell(
-        shell_env.as_deref(),
-        home,
-        zdotdir.as_deref(),
-        xdg_config.as_deref(),
-    )
-}
-
-fn is_system_default_path(dir: &Path) -> bool {
-    let s = dir.to_string_lossy();
-    let trimmed = s.trim_end_matches('/');
-    if SYSTEM_PATHS.contains(&trimmed) {
-        return true;
-    }
-    if let Ok(etc_paths) = std::fs::read_to_string("/etc/paths")
-        && etc_paths
-            .lines()
-            .any(|l| l.trim().trim_end_matches('/') == trimmed)
-    {
-        return true;
-    }
-    false
-}
-
-/// True when `s` has no characters that carry special meaning inside double quotes.
-fn is_safe_in_double_quotes(s: &str) -> bool {
-    !s.chars()
-        .any(|c| matches!(c, '$' | '`' | '"' | '\\' | '\n' | '\r' | '\0'))
-}
-
-fn validate_path_for_shell(kind: ShellKind, dir_str: &str) -> Result<(), String> {
-    if dir_str.contains('\n') || dir_str.contains('\r') || dir_str.contains('\0') {
-        return Err("install directory path cannot contain newlines or NUL bytes".into());
-    }
-    if !matches!(kind, ShellKind::Fish) && dir_str.contains(':') {
-        return Err(format!(
-            "cannot add {dir_str} to POSIX PATH because it contains ':'"
-        ));
-    }
-    Ok(())
-}
-
-/// Formats `dir` as a shell-safe PATH expression for `kind`.
-fn format_path_line(kind: ShellKind, dir: &Path, home: &Path) -> Result<String, String> {
-    let abs = dir.display().to_string();
-    validate_path_for_shell(kind, &abs)?;
-
-    let rel_under_home = dir
-        .strip_prefix(home)
-        .ok()
-        .map(|r| r.display().to_string());
-
-    match kind {
-        ShellKind::Fish => {
-            // `--path` adds to PATH for the shell session without mutating
-            // universal `fish_user_paths`, so uninstalling cleanly removes it.
-            let arg = match rel_under_home {
-                Some(ref rel) if rel.is_empty() => "\"$HOME\"".to_string(),
-                Some(ref rel) if is_safe_in_double_quotes(rel) => {
-                    format!("\"$HOME/{rel}\"")
-                }
-                Some(ref rel) => format!("\"$HOME\"{}", fish_quote(&format!("/{rel}"))),
-                None => fish_quote(&abs),
-            };
-            Ok(format!("fish_add_path --path {arg} {RC_MARKER}"))
-        }
-        ShellKind::Zsh | ShellKind::Bash | ShellKind::Posix => {
-            let expr = match rel_under_home {
-                Some(ref rel) if rel.is_empty() => "\"$HOME:$PATH\"".to_string(),
-                Some(ref rel) if is_safe_in_double_quotes(rel) => {
-                    format!("\"$HOME/{rel}:$PATH\"")
-                }
-                Some(ref rel) => {
-                    format!("\"$HOME\"{}: \"$PATH\"", shell_quote(&format!("/{rel}")))
-                        .replace(": \"$PATH\"", ":\"$PATH\"")
-                }
-                None => format!("{}:\"$PATH\"", shell_quote(&abs)),
-            };
-            Ok(format!("export PATH={expr} {RC_MARKER}"))
-        }
-    }
-}
-
-/// Returns true only for complete PATH statements written by Rewind VM, never
-/// for user comments or unrelated commands mentioning `# Added by Rewind VM`.
-fn is_managed_path_line(line: &str) -> bool {
-    let t = line.trim();
-    t.ends_with(RC_MARKER) && (t.starts_with("export PATH=") || t.starts_with("fish_add_path "))
-}
-
-/// Strips a trailing `# ...` shell comment outside single or double quotes.
-fn strip_shell_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if !in_single && b == b'\\' {
-            escaped = true;
-            continue;
-        }
-        if !in_double && b == b'\'' {
-            in_single = !in_single;
-            continue;
-        }
-        if !in_single && b == b'"' {
-            in_double = !in_double;
-            continue;
-        }
-        if !in_single && !in_double && b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
-            return &line[..i];
-        }
-    }
-    line
-}
-
-/// Evaluates a single shell token's path value taking quote expansion rules
-/// into account (`'$HOME'` stays literal; `"$HOME"` and unquoted `$HOME` expand;
-/// unquoted `~` expands).
-fn expand_shell_path_token(raw_tok: &str, home_str: &str) -> Option<String> {
-    let tok = raw_tok.trim().trim_end_matches(';');
-    if tok.is_empty() {
-        return None;
-    }
-    let (body, allow_var, allow_tilde) = if let Some(inner) = tok.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-        (inner, false, false)
-    } else if let Some(inner) = tok.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        (inner, true, false)
-    } else {
-        (tok, true, true)
-    };
-    let mut s = body.to_string();
-    if allow_tilde {
-        if s == "~" {
-            s = home_str.to_string();
-        } else if let Some(rest) = s.strip_prefix("~/") {
-            s = format!("{home_str}/{rest}");
-        }
-    }
-    if allow_var {
-        s = s
-            .replace("${HOME}", home_str)
-            .replace("$HOME", home_str);
-    }
-    Some(s.trim_end_matches('/').to_string())
-}
-
-/// Checks whether a single non-comment, non-managed rc line actually exports
-/// `dir` onto `PATH`, honoring shell comments and single- vs double-quote
-/// expansion rules.
-fn line_exports_path_dir(kind: ShellKind, raw_line: &str, dir: &Path, home: &Path) -> bool {
-    let trimmed = raw_line.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') || is_managed_path_line(trimmed) {
-        return false;
-    }
-    let code = strip_shell_comment(trimmed).trim();
-    if code.is_empty() {
-        return false;
-    }
-    let target_abs = dir.display().to_string().trim_end_matches('/').to_string();
-    let home_str = home.display().to_string().trim_end_matches('/').to_string();
-
-    match kind {
-        ShellKind::Fish => {
-            let tokens: Vec<&str> = code.split_whitespace().collect();
-            let args: &[&str] = match tokens.first().copied() {
-                Some("fish_add_path") => &tokens[1..],
-                Some("set") => {
-                    // Find the first non-flag token; it must be `PATH` or `fish_user_paths`.
-                    let Some(var_idx) = tokens
-                        .iter()
-                        .enumerate()
-                        .skip(1)
-                        .find(|(_, t)| !t.starts_with('-'))
-                        .map(|(i, _)| i)
-                    else {
-                        return false;
-                    };
-                    if !matches!(tokens[var_idx], "PATH" | "fish_user_paths") {
-                        return false;
-                    }
-                    &tokens[var_idx + 1..]
-                }
-                _ => return false,
-            };
-            args.iter()
-                .filter(|t| !t.starts_with('-'))
-                .filter_map(|t| expand_shell_path_token(t, &home_str))
-                .any(|expanded| expanded == target_abs)
-        }
-        ShellKind::Zsh | ShellKind::Bash | ShellKind::Posix => {
-            let rest = if let Some(r) = code.strip_prefix("export") {
-                let r = r.trim_start();
-                r.strip_prefix("PATH=").map(|val| (val, ':'))
-            } else if let Some(val) = code.strip_prefix("PATH=") {
-                Some((val, ':'))
-            } else if matches!(kind, ShellKind::Zsh)
-                && let Some(val) = code
-                    .strip_prefix("path=(")
-                    .or_else(|| code.strip_prefix("path+=("))
-            {
-                Some((val.trim_end_matches(')'), ' '))
-            } else {
-                None
-            };
-
-            let Some((rhs, sep)) = rest else {
-                return false;
-            };
-            let rhs = rhs.trim();
-            if sep == ':' {
-                // Determine quote mode wrapping the whole PATH value, if any.
-                let (inner, whole_single, whole_double) =
-                    if let Some(s) = rhs.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-                        (s, true, false)
-                    } else if let Some(s) = rhs.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-                    {
-                        (s, false, true)
-                    } else {
-                        (rhs, false, false)
-                    };
-                inner.split(':').any(|seg| {
-                    let evaluated = if whole_single {
-                        Some(seg.trim_end_matches('/').to_string())
-                    } else if whole_double {
-                        Some(
-                            seg.replace("${HOME}", &home_str)
-                                .replace("$HOME", &home_str)
-                                .trim_end_matches('/')
-                                .to_string(),
-                        )
-                    } else {
-                        expand_shell_path_token(seg, &home_str)
-                    };
-                    evaluated.as_deref() == Some(target_abs.as_str())
-                })
-            } else {
-                rhs.split_whitespace()
-                    .filter_map(|t| expand_shell_path_token(t, &home_str))
-                    .any(|expanded| expanded == target_abs)
-            }
-        }
-    }
-}
-
-/// Pre-validated shell rc file update ready to be written atomically.
-struct RcUpdatePlan {
-    rc_path: PathBuf,
-    expected_original: Option<String>,
-    updated: String,
-}
-
-fn read_rc_opt(rc_path: &Path) -> Result<Option<String>, String> {
-    match std::fs::read_to_string(rc_path) {
-        Ok(s) => Ok(Some(s)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("could not read {}: {e}", rc_path.display())),
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn plan_shell_path_add(dir: &Path) -> Result<Option<RcUpdatePlan>, String> {
-    if is_system_default_path(dir) {
-        return Ok(None);
-    }
-    let Some(home) = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    else {
-        return Ok(None);
-    };
-    let (kind, rc_path) = detect_shell_from_env(&home);
-    plan_add_in_rc_file(kind, &rc_path, dir, &home)
-}
-
-fn plan_add_in_rc_file(
-    kind: ShellKind,
-    rc_path: &Path,
-    dir: &Path,
-    home: &Path,
-) -> Result<Option<RcUpdatePlan>, String> {
-    let original_opt = read_rc_opt(rc_path)?;
-    let existing = original_opt.as_deref().unwrap_or("");
-    let line = format_path_line(kind, dir, home)?;
-
-    if existing.lines().any(|l| l.trim() == line) {
-        return Ok(None);
-    }
-
-    let already_present = existing
-        .lines()
-        .any(|raw| line_exports_path_dir(kind, raw, dir, home));
-
-    // Replace only complete Rewind VM managed PATH statements (never arbitrary
-    // comments or commands that merely mention the marker text).
-    let mut kept: Vec<&str> = existing
-        .lines()
-        .filter(|l| !is_managed_path_line(l))
-        .collect();
-    if !already_present {
-        kept.push(&line);
-    }
-
-    let mut updated = kept.join("\n");
-    if !updated.is_empty() {
-        updated.push('\n');
-    }
-
-    if updated == existing {
-        return Ok(None);
-    }
-
-    Ok(Some(RcUpdatePlan {
-        rc_path: rc_path.to_path_buf(),
-        expected_original: original_opt,
-        updated,
-    }))
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn plan_shell_path_remove(dir: &Path) -> Result<Option<RcUpdatePlan>, String> {
-    let Some(home) = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    else {
-        return Ok(None);
-    };
-    let (kind, rc_path) = detect_shell_from_env(&home);
-    plan_remove_in_rc_file(kind, &rc_path, dir, &home)
-}
-
-fn plan_remove_in_rc_file(
-    kind: ShellKind,
-    rc_path: &Path,
-    dir: &Path,
-    home: &Path,
-) -> Result<Option<RcUpdatePlan>, String> {
-    let Some(existing) = read_rc_opt(rc_path)? else {
-        return Ok(None);
-    };
-    if !existing.contains(RC_MARKER) {
-        return Ok(None);
-    }
-    let expected = format_path_line(kind, dir, home)?;
-    let legacy_fish = if kind == ShellKind::Fish {
-        expected.replacen("fish_add_path --path ", "fish_add_path ", 1)
-    } else {
-        String::new()
-    };
-
-    let mut removed_any = false;
-    let kept: Vec<&str> = existing
-        .lines()
-        .filter(|l| {
-            let t = l.trim();
-            if t == expected || (!legacy_fish.is_empty() && t == legacy_fish) {
-                removed_any = true;
-                false
-            } else {
-                true
-            }
-        })
-        .collect();
-    if !removed_any {
-        return Ok(None);
-    }
-    let mut updated = kept.join("\n");
-    if !updated.is_empty() {
-        updated.push('\n');
-    }
-
-    Ok(Some(RcUpdatePlan {
-        rc_path: rc_path.to_path_buf(),
-        expected_original: Some(existing),
-        updated,
-    }))
-}
-
-/// Atomically writes `plan` to disk: preserves existing symlinks (by staging in
-/// the symlink target's directory) and file mode, serializes concurrent edits
-/// via an advisory lock, detects concurrent external edits, syncs the temp file,
-/// and renames into place without ever truncating in place.
-fn apply_shell_path_plan(plan: Option<RcUpdatePlan>) -> Result<Option<PathBuf>, String> {
-    let Some(plan) = plan else {
-        return Ok(None);
-    };
-
-    // If `rc_path` is a symlink (e.g. dotfiles repo), write atomically to its
-    // resolved target so we preserve the symlink instead of replacing it.
-    let target_path = match std::fs::symlink_metadata(&plan.rc_path) {
-        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(&plan.rc_path)
-            .unwrap_or_else(|_| {
-                std::fs::read_link(&plan.rc_path)
-                    .map(|t| resolve_link_target(&plan.rc_path, &t))
-                    .unwrap_or_else(|_| plan.rc_path.clone())
-            }),
-        _ => plan.rc_path.clone(),
-    };
-
-    let parent = target_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)
-        .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
-
-    #[cfg(unix)]
-    let _lock = {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let lock_path = parent.join(".rewind-rc.lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&lock_path)
-            .map_err(|e| format!("could not lock {}: {e}", lock_path.display()))?;
-        file.lock()
-            .map_err(|e| format!("could not acquire lock {}: {e}", lock_path.display()))?;
-        file
-    };
-
-    // Re-read under lock to ensure no concurrent edit happened since preflight.
-    let current_opt = read_rc_opt(&target_path)?;
-    if current_opt != plan.expected_original {
-        return Err(format!(
-            "{} changed concurrently while updating PATH; please retry",
-            plan.rc_path.display()
-        ));
-    }
-
-    let existing_perms = std::fs::metadata(&target_path).ok().map(|m| m.permissions());
-
-    static RC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = RC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(
-        ".rewind-rc.{}.{seq}.tmp",
-        std::process::id()
-    ));
-
-    #[cfg(unix)]
-    let mut tmp_file = {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .open(&tmp_path)
-            .map_err(|e| format!("could not create temp file {}: {e}", tmp_path.display()))?
-    };
-    #[cfg(not(unix))]
-    let mut tmp_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .map_err(|e| format!("could not create temp file {}: {e}", tmp_path.display()))?;
-
-    let write_res = (|| -> Result<(), String> {
-        tmp_file
-            .write_all(plan.updated.as_bytes())
-            .map_err(|e| format!("could not write {}: {e}", tmp_path.display()))?;
-        tmp_file
-            .sync_all()
-            .map_err(|e| format!("could not sync {}: {e}", tmp_path.display()))?;
-        if let Some(perms) = existing_perms {
-            std::fs::set_permissions(&tmp_path, perms)
-                .map_err(|e| format!("could not preserve permissions on {}: {e}", tmp_path.display()))?;
-        }
-        std::fs::rename(&tmp_path, &target_path)
-            .map_err(|e| format!("could not update {}: {e}", target_path.display()))?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    Ok(Some(plan.rc_path))
-}
-
-#[cfg(test)]
-fn ensure_dir_in_rc_file(
-    kind: ShellKind,
-    rc_path: &Path,
-    dir: &Path,
-    home: &Path,
-) -> Result<Option<PathBuf>, String> {
-    apply_shell_path_plan(plan_add_in_rc_file(kind, rc_path, dir, home)?)
-}
-
-#[cfg(test)]
-fn remove_marker_for_dir_from_rc_file(
-    kind: ShellKind,
-    rc_path: &Path,
-    dir: &Path,
-    home: &Path,
-) -> Result<Option<PathBuf>, String> {
-    apply_shell_path_plan(plan_remove_in_rc_file(kind, rc_path, dir, home)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1170,151 +639,34 @@ mod tests {
     }
 
     #[test]
-    fn rc_file_update_is_idempotent_and_reversible() {
-        let root = temp_root("idempotent");
-        let home = root.join("home");
-        let bin_dir = home.join(".local/bin");
-        let rc = home.join(".zshrc");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(&rc, "export EDITOR=vim\n# note mentioning # Added by Rewind VM\n").unwrap();
-
-        let added = ensure_dir_in_rc_file(ShellKind::Zsh, &rc, &bin_dir, &home).unwrap();
-        assert_eq!(added.as_deref(), Some(rc.as_path()));
-        let content = std::fs::read_to_string(&rc).unwrap();
-        assert!(content.contains("export PATH=\"$HOME/.local/bin:$PATH\" # Added by Rewind VM"));
-        assert!(content.contains("# note mentioning # Added by Rewind VM"));
-
-        let again = ensure_dir_in_rc_file(ShellKind::Zsh, &rc, &bin_dir, &home).unwrap();
-        assert_eq!(again, None);
-
-        let custom = home.join("my tools/bin");
-        let moved = ensure_dir_in_rc_file(ShellKind::Zsh, &rc, &custom, &home).unwrap();
-        assert_eq!(moved.as_deref(), Some(rc.as_path()));
-        let content = std::fs::read_to_string(&rc).unwrap();
-        // User comment mentioning the marker MUST survive move!
-        assert!(content.contains("# note mentioning # Added by Rewind VM"));
-        assert!(content.contains("export PATH=\"$HOME/my tools/bin:$PATH\" # Added by Rewind VM"));
-        assert!(!content.contains("export PATH=\"$HOME/.local/bin:$PATH\" # Added by Rewind VM"));
-
-        // Removing with a non-matching directory leaves the managed line intact.
-        let wrong =
-            remove_marker_for_dir_from_rc_file(ShellKind::Zsh, &rc, &bin_dir, &home).unwrap();
-        assert_eq!(wrong, None);
-
-        // Removing with the matching directory strips only our line.
-        let removed =
-            remove_marker_for_dir_from_rc_file(ShellKind::Zsh, &rc, &custom, &home).unwrap();
-        assert_eq!(removed.as_deref(), Some(rc.as_path()));
-        assert_eq!(
-            std::fs::read_to_string(&rc).unwrap(),
-            "export EDITOR=vim\n# note mentioning # Added by Rewind VM\n"
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn non_utf8_profile_is_never_truncated() {
-        let root = temp_root("non-utf8");
-        let home = root.join("home");
-        let rc = home.join(".zshrc");
-        std::fs::create_dir_all(&home).unwrap();
-        let original = b"export EDITOR=vim\n# \xff invalid utf8\n";
-        std::fs::write(&rc, original).unwrap();
-
-        let err = ensure_dir_in_rc_file(ShellKind::Zsh, &rc, &home.join(".local/bin"), &home)
-            .unwrap_err();
-        assert!(err.contains("could not read"), "unexpected err: {err}");
-        assert_eq!(std::fs::read(&rc).unwrap(), original);
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn special_chars_in_dir_are_shell_quoted_literally() {
+    fn path_snippet_quotes_special_chars_and_uses_fish_path_flag() {
         let home = Path::new("/Users/alice");
-        let dollar_dir = home.join("my $dir/bin");
-        let line = format_path_line(ShellKind::Zsh, &dollar_dir, home).unwrap();
         assert_eq!(
-            line,
-            "export PATH=\"$HOME\"'/my $dir/bin':\"$PATH\" # Added by Rewind VM"
+            format_path_snippet(Some("/bin/zsh"), &home.join(".local/bin"), Some(home)).as_deref(),
+            Some("export PATH=\"$HOME/.local/bin:$PATH\"")
         );
-
-        let quote_dir = Path::new("/opt/O'Brien/bin");
-        let line = format_path_line(ShellKind::Bash, quote_dir, home).unwrap();
         assert_eq!(
-            line,
-            "export PATH='/opt/O'\\''Brien/bin':\"$PATH\" # Added by Rewind VM"
+            format_path_snippet(Some("/bin/zsh"), &home.join("my $dir/bin"), Some(home)).as_deref(),
+            Some("export PATH=\"$HOME\"'/my $dir/bin':\"$PATH\"")
         );
-
-        let fish_line = format_path_line(ShellKind::Fish, &dollar_dir, home).unwrap();
         assert_eq!(
-            fish_line,
-            "fish_add_path --path \"$HOME\"'/my $dir/bin' # Added by Rewind VM"
+            format_path_snippet(Some("/bin/bash"), Path::new("/opt/O'Brien/bin"), Some(home))
+                .as_deref(),
+            Some("export PATH='/opt/O'\\''Brien/bin':\"$PATH\"")
         );
-
-        // Colons in POSIX PATH entries are rejected.
-        assert!(format_path_line(ShellKind::Zsh, Path::new("/tmp/a:b"), home).is_err());
-    }
-
-    #[test]
-    fn path_detection_ignores_substrings_comments_and_single_quoted_vars() {
-        let root = temp_root("path-detect");
-        let home = root.join("home");
-        let bin_dir = home.join(".local/bin");
-        let rc = home.join(".zshrc");
-        std::fs::create_dir_all(&home).unwrap();
-
-        // Substring prefix, command invocation, and single-quoted literal '$HOME'
-        // must NOT suppress PATH update.
-        std::fs::write(
-            &rc,
-            "export PATH=\"$HOME/.local/bin-tools:$PATH\"\n\
-             export PATH='$HOME/.local/bin:$PATH'\n\
-             $HOME/.local/bin/some-tool --init\n",
-        )
-        .unwrap();
-        let added = ensure_dir_in_rc_file(ShellKind::Zsh, &rc, &bin_dir, &home).unwrap();
-        assert_eq!(added.as_deref(), Some(rc.as_path()));
-
-        // Fish comment containing the path must NOT suppress PATH update.
-        let fish_rc = home.join("config.fish");
-        std::fs::write(&fish_rc, "fish_add_path /opt/tools # ~/.local/bin\n").unwrap();
-        let added = ensure_dir_in_rc_file(ShellKind::Fish, &fish_rc, &bin_dir, &home).unwrap();
-        assert_eq!(added.as_deref(), Some(fish_rc.as_path()));
-
-        // Exact PATH entry IS recognized and not duplicated.
-        std::fs::write(&rc, "export PATH=\"$HOME/.local/bin:$PATH\"\n").unwrap();
-        let added = ensure_dir_in_rc_file(ShellKind::Zsh, &rc, &bin_dir, &home).unwrap();
-        assert_eq!(added, None);
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn shell_detection_respects_zdotdir_xdg_and_bash_login_order() {
-        let root = temp_root("shell-detect");
-        let home = root.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join(".profile"), "export FOO=1\n").unwrap();
-
-        let (kind, path) = detect_shell(Some("/bin/bash"), &home, None, None);
-        assert_eq!(kind, ShellKind::Bash);
-        assert_eq!(path, home.join(".profile"));
-
-        std::fs::write(home.join(".bash_login"), "export BAR=1\n").unwrap();
-        let (_, path) = detect_shell(Some("/bin/bash"), &home, None, None);
-        assert_eq!(path, home.join(".bash_login"));
-
-        let zdot = root.join("custom-zsh");
-        let (_, zpath) = detect_shell(Some("/bin/zsh"), &home, Some(&zdot), None);
-        assert_eq!(zpath, zdot.join(".zshrc"));
-
-        let xdg = root.join("custom-xdg");
-        let (_, fpath) = detect_shell(Some("/usr/local/bin/fish"), &home, None, Some(&xdg));
-        assert_eq!(fpath, xdg.join("fish/config.fish"));
-
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            format_path_snippet(
+                Some("/opt/homebrew/bin/fish"),
+                &home.join("my $dir/bin"),
+                Some(home)
+            )
+            .as_deref(),
+            Some("fish_add_path --path \"$HOME\"'/my $dir/bin'")
+        );
+        assert_eq!(
+            format_path_snippet(Some("/bin/zsh"), Path::new("/tmp/a:b"), Some(home)),
+            None
+        );
     }
 
     #[test]
@@ -1332,7 +684,6 @@ mod tests {
             std::fs::canonicalize(root.join("work")).unwrap().join("bin")
         );
 
-        // Relative symlink from bin/rewind -> ../app/rewind resolves relative to bin/.
         let bin_dir = root.join("bin");
         let app_dir = root.join("app");
         std::fs::create_dir_all(&bin_dir).unwrap();
@@ -1353,8 +704,8 @@ mod tests {
     }
 
     #[test]
-    fn uninstall_refuses_foreign_symlink_and_preserves_profile_symlink() {
-        let root = temp_root("foreign-link");
+    fn uninstall_refuses_foreign_symlink_and_installs_cleanly() {
+        let root = temp_root("install-uninstall");
         let bin_dir = root.join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let foreign = root.join("homebrew/bin/rewind");
@@ -1366,29 +717,18 @@ mod tests {
 
         let link = bin_dir.join("rewind");
         std::os::unix::fs::symlink(&foreign, &link).unwrap();
-
         let err = uninstall_cli(&bin_dir, &bundled).unwrap_err();
         assert!(err.contains("not managed by Rewind VM"), "unexpected: {err}");
         assert!(std::fs::symlink_metadata(&link).is_ok());
 
-        // Symlinked dotfiles rc preserves symlink rather than replacing it.
-        let home = root.join("home");
-        let dotfiles = root.join("dotfiles");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&dotfiles).unwrap();
-        let real_rc = dotfiles.join("zshrc");
-        let link_rc = home.join(".zshrc");
-        std::fs::write(&real_rc, "export EDITOR=vim\n").unwrap();
-        std::os::unix::fs::symlink(&real_rc, &link_rc).unwrap();
-
-        ensure_dir_in_rc_file(ShellKind::Zsh, &link_rc, &home.join(".local/bin"), &home).unwrap();
-        assert!(
-            std::fs::symlink_metadata(&link_rc)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert!(std::fs::read_to_string(&real_rc).unwrap().contains(RC_MARKER));
+        // Replace with bundled CLI symlink and uninstall cleanly.
+        std::fs::remove_file(&link).unwrap();
+        let out = install_cli(&bin_dir, &bundled).unwrap();
+        assert_eq!(out.link_path, link);
+        assert!(out.path_snippet.is_some());
+        let un = uninstall_cli(&bin_dir, &bundled).unwrap();
+        assert_eq!(un.removed_link.as_deref(), Some(link.as_path()));
+        assert!(std::fs::symlink_metadata(&link).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }

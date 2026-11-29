@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""End-to-end verification of a signed Rewind.app macOS bundle.
+"""End-to-end verification of a signed Rewind VM.app macOS bundle.
 
 Verifies:
   1. Code signature (`codesign --verify --deep --strict`) and hypervisor entitlement
   2. Bundled CLI (`Contents/MacOS/rewind`) auto-discovers bundled guest Image + initrd
-  3. Bundled Python SDK (`Contents/Resources/sdk/python`) auto-discovers bundled CLI
+  3. Bundled Python SDK wheel installs + imports cleanly in a fresh venv
   4. Launching `Contents/MacOS/rewind-app --socket <tmp>` exposes the gRPC API over UDS
-     with 0600 permissions, writes `api.json`, responds to gRPC Ping + ListClusters
-     from the bundled Python SDK, and cleans up the socket + daemon on exit.
+     with 0600 permissions, responds to gRPC Ping + ListClusters from the bundled Python
+     SDK, and cleans up the socket + daemon on exit.
 
 Usage:
-    python3 tools/test-macos-app.py [path/to/Rewind.app]
+    python3 tools/test-macos-app.py [path/to/Rewind VM.app]
 """
 
 from __future__ import annotations
@@ -167,7 +167,6 @@ async def verify_app_uds_and_sdk(app: Path) -> None:
 
     with tempfile.TemporaryDirectory(prefix="rwd-app-") as tmp:
         sock = Path(tmp) / "rewind.sock"
-        api_json = Path(tmp) / "api.json"
         env = clean_env()
         env["REWIND_HOME"] = tmp
 
@@ -188,18 +187,15 @@ async def verify_app_uds_and_sdk(app: Path) -> None:
                         f"stdout: {out.decode(errors='replace')}\n"
                         f"stderr: {err.decode(errors='replace')}"
                     )
-                if sock.exists() and api_json.exists():
+                if sock.exists():
                     break
                 await asyncio.sleep(0.1)
 
             assert sock.exists(), f"UDS socket did not appear at {sock}"
-            assert api_json.exists(), f"api.json did not appear at {api_json}"
 
             mode = stat.S_IMODE(sock.stat().st_mode)
             assert mode == 0o600, f"expected 0600 socket permissions, got {oct(mode)}"
-            meta = json.loads(api_json.read_text(encoding="utf-8"))
-            assert meta["socket"] == str(sock), f"unexpected api.json: {meta}"
-            print(f"[ok] Rewind.app exposed UDS at {sock} (mode 0600) + api.json")
+            print(f"[ok] Rewind VM.app exposed UDS at {sock} (mode 0600)")
 
             # Exercise the gRPC API over UDS using the bundled Python SDK!
             client = AsyncGrpcClient(
@@ -272,13 +268,12 @@ async def verify_app_uds_and_sdk(app: Path) -> None:
                 proc.kill()
                 proc.wait(timeout=5)
 
-        # Give rewind cluster serve a brief moment to unlink socket & api.json after stdin EOF.
+        # Give rewind cluster serve a brief moment to unlink socket after stdin EOF.
         deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and (sock.exists() or api_json.exists()):
+        while time.monotonic() < deadline and sock.exists():
             await asyncio.sleep(0.1)
         assert not sock.exists(), f"stale socket left behind after app exit: {sock}"
-        assert not api_json.exists(), f"stale api.json left behind after abrupt app exit: {api_json}"
-        print("[ok] UDS daemon exited cleanly and unlinked socket + api.json on SIGTERM")
+        print("[ok] UDS daemon exited cleanly and unlinked socket on SIGTERM")
 
 
 def verify_cli_install(app: Path) -> None:
@@ -295,7 +290,7 @@ def verify_cli_install(app: Path) -> None:
         env["HOME"] = str(fake_home)
         env["SHELL"] = "/bin/zsh"
 
-        subprocess.run(
+        inst = subprocess.run(
             [str(app_bin), "--install-cli", str(dest_dir)],
             env=env,
             check=True,
@@ -307,8 +302,11 @@ def verify_cli_install(app: Path) -> None:
         assert link.resolve() == expected_cli, (
             f"symlink points to {link.resolve()}, expected {expected_cli}"
         )
-        rc_text = rc.read_text(encoding="utf-8")
-        assert 'export PATH="$HOME/my-bin:$PATH" # Added by Rewind VM' in rc_text, rc_text
+        # Installer never mutates user dotfiles; prints copyable PATH hint instead.
+        assert rc.read_text(encoding="utf-8") == "export FOO=bar\n", (
+            "CLI installer must not mutate user dotfiles"
+        )
+        assert 'export PATH="$HOME/my-bin:$PATH"' in inst.stdout, inst.stdout
 
         # Running the installed symlink with clean env must auto-discover bundled guest.
         ver = subprocess.run(
@@ -328,9 +326,9 @@ def verify_cli_install(app: Path) -> None:
             capture_output=True,
             text=True,
         )
-        assert rc.read_text(encoding="utf-8").count("# Added by Rewind VM") == 1
+        assert rc.read_text(encoding="utf-8") == "export FOO=bar\n"
 
-        # Uninstalling removes the symlink and cleans the PATH entry.
+        # Uninstalling removes the symlink and leaves dotfiles untouched.
         subprocess.run(
             [str(app_bin), "--uninstall-cli", str(dest_dir)],
             env=env,
@@ -340,7 +338,7 @@ def verify_cli_install(app: Path) -> None:
         )
         assert not link.exists() and not link.is_symlink()
         assert rc.read_text(encoding="utf-8") == "export FOO=bar\n"
-        print("[ok] --install-cli / --uninstall-cli symlink + PATH rc update verified")
+        print("[ok] --install-cli / --uninstall-cli symlink + PATH hint (dotfiles untouched)")
 
 
 def main() -> int:
