@@ -25,6 +25,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
+EXPECTED_BUNDLE_ID="surf.lunchtime.Rewind"
 OUT="$ROOT/dist/Rewind VM.app"
 SIGN_IDENTITY="${REWIND_SIGN_IDENTITY:-}"
 ADHOC=0
@@ -89,22 +90,38 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exit 1
 fi
 
-# Validate --out so we never erase an unrelated directory (e.g. `--out dist`).
+verify_replaceable_bundle() {
+    local target="$1"
+    if [[ ! -e "$target" ]]; then
+        return 0
+    fi
+    if [[ ! -d "$target" || -L "$target" ]]; then
+        echo "error: refusing to overwrite non-directory output path: $target" >&2
+        exit 2
+    fi
+    if [[ -z "$(ls -A "$target" 2>/dev/null)" ]]; then
+        return 0
+    fi
+    local plist="$target/Contents/Info.plist"
+    if [[ ! -f "$plist" ]]; then
+        echo "error: refusing to overwrite non-bundle directory (missing Contents/Info.plist): $target" >&2
+        exit 2
+    fi
+    local bundle_id
+    bundle_id="$(plutil -extract CFBundleIdentifier raw "$plist" 2>/dev/null || true)"
+    if [[ "$bundle_id" != "$EXPECTED_BUNDLE_ID" ]]; then
+        echo "error: refusing to overwrite unrelated app bundle '$target' (CFBundleIdentifier='$bundle_id', expected '$EXPECTED_BUNDLE_ID')" >&2
+        exit 2
+    fi
+}
+
+# Validate --out so we never erase an unrelated directory or unrelated .app bundle.
 OUT="${OUT%/}"
 if [[ -z "$OUT" || "$OUT" == "/" || "$OUT" != *.app ]]; then
     echo "error: --out must be a path ending in .app (got: '$OUT')" >&2
     exit 2
 fi
-if [[ -e "$OUT" ]]; then
-    if [[ ! -d "$OUT" || -L "$OUT" ]]; then
-        echo "error: refusing to overwrite non-directory output path: $OUT" >&2
-        exit 2
-    fi
-    if [[ ! -f "$OUT/Contents/Info.plist" ]] && [[ -n "$(ls -A "$OUT" 2>/dev/null)" ]]; then
-        echo "error: refusing to overwrite non-bundle directory (missing Contents/Info.plist): $OUT" >&2
-        exit 2
-    fi
-fi
+verify_replaceable_bundle "$OUT"
 
 # Resolve signing identity.
 if [[ "$ADHOC" -eq 1 ]]; then
@@ -165,7 +182,17 @@ else
     exit 1
 fi
 
-# Match Info.plist LSMinimumSystemVersion (15.0) for Hypervisor.framework EL2 / GIC symbols.
+# Resolve Cargo target directories (honoring CARGO_TARGET_DIR and .cargo/config.toml).
+cargo_target_dir() {
+    local manifest="$1"
+    cargo metadata --no-deps --format-version 1 --manifest-path "$manifest" \
+        | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])'
+}
+
+REWIND_TARGET_DIR="$(cargo_target_dir "$ROOT/Cargo.toml")"
+APP_TARGET_DIR="$(cargo_target_dir "$ROOT/crates/rewind-app/Cargo.toml")"
+
+# Match Info.plist LSMinimumSystemVersion (15.0+) for Hypervisor.framework EL2 / GIC symbols.
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
@@ -175,8 +202,8 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     cargo build --release --manifest-path "$ROOT/crates/rewind-app/Cargo.toml" --bin rewind-app
 fi
 
-REWIND_BIN="$ROOT/target/release/rewind"
-APP_BIN="$ROOT/crates/rewind-app/target/release/rewind-app"
+REWIND_BIN="$REWIND_TARGET_DIR/release/rewind"
+APP_BIN="$APP_TARGET_DIR/release/rewind-app"
 
 if [[ ! -x "$REWIND_BIN" ]]; then
     echo "error: missing CLI binary at $REWIND_BIN" >&2
@@ -187,8 +214,33 @@ if [[ ! -x "$APP_BIN" ]]; then
     exit 1
 fi
 
+# Derive Info.plist LSMinimumSystemVersion from the actual Mach-O binaries (at least 15.0).
+macho_minos() {
+    otool -l "$1" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /minos /{print $2; exit}'
+}
+REWIND_MINOS="$(macho_minos "$REWIND_BIN")"
+APP_MINOS="$(macho_minos "$APP_BIN")"
+MIN_MACOS="$(python3 -c '
+import sys
+def parse(v):
+    parts = [int(x) for x in v.strip().split(".") if x.isdigit()]
+    return tuple(parts + [0] * (3 - len(parts)))
+vals = [v for v in sys.argv[1:] if v.strip()]
+best = max(vals, key=parse)
+print(best)
+' "15.0" "$REWIND_MINOS" "$APP_MINOS")"
+echo "==> Min OS:   macOS $MIN_MACOS (rewind=$REWIND_MINOS, rewind-app=$APP_MINOS)"
+
+OUT_DIR="$(dirname "$OUT")"
+mkdir -p "$OUT_DIR"
+
 TMPDIR_WORK="$(mktemp -d)"
-trap 'chmod -R u+w "$TMPDIR_WORK" 2>/dev/null || true; rm -rf "$TMPDIR_WORK"' EXIT
+STAGE_PARENT="$(mktemp -d "$OUT_DIR/.rewind-stage.XXXXXX")"
+cleanup() {
+    chmod -R u+w "$TMPDIR_WORK" "$STAGE_PARENT" 2>/dev/null || true
+    rm -rf "$TMPDIR_WORK" "$STAGE_PARENT"
+}
+trap cleanup EXIT
 
 echo "==> Generating AppIcon.icns..."
 ICONSET="$TMPDIR_WORK/AppIcon.iconset"
@@ -196,19 +248,34 @@ ICNS="$TMPDIR_WORK/AppIcon.icns"
 swift "$ROOT/tools/make-macos-icon.swift" "$ICONSET"
 iconutil -c icns "$ICONSET" -o "$ICNS"
 
+SDK_EXCLUDES=(
+    --exclude='__pycache__'
+    --exclude='*.pyc'
+    --exclude='*.pyo'
+    --exclude='*.egg-info'
+    --exclude='.pytest_cache'
+    --exclude='.mypy_cache'
+    --exclude='.ruff_cache'
+    --exclude='.venv'
+    --exclude='venv'
+    --exclude='.tox'
+    --exclude='.nox'
+    --exclude='.git'
+    --exclude='.hg'
+    --exclude='node_modules'
+    --exclude='build'
+    --exclude='dist'
+    --exclude='target'
+    --exclude='.DS_Store'
+)
+
 # Build a clean wheel for the Python SDK from a temporary copy so the git
 # checkout stays spotless and users can `pip install` / `uv pip install`
 # directly from the read-only signed bundle without an in-place setuptools build.
 WHEEL_SRC="$TMPDIR_WORK/py-src"
 WHEEL_STAGE="$TMPDIR_WORK/wheels"
 mkdir -p "$WHEEL_SRC" "$WHEEL_STAGE"
-rsync -a \
-    --exclude='__pycache__' \
-    --exclude='*.pyc' \
-    --exclude='*.egg-info' \
-    --exclude='build' \
-    --exclude='dist' \
-    "$ROOT/sdk/python/" "$WHEEL_SRC/"
+rsync -a "${SDK_EXCLUDES[@]}" "$ROOT/sdk/python/" "$WHEEL_SRC/"
 echo "==> Building Python SDK wheel..."
 if command -v uv >/dev/null 2>&1; then
     uv build --wheel --out-dir "$WHEEL_STAGE" "$WHEEL_SRC"
@@ -223,15 +290,16 @@ if ! ls "$WHEEL_STAGE"/*.whl >/dev/null 2>&1; then
     exit 1
 fi
 
-# Assemble, sign, and verify inside a temporary staging bundle before replacing $OUT.
-STAGE="$TMPDIR_WORK/Rewind VM.app"
+# Assemble, sign, and verify on the destination filesystem before replacing $OUT.
+STAGE="$STAGE_PARENT/Rewind VM.app"
 echo "==> Assembling staged bundle..."
 mkdir -p \
     "$STAGE/Contents/MacOS" \
     "$STAGE/Contents/Resources/sdk" \
     "$STAGE/Contents/Resources/proto/rewind/cluster/v1"
 
-sed "s/@VERSION@/$VERSION/g" "$ROOT/macos/Info.plist.in" > "$STAGE/Contents/Info.plist"
+sed -e "s/@VERSION@/$VERSION/g" -e "s/@MIN_MACOS@/$MIN_MACOS/g" \
+    "$ROOT/macos/Info.plist.in" > "$STAGE/Contents/Info.plist"
 cp "$APP_BIN" "$STAGE/Contents/MacOS/rewind-app"
 cp "$REWIND_BIN" "$STAGE/Contents/MacOS/rewind"
 chmod 755 "$STAGE/Contents/MacOS/rewind-app" "$STAGE/Contents/MacOS/rewind"
@@ -241,18 +309,8 @@ cp "$ROOT/LICENSE" "$STAGE/Contents/Resources/LICENSE"
 cp "$ROOT/crates/rewind-app/LICENSE" "$STAGE/Contents/Resources/LICENSE-APP"
 cp "$ROOT/proto/rewind/cluster/v1/cluster.proto" "$STAGE/Contents/Resources/proto/rewind/cluster/v1/cluster.proto"
 
-# Bundle all SDKs cleanly (excluding caches/build artifacts).
-rsync -a \
-    --exclude='__pycache__' \
-    --exclude='*.pyc' \
-    --exclude='*.pyo' \
-    --exclude='*.egg-info' \
-    --exclude='.pytest_cache' \
-    --exclude='build' \
-    --exclude='dist' \
-    --exclude='target' \
-    --exclude='.DS_Store' \
-    "$ROOT/sdk/" "$STAGE/Contents/Resources/sdk/"
+# Bundle all SDKs cleanly (excluding caches, virtualenvs, and build artifacts).
+rsync -a "${SDK_EXCLUDES[@]}" "$ROOT/sdk/" "$STAGE/Contents/Resources/sdk/"
 
 mkdir -p "$STAGE/Contents/Resources/sdk/python/dist"
 cp "$WHEEL_STAGE"/*.whl "$STAGE/Contents/Resources/sdk/python/dist/"
@@ -300,17 +358,23 @@ codesign --verify --deep --strict --verbose=2 "$STAGE"
 echo "==> Bundled CLI entitlements:"
 codesign -d --entitlements - "$STAGE/Contents/MacOS/rewind" 2>&1 | sed 's/^/    /'
 
-echo "==> Installing staged bundle to $OUT..."
-mkdir -p "$(dirname "$OUT")"
+echo "==> Publishing staged bundle to $OUT..."
+BACKUP=""
 if [[ -e "$OUT" ]]; then
-    chmod -R u+w "$OUT" 2>/dev/null || true
-    rm -rf "$OUT"
+    BACKUP="$STAGE_PARENT/prev.app"
+    mv "$OUT" "$BACKUP"
 fi
-mv "$STAGE" "$OUT"
+if ! mv "$STAGE" "$OUT"; then
+    if [[ -n "$BACKUP" && -e "$BACKUP" ]]; then
+        mv "$BACKUP" "$OUT" || true
+    fi
+    echo "error: failed to publish staged bundle to $OUT" >&2
+    exit 1
+fi
 codesign --verify --deep --strict "$OUT"
 
 if [[ "$MAKE_DMG" -eq 1 ]]; then
-    DMG_PATH="$(dirname "$OUT")/Rewind-VM-${VERSION}-arm64.dmg"
+    DMG_PATH="$OUT_DIR/Rewind-VM-${VERSION}-arm64.dmg"
     DMG_STAGE="$TMPDIR_WORK/dmg"
     mkdir -p "$DMG_STAGE"
     cp -R "$OUT" "$DMG_STAGE/Rewind VM.app"
@@ -329,12 +393,33 @@ if [[ "$MAKE_DMG" -eq 1 ]]; then
 fi
 
 if [[ "$INSTALL_APP" -eq 1 ]]; then
-    echo "==> Installing to /Applications/Rewind VM.app..."
-    if [[ -e "/Applications/Rewind VM.app" ]]; then
-        chmod -R u+w "/Applications/Rewind VM.app" 2>/dev/null || true
-        rm -rf "/Applications/Rewind VM.app"
+    APP_DEST="/Applications/Rewind VM.app"
+    OUT_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$OUT")"
+    DEST_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$APP_DEST")"
+    if [[ "$OUT_REAL" == "$DEST_REAL" ]]; then
+        echo "==> Output is already at $APP_DEST; skipping redundant install copy."
+    else
+        echo "==> Installing to $APP_DEST..."
+        verify_replaceable_bundle "$APP_DEST"
+        INSTALL_STAGE="$(mktemp -d "/Applications/.rewind-install.XXXXXX")"
+        cp -R "$OUT" "$INSTALL_STAGE/Rewind VM.app"
+        INSTALL_BACKUP=""
+        if [[ -e "$APP_DEST" ]]; then
+            INSTALL_BACKUP="$INSTALL_STAGE/prev.app"
+            mv "$APP_DEST" "$INSTALL_BACKUP"
+        fi
+        if ! mv "$INSTALL_STAGE/Rewind VM.app" "$APP_DEST"; then
+            if [[ -n "$INSTALL_BACKUP" && -e "$INSTALL_BACKUP" ]]; then
+                mv "$INSTALL_BACKUP" "$APP_DEST" || true
+            fi
+            chmod -R u+w "$INSTALL_STAGE" 2>/dev/null || true
+            rm -rf "$INSTALL_STAGE"
+            echo "error: failed to install $APP_DEST" >&2
+            exit 1
+        fi
+        chmod -R u+w "$INSTALL_STAGE" 2>/dev/null || true
+        rm -rf "$INSTALL_STAGE"
     fi
-    cp -R "$OUT" "/Applications/Rewind VM.app"
 fi
 
 echo "==> Done: $OUT"

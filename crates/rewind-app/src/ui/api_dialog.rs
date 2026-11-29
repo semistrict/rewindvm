@@ -41,17 +41,17 @@ impl ApiDialogFocus {
     pub(super) fn new<V>(cx: &mut Context<V>) -> Self {
         Self {
             backdrop: cx.focus_handle(),
-            preset_user: cx.focus_handle(),
-            preset_sys: cx.focus_handle(),
-            choose_dir: cx.focus_handle(),
-            uninstall: cx.focus_handle(),
-            install: cx.focus_handle(),
-            copy_socket: cx.focus_handle(),
-            copy_py_wheel: cx.focus_handle(),
-            copy_py_sdk: cx.focus_handle(),
-            copy_sdk_dir: cx.focus_handle(),
-            copy_proto: cx.focus_handle(),
-            done: cx.focus_handle(),
+            preset_user: cx.focus_handle().tab_stop(true).tab_index(1),
+            preset_sys: cx.focus_handle().tab_stop(true).tab_index(2),
+            choose_dir: cx.focus_handle().tab_stop(true).tab_index(3),
+            uninstall: cx.focus_handle().tab_stop(true).tab_index(4),
+            install: cx.focus_handle().tab_stop(true).tab_index(5),
+            copy_socket: cx.focus_handle().tab_stop(true).tab_index(6),
+            copy_py_wheel: cx.focus_handle().tab_stop(true).tab_index(7),
+            copy_py_sdk: cx.focus_handle().tab_stop(true).tab_index(8),
+            copy_sdk_dir: cx.focus_handle().tab_stop(true).tab_index(9),
+            copy_proto: cx.focus_handle().tab_stop(true).tab_index(10),
+            done: cx.focus_handle().tab_stop(true).tab_index(11),
         }
     }
 }
@@ -538,58 +538,70 @@ impl Scrubber {
                                         },
                                     )
                                     .aria_label("Uninstall rewind CLI")
-                                    .track_focus(&self.api_dialog_focus.uninstall)
-                                    .tab_stop(!self.cli_installing)
-                                    .tab_index(4)
-                                    .focus(|s| s.border_color(rgb(theme::AMBER_HI)))
-                                    .child("Uninstall")
-                                    .on_action(cx.listener(move |this, _: &ApiActivate, _, cx| {
-                                        this.run_uninstall_cli(
-                                            cli_path_for_uninstall_key.clone(),
-                                            cx,
-                                        )
-                                    }))
-                                    .on_a11y_action(
-                                        AccessibleAction::Click,
-                                        a11y_click(cx, move |this, _, cx| {
-                                            this.run_uninstall_cli(
-                                                cli_path_for_uninstall_a11y.clone(),
-                                                cx,
+                                    .when(!self.cli_installing, |btn| {
+                                        btn.track_focus(&self.api_dialog_focus.uninstall)
+                                            .focus(|s| s.border_color(rgb(theme::AMBER_HI)))
+                                            .on_action(cx.listener(
+                                                move |this, _: &ApiActivate, _, cx| {
+                                                    this.run_uninstall_cli(
+                                                        cli_path_for_uninstall_key.clone(),
+                                                        cx,
+                                                    )
+                                                },
+                                            ))
+                                            .on_a11y_action(
+                                                AccessibleAction::Click,
+                                                a11y_click(cx, move |this, _, cx| {
+                                                    this.run_uninstall_cli(
+                                                        cli_path_for_uninstall_a11y.clone(),
+                                                        cx,
+                                                    )
+                                                }),
                                             )
-                                        }),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.run_uninstall_cli(cli_path_for_uninstall.clone(), cx)
-                                    })),
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.run_uninstall_cli(
+                                                    cli_path_for_uninstall.clone(),
+                                                    cx,
+                                                )
+                                            }))
+                                    })
+                                    .child("Uninstall"),
                                 )
                             })
                             .child(
                                 button("cli-install", ButtonStyle::Primary, install_avail)
                                     .aria_label(primary_label)
-                                    .track_focus(&self.api_dialog_focus.install)
-                                    .tab_stop(install_enabled)
-                                    .tab_index(5)
-                                    .focus(|s| s.border_color(rgb(theme::TEXT)))
                                     .child(if self.cli_installing {
                                         "Installing\u{2026}"
                                     } else {
                                         primary_label
                                     })
                                     .when(install_enabled, |btn| {
-                                        btn.on_action(cx.listener(
-                                            move |this, _: &ApiActivate, _, cx| {
-                                                this.run_install_cli(cli_path_for_key.clone(), cx)
-                                            },
-                                        ))
-                                        .on_a11y_action(
-                                            AccessibleAction::Click,
-                                            a11y_click(cx, move |this, _, cx| {
-                                                this.run_install_cli(cli_path_for_a11y.clone(), cx)
-                                            }),
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.run_install_cli(cli_path_for_install.clone(), cx)
-                                        }))
+                                        btn.track_focus(&self.api_dialog_focus.install)
+                                            .focus(|s| s.border_color(rgb(theme::TEXT)))
+                                            .on_action(cx.listener(
+                                                move |this, _: &ApiActivate, _, cx| {
+                                                    this.run_install_cli(
+                                                        cli_path_for_key.clone(),
+                                                        cx,
+                                                    )
+                                                },
+                                            ))
+                                            .on_a11y_action(
+                                                AccessibleAction::Click,
+                                                a11y_click(cx, move |this, _, cx| {
+                                                    this.run_install_cli(
+                                                        cli_path_for_a11y.clone(),
+                                                        cx,
+                                                    )
+                                                }),
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.run_install_cli(
+                                                    cli_path_for_install.clone(),
+                                                    cx,
+                                                )
+                                            }))
                                     }),
                             ),
                     ),

@@ -86,8 +86,6 @@ def _unix_socket_live(path: Path) -> bool:
 
 
 async def _unix_socket_live_async(path: Path) -> bool:
-    if not path.exists():
-        return False
     try:
         _reader, writer = await asyncio.wait_for(
             asyncio.open_unix_connection(str(path)), timeout=0.25
@@ -109,10 +107,11 @@ def _candidate_app_sockets() -> list[Path]:
     if api_json.is_file():
         try:
             data = json.loads(api_json.read_text(encoding="utf-8"))
-            sock_str = data.get("socket")
-            if sock_str:
-                candidates.append(Path(sock_str))
-        except (OSError, ValueError):
+            if isinstance(data, dict):
+                sock_str = data.get("socket")
+                if isinstance(sock_str, str) and sock_str.strip():
+                    candidates.append(Path(sock_str))
+        except (OSError, ValueError, TypeError):
             pass
     default_sock = home / "rewind.sock"
     if default_sock not in candidates:
@@ -134,13 +133,14 @@ def default_app_socket() -> Optional[str]:
 
 
 async def discover_app_socket() -> Optional[str]:
-    """Async equivalent of :func:`default_app_socket` that probes Unix sockets
-    without blocking the running asyncio event loop."""
+    """Async equivalent of :func:`default_app_socket` that probes discovery
+    metadata and Unix sockets without blocking the running asyncio event loop."""
     env_sock = os.environ.get("REWIND_CLUSTER_SOCK")
     if env_sock:
         return env_sock
 
-    for candidate in _candidate_app_sockets():
+    candidates = await asyncio.to_thread(_candidate_app_sockets)
+    for candidate in candidates:
         if await _unix_socket_live_async(candidate):
             return str(candidate)
     return None

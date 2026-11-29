@@ -98,7 +98,7 @@ def verify_bundled_contents(app: Path) -> None:
         subprocess.run(["uv", "venv", str(venv_dir)], check=True, capture_output=True)
         venv_py = venv_dir / "bin/python"
         subprocess.run(
-            ["uv", "pip", "install", "--no-deps", "--python", str(venv_py), str(wheel)],
+            ["uv", "pip", "install", "--python", str(venv_py), str(wheel)],
             check=True,
             capture_output=True,
         )
@@ -106,14 +106,45 @@ def verify_bundled_contents(app: Path) -> None:
             [
                 str(venv_py),
                 "-c",
-                "import importlib.util; spec = importlib.util.find_spec('rewind'); print(spec.origin)",
+                "import rewind, rewind.guest; from rewind._proto import cluster_pb2; print(rewind.__file__)",
             ],
             check=True,
             capture_output=True,
             text=True,
         )
         assert str(venv_dir) in out.stdout, f"wheel did not install into venv: {out.stdout}"
-    print(f"[ok] bundled Python wheel installs cleanly into venv: {wheel.name}")
+    print(f"[ok] bundled Python wheel + deps install and import cleanly: {wheel.name}")
+
+    # Verify early stdin EOF exits cleanly without deadlocking (#1030).
+    with tempfile.TemporaryDirectory(prefix="rwd-eof-") as tmp:
+        sock = Path(tmp) / "eof.sock"
+        eof_res = subprocess.run(
+            [str(cli), "cluster", "serve", "--socket", str(sock), "--exit-on-stdin-eof"],
+            stdin=subprocess.DEVNULL,
+            env=clean_env(),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert eof_res.returncode == 0, (
+            f"early stdin EOF exited with {eof_res.returncode}: {eof_res.stderr}"
+        )
+        assert not sock.exists(), "early stdin EOF left socket behind"
+    print("[ok] bundled CLI exits cleanly on immediate stdin EOF")
+
+    # Verify overlong AF_UNIX socket paths (>103 bytes on macOS) are rejected (#1034).
+    overlong = Path("/tmp") / ("rwd-" + "x" * 115 + ".sock")
+    long_res = subprocess.run(
+        [str(cli), "cluster", "serve", "--socket", str(overlong)],
+        stdin=subprocess.DEVNULL,
+        env=clean_env(),
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert long_res.returncode != 0, "expected overlong socket path to fail"
+    assert not long_res.stdout.strip(), f"overlong socket should not print ready: {long_res.stdout}"
+    print("[ok] bundled CLI rejects overlong AF_UNIX socket paths")
 
 
 async def verify_app_uds_and_sdk(app: Path) -> None:

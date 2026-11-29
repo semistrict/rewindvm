@@ -195,18 +195,26 @@ impl ApiSnapshot {
 }
 
 /// Resolves the default UDS socket path: explicit override, then
-/// `REWIND_CLUSTER_SOCK`, then `<REWIND_HOME>/rewind.sock`.
+/// `REWIND_CLUSTER_SOCK`, then `<REWIND_HOME>/rewind.sock`. Relative paths are
+/// resolved against the process's current working directory so `api.json`,
+/// endpoint URIs, and copied commands work from any directory.
 pub fn resolve_socket_path(override_path: Option<PathBuf>) -> PathBuf {
-    if let Some(path) = override_path {
-        return path;
+    let raw = if let Some(path) = override_path {
+        path
+    } else if let Some(env_path) = std::env::var_os(SOCKET_ENV).filter(|v| !v.is_empty()) {
+        PathBuf::from(env_path)
+    } else if let Some(home) = rewind_home_dir() {
+        home.join(DEFAULT_SOCKET_NAME)
+    } else {
+        std::env::temp_dir().join(DEFAULT_SOCKET_NAME)
+    };
+    if raw.is_absolute() {
+        raw
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(raw)
+    } else {
+        raw
     }
-    if let Some(env_path) = std::env::var_os(SOCKET_ENV).filter(|v| !v.is_empty()) {
-        return PathBuf::from(env_path);
-    }
-    if let Some(home) = rewind_home_dir() {
-        return home.join(DEFAULT_SOCKET_NAME);
-    }
-    std::env::temp_dir().join(DEFAULT_SOCKET_NAME)
 }
 
 /// Returns whether the API daemon was disabled via `REWIND_APP_NO_API`.
@@ -233,7 +241,7 @@ fn rewind_home_dir() -> Option<PathBuf> {
 mod native {
     use super::*;
     use std::fs::OpenOptions;
-    use std::io::{BufRead, BufReader, Write as _};
+    use std::io::{BufRead, BufReader, Read as _, Write as _};
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
@@ -425,8 +433,138 @@ mod native {
         }
     }
 
-    fn socket_already_live(path: &Path) -> bool {
-        path.exists() && UnixStream::connect(path).is_ok()
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum SocketProbe {
+        NotLive,
+        RewindApi,
+        ForeignOccupied,
+    }
+
+    /// Probes a Unix socket and verifies whether a Rewind `ClusterService`
+    /// answers HTTP/2 gRPC `Ping` with `ok = true`.
+    pub(super) fn probe_socket(path: &Path) -> SocketProbe {
+        let mut stream = match UnixStream::connect(path) {
+            Ok(s) => s,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return SocketProbe::NotLive;
+            }
+            Err(_) => {
+                // e.g. PermissionDenied or EAGAIN on an existing occupied path.
+                return if std::fs::symlink_metadata(path).is_ok() {
+                    SocketProbe::ForeignOccupied
+                } else {
+                    SocketProbe::NotLive
+                };
+            }
+        };
+        if verify_rewind_grpc_ping(&mut stream) {
+            SocketProbe::RewindApi
+        } else {
+            SocketProbe::ForeignOccupied
+        }
+    }
+
+    fn verify_rewind_grpc_ping(stream: &mut UnixStream) -> bool {
+        let timeout = Some(Duration::from_millis(400));
+        let _ = stream.set_read_timeout(timeout);
+        let _ = stream.set_write_timeout(timeout);
+
+        // Minimal HTTP/2 client preface + empty SETTINGS + HEADERS for
+        // `POST /rewind.cluster.v1.ClusterService/Ping` + 5-byte empty gRPC DATA.
+        let mut req = Vec::with_capacity(160);
+        req.extend_from_slice(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        // Empty SETTINGS frame (type=0x04, flags=0, stream=0).
+        req.extend_from_slice(&[0, 0, 0, 0x04, 0x00, 0, 0, 0, 0]);
+
+        let mut hpack = Vec::with_capacity(96);
+        hpack.push(0x83); // :method = POST (static index 3)
+        hpack.push(0x86); // :scheme = http (static index 6)
+        // :path (static index 4), literal without indexing
+        let path_bytes = b"/rewind.cluster.v1.ClusterService/Ping";
+        hpack.push(0x04);
+        hpack.push(path_bytes.len() as u8);
+        hpack.extend_from_slice(path_bytes);
+        // :authority (static index 1) = localhost
+        hpack.push(0x01);
+        hpack.push(9);
+        hpack.extend_from_slice(b"localhost");
+        // content-type (static index 31 -> 0x0f 0x10) = application/grpc
+        hpack.push(0x0f);
+        hpack.push(0x10);
+        hpack.push(16);
+        hpack.extend_from_slice(b"application/grpc");
+        // te = trailers
+        hpack.push(0x00);
+        hpack.push(2);
+        hpack.extend_from_slice(b"te");
+        hpack.push(8);
+        hpack.extend_from_slice(b"trailers");
+
+        let hlen = hpack.len() as u32;
+        req.extend_from_slice(&[
+            ((hlen >> 16) & 0xff) as u8,
+            ((hlen >> 8) & 0xff) as u8,
+            (hlen & 0xff) as u8,
+            0x01, // HEADERS
+            0x04, // END_HEADERS
+            0,
+            0,
+            0,
+            1, // stream 1
+        ]);
+        req.extend_from_slice(&hpack);
+        // DATA frame (END_STREAM) carrying empty 5-byte gRPC PingRequest.
+        req.extend_from_slice(&[0, 0, 5, 0x00, 0x01, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
+
+        if stream.write_all(&req).is_err() {
+            return false;
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut hdr = [0u8; 9];
+        while Instant::now() < deadline {
+            if stream.read_exact(&mut hdr).is_err() {
+                break;
+            }
+            let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+            let ftype = hdr[3];
+            let flags = hdr[4];
+            let sid = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+            if len > 65_536 {
+                return false;
+            }
+            let mut payload = vec![0u8; len];
+            if len > 0 && stream.read_exact(&mut payload).is_err() {
+                break;
+            }
+            if ftype == 0x04 && (flags & 0x01) == 0 {
+                // ACK server SETTINGS so server can proceed if needed.
+                let _ = stream.write_all(&[0, 0, 0, 0x04, 0x01, 0, 0, 0, 0]);
+            } else if sid == 1 && ftype == 0x00 && payload.len() >= 7 {
+                // gRPC frame: [0x00 compressed=0][4-byte big-endian len][protobuf...]
+                // PingResponse { bool ok = 1; } encodes `ok = true` as bytes 0x08 0x01.
+                if payload[0] == 0 {
+                    let msg_len =
+                        u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]])
+                            as usize;
+                    if 5 + msg_len <= payload.len() {
+                        let msg = &payload[5..5 + msg_len];
+                        if msg.windows(2).any(|w| w == [0x08, 0x01]) {
+                            return true;
+                        }
+                    }
+                }
+            } else if sid == 1 && (ftype == 0x03 || (ftype == 0x01 && (flags & 0x01) != 0)) {
+                // RST_STREAM or trailing HEADERS with END_STREAM without ok data.
+                break;
+            }
+        }
+        false
     }
 
     fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -439,7 +577,26 @@ mod native {
             .create(dir)
     }
 
-    /// Returns true when `disc` already advertises a *different* live socket.
+    /// Acquires the shared exclusive flock (`<dir>/.api.json.lock`) serializing
+    /// all discovery ownership checks, writes, and removals across parent apps
+    /// and child daemons.
+    fn lock_discovery(disc: &Path) -> Option<std::fs::File> {
+        let parent = disc.parent().filter(|p| !p.as_os_str().is_empty())?;
+        ensure_private_dir(parent).ok()?;
+        let lock_path = parent.join(".api.json.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
+            .ok()?;
+        file.lock().ok()?;
+        Some(file)
+    }
+
+    /// Returns true when `disc` already advertises a *different* live Rewind socket.
     fn discovery_owned_by_other_live_socket(disc: &Path, my_socket: &Path) -> bool {
         let Ok(raw) = std::fs::read_to_string(disc) else {
             return false;
@@ -451,11 +608,13 @@ mod native {
             return false;
         };
         let other_path = Path::new(other);
-        other_path != my_socket && socket_already_live(other_path)
+        other_path != my_socket && probe_socket(other_path) == SocketProbe::RewindApi
     }
 
-    /// Removes `path` only if its JSON `"pid"` matches `owner_pid`.
+    /// Removes `path` only if its JSON `"pid"` matches `owner_pid`, serialized
+    /// under `.api.json.lock`.
     pub(super) fn remove_owned_discovery_file(path: &Path, owner_pid: u32) {
+        let _lock = lock_discovery(path);
         let Ok(raw) = std::fs::read_to_string(path) else {
             return;
         };
@@ -467,9 +626,9 @@ mod native {
         }
     }
 
-    /// Atomically writes `path` using a unique `O_CREAT | O_EXCL` temp file
-    /// (mode `0600`) so symlinks in shared dirs cannot be followed. Returns
-    /// `true` only when the rename into `path` succeeded.
+    /// Atomically writes `path` under `.api.json.lock` using a unique
+    /// `O_CREAT | O_EXCL` temp file (mode `0600`). Returns `true` only when the
+    /// rename into `path` succeeded.
     pub(super) fn write_discovery_file(
         path: &Path,
         socket_path: &Path,
@@ -477,15 +636,15 @@ mod native {
         pid: u32,
         bundle: &BundleInfo,
     ) -> bool {
+        let Some(_lock) = lock_discovery(path) else {
+            return false;
+        };
         if discovery_owned_by_other_live_socket(path, socket_path) {
             return false;
         }
         let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
             return false;
         };
-        if ensure_private_dir(parent).is_err() {
-            return false;
-        }
         let payload = serde_json::json!({
             "transport": "unix",
             "socket": socket_path.display().to_string(),
@@ -546,17 +705,31 @@ mod native {
         let mut consecutive_quick_failures: u32 = 0;
 
         while !is_stopping(&shared) {
-            // If another instance of Rewind VM.app or `rewind cluster serve` is
-            // already serving on this socket, watch it and seamlessly take over
-            // if the owner exits.
-            if socket_already_live(&socket_path) {
-                let endpoint = format!("unix://{}", socket_path.display());
-                set_status(&shared, ApiStatus::External { endpoint });
-                consecutive_quick_failures = 0;
-                while !is_stopping(&shared) && socket_already_live(&socket_path) {
-                    sleep_interruptible(&shared, Duration::from_secs(1));
+            // Probe whether the socket is already served by another Rewind daemon
+            // or occupied by an unrelated application.
+            match probe_socket(&socket_path) {
+                SocketProbe::RewindApi => {
+                    let endpoint = format!("unix://{}", socket_path.display());
+                    set_status(&shared, ApiStatus::External { endpoint });
+                    consecutive_quick_failures = 0;
+                    while !is_stopping(&shared)
+                        && probe_socket(&socket_path) == SocketProbe::RewindApi
+                    {
+                        sleep_interruptible(&shared, Duration::from_secs(1));
+                    }
+                    continue;
                 }
-                continue;
+                SocketProbe::ForeignOccupied => {
+                    set_status(
+                        &shared,
+                        ApiStatus::Failed(format!(
+                            "socket path {} is already in use by another application",
+                            socket_path.display()
+                        )),
+                    );
+                    return;
+                }
+                SocketProbe::NotLive => {}
             }
 
             set_status(&shared, ApiStatus::Starting);
@@ -653,8 +826,13 @@ mod native {
                 })
             });
 
-            // Read the single JSON ready line printed by `rewind cluster serve`.
+            // Read the single JSON ready line printed by `rewind cluster serve`,
+            // then hand off stdout draining to a helper thread so the supervisor
+            // can also retry acquiring discovery ownership if an earlier owner exits.
             let mut became_ready = false;
+            let mut ready_endpoint = String::new();
+            let mut owns_discovery = false;
+            let mut stdout_thread = None;
             if let Some(out) = stdout {
                 let mut reader = BufReader::new(out);
                 let mut line = String::new();
@@ -664,23 +842,60 @@ mod native {
                         .and_then(|v| v.get("endpoint")?.as_str().map(str::to_string))
                         .unwrap_or_else(|| format!("unix://{}", socket_path.display()));
                     became_ready = true;
+                    ready_endpoint = endpoint.clone();
                     consecutive_quick_failures = 0;
                     if let Some(disc) = &discovery_path
                         && write_discovery_file(disc, &socket_path, &endpoint, pid, &bundle)
                         && let Ok(mut lc) = shared.lifecycle.lock()
                     {
                         lc.owned_discovery_pid = Some(pid);
+                        owns_discovery = true;
                     }
                     set_status(&shared, ApiStatus::Listening { endpoint, pid });
-                }
-                // Drain any remaining stdout until child exits.
-                let mut rest = String::new();
-                while reader.read_line(&mut rest).is_ok_and(|n| n > 0) {
-                    rest.clear();
+                    stdout_thread = Some(std::thread::spawn(move || {
+                        let mut rest = String::new();
+                        while reader.read_line(&mut rest).is_ok_and(|n| n > 0) {
+                            rest.clear();
+                        }
+                    }));
                 }
             }
 
-            let exit_status = child.wait().ok();
+            let exit_status = if became_ready {
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(st)) => break Some(st),
+                        Ok(None) => {
+                            if !owns_discovery
+                                && !is_stopping(&shared)
+                                && let Some(disc) = &discovery_path
+                                && write_discovery_file(
+                                    disc,
+                                    &socket_path,
+                                    &ready_endpoint,
+                                    pid,
+                                    &bundle,
+                                )
+                                && let Ok(mut lc) = shared.lifecycle.lock()
+                            {
+                                lc.owned_discovery_pid = Some(pid);
+                                owns_discovery = true;
+                            }
+                            sleep_interruptible(&shared, Duration::from_millis(500));
+                            if is_stopping(&shared) {
+                                break child.wait().ok();
+                            }
+                        }
+                        Err(_) => break child.wait().ok(),
+                    }
+                }
+            } else {
+                child.wait().ok()
+            };
+
+            if let Some(t) = stdout_thread {
+                let _ = t.join();
+            }
             if let Some(t) = stderr_thread {
                 let _ = t.join();
             }
@@ -704,7 +919,7 @@ mod native {
             if !became_ready {
                 // If another app instance won the socket lock concurrently,
                 // seamlessly switch to watching it instead of reporting failure.
-                if socket_already_live(&socket_path) {
+                if probe_socket(&socket_path) == SocketProbe::RewindApi {
                     continue;
                 }
                 consecutive_quick_failures += 1;
@@ -843,5 +1058,26 @@ mod tests {
         assert!(!disc.exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn resolve_socket_path_makes_relative_paths_absolute_and_probe_detects_foreign_sockets() {
+        let resolved = resolve_socket_path(Some(PathBuf::from("relative-api.sock")));
+        assert!(resolved.is_absolute(), "expected absolute path: {resolved:?}");
+        assert!(resolved.ends_with("relative-api.sock"));
+
+        let sock = PathBuf::from(format!("/tmp/rwd-foreign-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let acceptor = std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                use std::io::Write as _;
+                let _ = conn.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            }
+        });
+        assert_eq!(native::probe_socket(&sock), native::SocketProbe::ForeignOccupied);
+        let _ = acceptor.join();
+        let _ = std::fs::remove_file(&sock);
     }
 }

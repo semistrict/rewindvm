@@ -6,11 +6,11 @@ build-backend = "setuptools.build_meta"
 name = "rewind-sdk"
 version = "0.1.0"
 description = "Async gRPC cluster SDK, assertions, and test marks for Rewind VM"
-license = { text = "MIT" }
+license = "MIT"
 requires-python = ">=3.9"
 dependencies = [
     "grpclib>=0.4.7",
-    "protobuf>=4.25",
+    "protobuf>=7.36.2",
 ]
 
 [project.urls]

@@ -685,21 +685,26 @@ impl Scrubber {
             this.reload_runs(cx);
         }
         this.check_engine(cx);
-        // Poll briefly while the embedded UDS gRPC server boots so the header
-        // API pill updates as soon as it prints its ready line.
+        // Keep observing the embedded UDS gRPC daemon for the lifetime of this
+        // view so startup readiness, external-owner takeover, restarts, and
+        // failures always refresh the header API pill and modal.
         if let Some(daemon) = this.api_daemon.clone() {
             cx.spawn(async move |this, cx| {
                 let mut last = daemon.snapshot().status;
-                for _ in 0..40 {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(150))
-                        .await;
+                loop {
+                    let interval = if matches!(last, crate::api_daemon::ApiStatus::Starting) {
+                        Duration::from_millis(150)
+                    } else {
+                        Duration::from_secs(1)
+                    };
+                    cx.background_executor().timer(interval).await;
                     let current = daemon.snapshot().status;
                     if current != last {
-                        last = current.clone();
-                        let _ = this.update(cx, |_, cx| cx.notify());
-                    }
-                    if !matches!(current, crate::api_daemon::ApiStatus::Starting) {
+                        last = current;
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            break;
+                        }
+                    } else if this.upgrade().is_none() {
                         break;
                     }
                 }
