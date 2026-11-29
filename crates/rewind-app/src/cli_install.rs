@@ -55,14 +55,26 @@ pub enum InstallState {
     Occupied { link_path: PathBuf },
 }
 
+/// Whether a directory is already on `PATH`, needs a shell snippet, or cannot
+/// be represented as a single POSIX `PATH` entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathStatus {
+    /// Already in `/etc/paths` or the current `PATH`.
+    OnPath,
+    /// Not on `PATH`; shell-quoted command to add it.
+    AddSnippet(String),
+    /// Cannot be represented cleanly in shell `PATH` (e.g. contains `:` or newline).
+    Unrepresentable(String),
+}
+
 /// Result of installing the CLI symlink into a directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallOutcome {
     pub dir: PathBuf,
     pub link_path: PathBuf,
     pub target: PathBuf,
-    /// Copyable PATH export snippet when `dir` is not already on `PATH` / `/etc/paths`.
-    pub path_snippet: Option<String>,
+    /// Whether `dir` is on `PATH`, needs a copyable export command, or is unrepresentable.
+    pub path_status: PathStatus,
     /// True when macOS administrator elevation was used.
     pub used_admin: bool,
 }
@@ -226,25 +238,29 @@ pub fn find_existing_install_dir(bundled_cli: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Returns a shell-quoted PATH snippet for `dir` when `dir` is not already in
-/// `/etc/paths` or the current `PATH` environment variable, or `None` if it is
-/// already on `PATH` (e.g. `/usr/local/bin`).
-pub fn path_export_snippet(dir: &Path) -> Option<String> {
-    let abs = resolve_install_dir(dir).ok()?;
+/// Returns whether `dir` is already on `PATH`, needs a copyable shell-quoted
+/// export snippet, or cannot be represented as a single `PATH` entry.
+pub fn path_status_for_dir(dir: &Path) -> PathStatus {
+    let abs = match resolve_install_dir(dir) {
+        Ok(p) => p,
+        Err(reason) => return PathStatus::Unrepresentable(reason),
+    };
     if is_already_on_path(&abs) {
-        return None;
+        return PathStatus::OnPath;
     }
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let shell_env = std::env::var("SHELL").ok();
-    format_path_snippet(shell_env.as_deref(), &abs, home.as_deref())
+    format_path_status(shell_env.as_deref(), &abs, home.as_deref())
 }
 
-fn format_path_snippet(shell_env: Option<&str>, dir: &Path, home: Option<&Path>) -> Option<String> {
+fn format_path_status(shell_env: Option<&str>, dir: &Path, home: Option<&Path>) -> PathStatus {
     let abs = dir.display().to_string();
     if abs.contains('\n') || abs.contains('\r') || abs.contains('\0') {
-        return None;
+        return PathStatus::Unrepresentable(
+            "directory path contains a newline or NUL byte and cannot be added to PATH".into(),
+        );
     }
     let shell = shell_env
         .and_then(|s| Path::new(s).file_name())
@@ -252,15 +268,19 @@ fn format_path_snippet(shell_env: Option<&str>, dir: &Path, home: Option<&Path>)
         .unwrap_or("zsh");
     let is_fish = shell == "fish";
     if !is_fish && abs.contains(':') {
-        return None;
+        return PathStatus::Unrepresentable(
+            "directory path contains ':' and cannot be represented as a single POSIX PATH entry; choose another directory"
+                .into(),
+        );
     }
 
     let rel_under_home = home
         .and_then(|h| dir.strip_prefix(h).ok())
         .map(|r| r.display().to_string());
+    // Exclude `!` as well because interactive zsh expands history inside double quotes.
     let safe_dq = |s: &str| {
         !s.chars()
-            .any(|c| matches!(c, '$' | '`' | '"' | '\\' | '\n' | '\r' | '\0'))
+            .any(|c| matches!(c, '$' | '`' | '"' | '\\' | '!' | '\n' | '\r' | '\0'))
     };
 
     if is_fish {
@@ -270,7 +290,7 @@ fn format_path_snippet(shell_env: Option<&str>, dir: &Path, home: Option<&Path>)
             Some(ref rel) => format!("\"$HOME\"{}", fish_quote(&format!("/{rel}"))),
             None => fish_quote(&abs),
         };
-        Some(format!("fish_add_path --path {arg}"))
+        PathStatus::AddSnippet(format!("fish_add_path --path {arg}"))
     } else {
         let expr = match rel_under_home {
             Some(ref rel) if rel.is_empty() => "\"$HOME:$PATH\"".to_string(),
@@ -278,7 +298,7 @@ fn format_path_snippet(shell_env: Option<&str>, dir: &Path, home: Option<&Path>)
             Some(ref rel) => format!("\"$HOME\"{}:\"$PATH\"", shell_quote(&format!("/{rel}"))),
             None => format!("{}:\"$PATH\"", shell_quote(&abs)),
         };
-        Some(format!("export PATH={expr}"))
+        PathStatus::AddSnippet(format!("export PATH={expr}"))
     }
 }
 
@@ -363,10 +383,19 @@ pub fn install_cli(dir: &Path, bundled_cli: &Path) -> Result<InstallOutcome, Str
                 link_path.display()
             ));
         }
-        Ok(_) => Some(
-            std::fs::read_link(&link_path)
-                .map_err(|e| format!("could not read {}: {e}", link_path.display()))?,
-        ),
+        Ok(_) => {
+            let raw = std::fs::read_link(&link_path)
+                .map_err(|e| format!("could not read {}: {e}", link_path.display()))?;
+            let resolved = resolve_link_target(&link_path, &raw);
+            if !paths_match(&resolved, &target) && !is_rewind_bundle_target(&resolved) {
+                return Err(format!(
+                    "{} points to {} (not managed by Rewind VM); remove it first before installing here",
+                    link_path.display(),
+                    resolved.display()
+                ));
+            }
+            Some(raw)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
             return Err(format!("could not inspect {}: {e}", link_path.display()));
@@ -410,12 +439,12 @@ pub fn install_cli(dir: &Path, bundled_cli: &Path) -> Result<InstallOutcome, Str
         }
     };
 
-    let path_snippet = path_export_snippet(&abs_dir);
+    let path_status = path_status_for_dir(&abs_dir);
     Ok(InstallOutcome {
         dir: abs_dir,
         link_path,
         target,
-        path_snippet,
+        path_status,
         used_admin,
     })
 }
@@ -576,11 +605,12 @@ fn create_symlink_macos_admin(
             "mkdir -p {q_dir} && if [ -e {q_link} ] || [ -L {q_link} ]; then echo 'destination appeared during authorization' >&2; exit 1; fi && ln -s {q_target} {q_link}"
         ),
         Some(expected_raw) => {
+            // Use an exclusively created private staging directory (`mktemp -d`)
+            // so we never remove any pre-existing scratch file.
             let q_expected = shell_quote(&expected_raw.display().to_string());
-            let tmp_name = format!("{}/.rewind.link.{}", dir.display(), std::process::id());
-            let q_tmp = shell_quote(&tmp_name);
+            let q_template = shell_quote(&format!("{}/.rewind-link.XXXXXX", dir.display()));
             format!(
-                "mkdir -p {q_dir} && if [ ! -L {q_link} ]; then echo 'destination is no longer a symlink' >&2; exit 1; fi && if [ \"$(readlink {q_link})\" != {q_expected} ]; then echo 'symlink target changed during authorization' >&2; exit 1; fi && rm -f {q_tmp} && ln -s {q_target} {q_tmp} && mv -f {q_tmp} {q_link}"
+                "mkdir -p {q_dir} && if [ ! -L {q_link} ]; then echo 'destination is no longer a symlink' >&2; exit 1; fi && if [ \"$(readlink {q_link})\" != {q_expected} ]; then echo 'symlink target changed during authorization' >&2; exit 1; fi && TMP=$(mktemp -d {q_template}) && trap 'rm -rf \"$TMP\"' EXIT && ln -s {q_target} \"$TMP/rewind\" && mv -f \"$TMP/rewind\" {q_link}"
             )
         }
     };
@@ -642,31 +672,33 @@ mod tests {
     fn path_snippet_quotes_special_chars_and_uses_fish_path_flag() {
         let home = Path::new("/Users/alice");
         assert_eq!(
-            format_path_snippet(Some("/bin/zsh"), &home.join(".local/bin"), Some(home)).as_deref(),
-            Some("export PATH=\"$HOME/.local/bin:$PATH\"")
+            format_path_status(Some("/bin/zsh"), &home.join(".local/bin"), Some(home)),
+            PathStatus::AddSnippet("export PATH=\"$HOME/.local/bin:$PATH\"".into())
         );
         assert_eq!(
-            format_path_snippet(Some("/bin/zsh"), &home.join("my $dir/bin"), Some(home)).as_deref(),
-            Some("export PATH=\"$HOME\"'/my $dir/bin':\"$PATH\"")
+            format_path_status(Some("/bin/zsh"), &home.join("my $dir/bin"), Some(home)),
+            PathStatus::AddSnippet("export PATH=\"$HOME\"'/my $dir/bin':\"$PATH\"".into())
         );
         assert_eq!(
-            format_path_snippet(Some("/bin/bash"), Path::new("/opt/O'Brien/bin"), Some(home))
-                .as_deref(),
-            Some("export PATH='/opt/O'\\''Brien/bin':\"$PATH\"")
+            format_path_status(Some("/bin/zsh"), &home.join("bin!hist"), Some(home)),
+            PathStatus::AddSnippet("export PATH=\"$HOME\"'/bin!hist':\"$PATH\"".into())
         );
         assert_eq!(
-            format_path_snippet(
+            format_path_status(Some("/bin/bash"), Path::new("/opt/O'Brien/bin"), Some(home)),
+            PathStatus::AddSnippet("export PATH='/opt/O'\\''Brien/bin':\"$PATH\"".into())
+        );
+        assert_eq!(
+            format_path_status(
                 Some("/opt/homebrew/bin/fish"),
                 &home.join("my $dir/bin"),
                 Some(home)
-            )
-            .as_deref(),
-            Some("fish_add_path --path \"$HOME\"'/my $dir/bin'")
+            ),
+            PathStatus::AddSnippet("fish_add_path --path \"$HOME\"'/my $dir/bin'".into())
         );
-        assert_eq!(
-            format_path_snippet(Some("/bin/zsh"), Path::new("/tmp/a:b"), Some(home)),
-            None
-        );
+        assert!(matches!(
+            format_path_status(Some("/bin/zsh"), Path::new("/tmp/a:b"), Some(home)),
+            PathStatus::Unrepresentable(_)
+        ));
     }
 
     #[test]
@@ -725,7 +757,7 @@ mod tests {
         std::fs::remove_file(&link).unwrap();
         let out = install_cli(&bin_dir, &bundled).unwrap();
         assert_eq!(out.link_path, link);
-        assert!(out.path_snippet.is_some());
+        assert!(matches!(out.path_status, PathStatus::AddSnippet(_)));
         let un = uninstall_cli(&bin_dir, &bundled).unwrap();
         assert_eq!(un.removed_link.as_deref(), Some(link.as_path()));
         assert!(std::fs::symlink_metadata(&link).is_err());

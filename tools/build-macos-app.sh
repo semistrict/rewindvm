@@ -13,6 +13,7 @@
 # Options:
 #   --out <path>            Output .app bundle path (default: dist/Rewind VM.app)
 #   --sign <identity>       codesign identity (default: auto-detect Developer ID Application)
+#   --dev-sign              Sign with local Apple Development identity (non-distributable)
 #   --adhoc                 Sign ad-hoc (`-`) instead of Developer ID
 #   --guest-dir <dir>       Directory holding guest `Image` and `initrd`
 #   --allow-missing-guest   Allow building without guest Image/initrd (dev only)
@@ -28,6 +29,7 @@ VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 EXPECTED_BUNDLE_ID="surf.lunchtime.Rewind"
 OUT="$ROOT/dist/Rewind VM.app"
 SIGN_IDENTITY="${REWIND_SIGN_IDENTITY:-}"
+DEV_SIGN=0
 ADHOC=0
 GUEST_DIR=""
 ALLOW_MISSING_GUEST=0
@@ -45,6 +47,10 @@ while [[ $# -gt 0 ]]; do
         --sign)
             SIGN_IDENTITY="$2"
             shift 2
+            ;;
+        --dev-sign)
+            DEV_SIGN=1
+            shift
             ;;
         --adhoc)
             ADHOC=1
@@ -75,7 +81,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -123,50 +129,89 @@ if [[ -z "$OUT" || "$OUT" == "/" || "$OUT" != *.app ]]; then
 fi
 verify_replaceable_bundle "$OUT"
 
-# Resolve signing identity.
+# Resolve signing identity. Distributable default strictly requires a
+# Developer ID Application certificate; local development signing must be
+# explicitly opted into via --dev-sign, --sign, or --adhoc.
 if [[ "$ADHOC" -eq 1 ]]; then
     SIGN_IDENTITY="-"
 elif [[ -z "$SIGN_IDENTITY" ]]; then
-    SIGN_IDENTITY="$(security find-identity -v -p codesigning | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
-    if [[ -z "$SIGN_IDENTITY" ]]; then
+    if [[ "$DEV_SIGN" -eq 1 ]]; then
         SIGN_IDENTITY="$(security find-identity -v -p codesigning | awk -F'"' '/Apple Development:/ { print $2; exit }')"
-    fi
-    if [[ -z "$SIGN_IDENTITY" ]]; then
-        echo "error: no codesigning identity found in Keychain (pass --sign <identity> or --adhoc)" >&2
-        exit 1
+        if [[ -z "$SIGN_IDENTITY" ]]; then
+            echo "error: no 'Apple Development' codesigning identity found in Keychain (pass --sign <identity> or --adhoc)" >&2
+            exit 1
+        fi
+    else
+        SIGN_IDENTITY="$(security find-identity -v -p codesigning | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
+        if [[ -z "$SIGN_IDENTITY" ]]; then
+            echo "error: no 'Developer ID Application' codesigning identity found in Keychain (pass --sign <identity>, --dev-sign for Apple Development, or --adhoc)" >&2
+            exit 1
+        fi
     fi
 fi
 
-# Resolve guest kernel & initrd if not explicitly given.
-GUEST_KERNEL="${REWIND_KERNEL:-}"
-GUEST_INITRD="${REWIND_INITRD:-}"
+# Resolve guest kernel & initrd consistently without mixing explicit inputs.
+GUEST_KERNEL=""
+GUEST_INITRD=""
 GUEST_NESTED=""
 
 if [[ -n "$GUEST_DIR" ]]; then
-    [[ -f "$GUEST_DIR/Image" ]] && GUEST_KERNEL="$GUEST_DIR/Image"
-    [[ -f "$GUEST_DIR/initrd" ]] && GUEST_INITRD="$GUEST_DIR/initrd"
-    [[ -f "$GUEST_DIR/Image-nested" ]] && GUEST_NESTED="$GUEST_DIR/Image-nested"
-elif [[ -z "$GUEST_KERNEL" || -z "$GUEST_INITRD" ]]; then
-    candidates=(
-        "$ROOT/target/arm64-guest"
-        "$HOME/.local/share/rewind/guest"
-    )
-    # Also probe sibling git worktrees when building inside a worktree,
-    # picking the newest Image by mtime if multiple exist.
-    parent_dir="$(dirname "$ROOT")"
-    if [[ -d "$parent_dir" ]]; then
-        while IFS= read -r img; do
-            [[ -n "$img" ]] && candidates+=("$(dirname "$img")")
-        done < <(ls -t "$parent_dir"/*/target/arm64-guest/Image 2>/dev/null || true)
+    if [[ ! -d "$GUEST_DIR" ]]; then
+        echo "error: --guest-dir does not exist or is not a directory: $GUEST_DIR" >&2
+        exit 1
     fi
-    for dir in "${candidates[@]}"; do
-        if [[ -f "$dir/Image" && -f "$dir/initrd" ]]; then
-            GUEST_KERNEL="$dir/Image"
-            GUEST_INITRD="$dir/initrd"
-            [[ -f "$dir/Image-nested" ]] && GUEST_NESTED="$dir/Image-nested"
-            break
+    if [[ -f "$GUEST_DIR/Image" ]]; then
+        GUEST_KERNEL="$GUEST_DIR/Image"
+    fi
+    if [[ -f "$GUEST_DIR/initrd" ]]; then
+        GUEST_INITRD="$GUEST_DIR/initrd"
+    fi
+    if [[ -f "$GUEST_DIR/Image-nested" ]]; then
+        GUEST_NESTED="$GUEST_DIR/Image-nested"
+    fi
+    if [[ -z "$GUEST_KERNEL" || -z "$GUEST_INITRD" ]]; then
+        echo "error: --guest-dir '$GUEST_DIR' must contain both Image and initrd" >&2
+        exit 1
+    fi
+else
+    GUEST_KERNEL="${REWIND_KERNEL:-}"
+    GUEST_INITRD="${REWIND_INITRD:-}"
+    if [[ -n "$GUEST_KERNEL" && ! -f "$GUEST_KERNEL" ]]; then
+        echo "error: REWIND_KERNEL does not exist: $GUEST_KERNEL" >&2
+        exit 1
+    fi
+    if [[ -n "$GUEST_INITRD" && ! -f "$GUEST_INITRD" ]]; then
+        echo "error: REWIND_INITRD does not exist: $GUEST_INITRD" >&2
+        exit 1
+    fi
+    if [[ -z "$GUEST_KERNEL" || -z "$GUEST_INITRD" ]]; then
+        candidates=()
+        # If one component was given explicitly via env, check its sibling dir first.
+        [[ -n "$GUEST_KERNEL" ]] && candidates+=("$(dirname "$GUEST_KERNEL")")
+        [[ -n "$GUEST_INITRD" ]] && candidates+=("$(dirname "$GUEST_INITRD")")
+        candidates+=(
+            "$ROOT/target/arm64-guest"
+            "$HOME/.local/share/rewind/guest"
+        )
+        # Also probe sibling git worktrees when building inside a worktree,
+        # picking the newest Image by mtime if multiple exist.
+        parent_dir="$(dirname "$ROOT")"
+        if [[ -d "$parent_dir" ]]; then
+            while IFS= read -r img; do
+                [[ -n "$img" ]] && candidates+=("$(dirname "$img")")
+            done < <(ls -t "$parent_dir"/*/target/arm64-guest/Image 2>/dev/null || true)
         fi
-    done
+        for dir in "${candidates[@]}"; do
+            local_k="${GUEST_KERNEL:-$dir/Image}"
+            local_i="${GUEST_INITRD:-$dir/initrd}"
+            if [[ -f "$local_k" && -f "$local_i" ]]; then
+                GUEST_KERNEL="$local_k"
+                GUEST_INITRD="$local_i"
+                [[ -f "$dir/Image-nested" ]] && GUEST_NESTED="$dir/Image-nested"
+                break
+            fi
+        done
+    fi
 fi
 
 echo "==> Version:  $VERSION"
@@ -175,10 +220,10 @@ echo "==> Signing:  $SIGN_IDENTITY"
 if [[ -n "$GUEST_KERNEL" && -n "$GUEST_INITRD" ]]; then
     echo "==> Kernel:   $GUEST_KERNEL"
     echo "==> Initrd:   $GUEST_INITRD"
-elif [[ "$ALLOW_MISSING_GUEST" -eq 1 ]]; then
+elif [[ "$ALLOW_MISSING_GUEST" -eq 1 && -z "$GUEST_KERNEL" && -z "$GUEST_INITRD" ]]; then
     echo "warning: building without guest Image/initrd (--allow-missing-guest); bundled CLI will require REWIND_KERNEL and REWIND_INITRD" >&2
 else
-    echo "error: missing guest Image and/or initrd (pass --guest-dir <dir>, set REWIND_KERNEL & REWIND_INITRD, or pass --allow-missing-guest for dev builds)" >&2
+    echo "error: missing guest Image and/or initrd (pass --guest-dir <dir>, set both REWIND_KERNEL & REWIND_INITRD, or pass --allow-missing-guest for dev builds)" >&2
     exit 1
 fi
 
@@ -189,30 +234,61 @@ cargo_target_dir() {
         | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])'
 }
 
-REWIND_TARGET_DIR="$(cargo_target_dir "$ROOT/Cargo.toml")"
-APP_TARGET_DIR="$(cargo_target_dir "$ROOT/crates/rewind-app/Cargo.toml")"
+cargo_build_bin() {
+    local manifest="$1" bin="$2"
+    cargo build --release --manifest-path "$manifest" --bin "$bin" --message-format=json-render-diagnostics \
+        | python3 -c 'import json,sys; name=sys.argv[1]; out=[m["executable"] for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("target",{}).get("name")==name and m.get("executable")]; print(out[-1] if out else "")' "$bin"
+}
+
+resolve_prebuilt_bin() {
+    local target_dir="$1" bin="$2"
+    if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
+        printf '%s\n' "$target_dir/$CARGO_BUILD_TARGET/release/$bin"
+    elif [[ -x "$target_dir/release/$bin" ]]; then
+        printf '%s\n' "$target_dir/release/$bin"
+    elif [[ -x "$target_dir/aarch64-apple-darwin/release/$bin" ]]; then
+        printf '%s\n' "$target_dir/aarch64-apple-darwin/release/$bin"
+    else
+        printf '%s\n' "$target_dir/release/$bin"
+    fi
+}
+
+verify_arm64_binary() {
+    local bin="$1"
+    local archs
+    archs="$(lipo -archs "$bin" 2>/dev/null || true)"
+    if [[ " $archs " != *" arm64 "* ]]; then
+        echo "error: expected arm64 Mach-O binary at $bin (found archs: '${archs:-unknown}')" >&2
+        exit 1
+    fi
+}
 
 # Match Info.plist LSMinimumSystemVersion (15.0+) for Hypervisor.framework EL2 / GIC symbols.
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
     echo "==> Building rewind CLI (release, macOS $MACOSX_DEPLOYMENT_TARGET+)..."
-    cargo build --release --manifest-path "$ROOT/Cargo.toml" --bin rewind
+    REWIND_BIN="$(cargo_build_bin "$ROOT/Cargo.toml" rewind)"
     echo "==> Building rewind-app desktop UI (release, macOS $MACOSX_DEPLOYMENT_TARGET+)..."
-    cargo build --release --manifest-path "$ROOT/crates/rewind-app/Cargo.toml" --bin rewind-app
+    APP_BIN="$(cargo_build_bin "$ROOT/crates/rewind-app/Cargo.toml" rewind-app)"
+else
+    REWIND_TARGET_DIR="$(cargo_target_dir "$ROOT/Cargo.toml")"
+    APP_TARGET_DIR="$(cargo_target_dir "$ROOT/crates/rewind-app/Cargo.toml")"
+    REWIND_BIN="$(resolve_prebuilt_bin "$REWIND_TARGET_DIR" rewind)"
+    APP_BIN="$(resolve_prebuilt_bin "$APP_TARGET_DIR" rewind-app)"
 fi
 
-REWIND_BIN="$REWIND_TARGET_DIR/release/rewind"
-APP_BIN="$APP_TARGET_DIR/release/rewind-app"
+if [[ -z "$REWIND_BIN" || ! -x "$REWIND_BIN" ]]; then
+    echo "error: missing CLI binary at '${REWIND_BIN:-<empty>}'" >&2
+    exit 1
+fi
+if [[ -z "$APP_BIN" || ! -x "$APP_BIN" ]]; then
+    echo "error: missing app binary at '${APP_BIN:-<empty>}'" >&2
+    exit 1
+fi
 
-if [[ ! -x "$REWIND_BIN" ]]; then
-    echo "error: missing CLI binary at $REWIND_BIN" >&2
-    exit 1
-fi
-if [[ ! -x "$APP_BIN" ]]; then
-    echo "error: missing app binary at $APP_BIN" >&2
-    exit 1
-fi
+verify_arm64_binary "$REWIND_BIN"
+verify_arm64_binary "$APP_BIN"
 
 # Derive Info.plist LSMinimumSystemVersion from the actual Mach-O binaries (at least 15.0).
 macho_minos() {
@@ -220,15 +296,7 @@ macho_minos() {
 }
 REWIND_MINOS="$(macho_minos "$REWIND_BIN")"
 APP_MINOS="$(macho_minos "$APP_BIN")"
-MIN_MACOS="$(python3 -c '
-import sys
-def parse(v):
-    parts = [int(x) for x in v.strip().split(".") if x.isdigit()]
-    return tuple(parts + [0] * (3 - len(parts)))
-vals = [v for v in sys.argv[1:] if v.strip()]
-best = max(vals, key=parse)
-print(best)
-' "15.0" "$REWIND_MINOS" "$APP_MINOS")"
+MIN_MACOS="$(printf '%s\n' "15.0" "$REWIND_MINOS" "$APP_MINOS" | awk 'NF' | sort -V | tail -n1)"
 echo "==> Min OS:   macOS $MIN_MACOS (rewind=$REWIND_MINOS, rewind-app=$APP_MINOS)"
 
 OUT_DIR="$(dirname "$OUT")"
@@ -236,10 +304,72 @@ mkdir -p "$OUT_DIR"
 
 TMPDIR_WORK="$(mktemp -d)"
 STAGE_PARENT="$(mktemp -d "$OUT_DIR/.rewind-stage.XXXXXX")"
+BACKUP=""
+OUT_PUBLISHED=0
+APP_DEST="/Applications/Rewind VM.app"
+INSTALL_STAGE=""
+INSTALL_BACKUP=""
+INSTALL_PUBLISHED=0
+
 cleanup() {
-    chmod -R u+w "$TMPDIR_WORK" "$STAGE_PARENT" 2>/dev/null || true
-    rm -rf "$TMPDIR_WORK" "$STAGE_PARENT"
+    local rc=$?
+    local keep_stage=0
+    local keep_install_stage=0
+
+    # If publishing $OUT was interrupted or failed verification, restore the
+    # previous bundle before cleaning up. Never delete $BACKUP if rollback fails.
+    if [[ -n "$BACKUP" && -e "$BACKUP" && "$OUT_PUBLISHED" -eq 0 ]]; then
+        if [[ ! -e "$OUT" ]]; then
+            if ! mv "$BACKUP" "$OUT"; then
+                echo "warning: failed to restore previous bundle from '$BACKUP' to '$OUT'; backup preserved" >&2
+                keep_stage=1
+            fi
+        else
+            local bad="$STAGE_PARENT/failed.app"
+            if mv "$OUT" "$bad" && mv "$BACKUP" "$OUT"; then
+                chmod -R u+w "$bad" 2>/dev/null || true
+                rm -rf "$bad" 2>/dev/null || true
+            else
+                echo "warning: failed to restore previous bundle from '$BACKUP' to '$OUT'; backup preserved" >&2
+                keep_stage=1
+            fi
+        fi
+    fi
+
+    if [[ -n "$INSTALL_BACKUP" && -e "$INSTALL_BACKUP" && "$INSTALL_PUBLISHED" -eq 0 ]]; then
+        if [[ ! -e "$APP_DEST" ]]; then
+            if ! mv "$INSTALL_BACKUP" "$APP_DEST"; then
+                echo "warning: failed to restore previous bundle from '$INSTALL_BACKUP' to '$APP_DEST'; backup preserved" >&2
+                keep_install_stage=1
+            fi
+        else
+            local bad_inst="$INSTALL_STAGE/failed.app"
+            if mv "$APP_DEST" "$bad_inst" && mv "$INSTALL_BACKUP" "$APP_DEST"; then
+                chmod -R u+w "$bad_inst" 2>/dev/null || true
+                rm -rf "$bad_inst" 2>/dev/null || true
+            else
+                echo "warning: failed to restore previous bundle from '$INSTALL_BACKUP' to '$APP_DEST'; backup preserved" >&2
+                keep_install_stage=1
+            fi
+        fi
+    fi
+
+    if [[ -n "$TMPDIR_WORK" ]]; then
+        chmod -R u+w "$TMPDIR_WORK" 2>/dev/null || true
+        rm -rf "$TMPDIR_WORK"
+    fi
+    if [[ "$keep_stage" -eq 0 && -n "$STAGE_PARENT" ]]; then
+        chmod -R u+w "$STAGE_PARENT" 2>/dev/null || true
+        rm -rf "$STAGE_PARENT"
+    fi
+    if [[ "$keep_install_stage" -eq 0 && -n "$INSTALL_STAGE" ]]; then
+        chmod -R u+w "$INSTALL_STAGE" 2>/dev/null || true
+        rm -rf "$INSTALL_STAGE"
+    fi
+    return "$rc"
 }
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap cleanup EXIT
 
 echo "==> Generating AppIcon.icns..."
@@ -359,43 +489,38 @@ echo "==> Bundled CLI entitlements:"
 codesign -d --entitlements - "$STAGE/Contents/MacOS/rewind" 2>&1 | sed 's/^/    /'
 
 echo "==> Publishing staged bundle to $OUT..."
-BACKUP=""
 if [[ -e "$OUT" ]]; then
     BACKUP="$STAGE_PARENT/prev.app"
     mv "$OUT" "$BACKUP"
 fi
-if ! mv "$STAGE" "$OUT"; then
-    if [[ -n "$BACKUP" && -e "$BACKUP" ]]; then
-        mv "$BACKUP" "$OUT" || true
-    fi
-    echo "error: failed to publish staged bundle to $OUT" >&2
-    exit 1
-fi
+mv "$STAGE" "$OUT"
 codesign --verify --deep --strict "$OUT"
+OUT_PUBLISHED=1
 
 if [[ "$MAKE_DMG" -eq 1 ]]; then
     DMG_PATH="$OUT_DIR/Rewind-VM-${VERSION}-arm64.dmg"
     DMG_STAGE="$TMPDIR_WORK/dmg"
+    STAGED_DMG="$STAGE_PARENT/Rewind-VM-${VERSION}-arm64.dmg"
     mkdir -p "$DMG_STAGE"
     cp -R "$OUT" "$DMG_STAGE/Rewind VM.app"
     ln -s /Applications "$DMG_STAGE/Applications"
-    rm -f "$DMG_PATH"
-    echo "==> Creating DMG at $DMG_PATH..."
+    echo "==> Creating staged DMG..."
     hdiutil create \
         -volname "Rewind VM $VERSION" \
         -srcfolder "$DMG_STAGE" \
         -ov -format UDZO \
-        "$DMG_PATH"
+        "$STAGED_DMG"
     if [[ "$SIGN_IDENTITY" != "-" ]]; then
-        codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_PATH"
-        codesign --verify --verbose=2 "$DMG_PATH"
+        codesign --force --timestamp --sign "$SIGN_IDENTITY" "$STAGED_DMG"
+        codesign --verify --verbose=2 "$STAGED_DMG"
     fi
+    echo "==> Publishing DMG to $DMG_PATH..."
+    mv -f "$STAGED_DMG" "$DMG_PATH"
 fi
 
 if [[ "$INSTALL_APP" -eq 1 ]]; then
-    APP_DEST="/Applications/Rewind VM.app"
-    OUT_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$OUT")"
-    DEST_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$APP_DEST")"
+    OUT_REAL="$(realpath "$OUT")"
+    DEST_REAL="$(realpath "$APP_DEST" 2>/dev/null || printf '%s\n' "$APP_DEST")"
     if [[ "$OUT_REAL" == "$DEST_REAL" ]]; then
         echo "==> Output is already at $APP_DEST; skipping redundant install copy."
     else
@@ -403,22 +528,13 @@ if [[ "$INSTALL_APP" -eq 1 ]]; then
         verify_replaceable_bundle "$APP_DEST"
         INSTALL_STAGE="$(mktemp -d "/Applications/.rewind-install.XXXXXX")"
         cp -R "$OUT" "$INSTALL_STAGE/Rewind VM.app"
-        INSTALL_BACKUP=""
         if [[ -e "$APP_DEST" ]]; then
             INSTALL_BACKUP="$INSTALL_STAGE/prev.app"
             mv "$APP_DEST" "$INSTALL_BACKUP"
         fi
-        if ! mv "$INSTALL_STAGE/Rewind VM.app" "$APP_DEST"; then
-            if [[ -n "$INSTALL_BACKUP" && -e "$INSTALL_BACKUP" ]]; then
-                mv "$INSTALL_BACKUP" "$APP_DEST" || true
-            fi
-            chmod -R u+w "$INSTALL_STAGE" 2>/dev/null || true
-            rm -rf "$INSTALL_STAGE"
-            echo "error: failed to install $APP_DEST" >&2
-            exit 1
-        fi
-        chmod -R u+w "$INSTALL_STAGE" 2>/dev/null || true
-        rm -rf "$INSTALL_STAGE"
+        mv "$INSTALL_STAGE/Rewind VM.app" "$APP_DEST"
+        codesign --verify --deep --strict "$APP_DEST"
+        INSTALL_PUBLISHED=1
     fi
 fi
 

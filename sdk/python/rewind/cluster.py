@@ -25,7 +25,6 @@ from .grpc_client import (
     AsyncGrpcClient,
     TunnelReader,
     TunnelWriter,
-    find_rewind_bin,
 )
 from .node import NodeHandle
 from .types import (
@@ -205,18 +204,27 @@ class LocalTcpProxy:
             self._tasks.clear()
 
 
+def _prefix_cwd(path: str) -> str:
+    """Makes a relative host path absolute relative to caller cwd WITHOUT
+    lexically collapsing `..`, preserving OS symlink traversal semantics."""
+    if os.path.isabs(path):
+        return path
+    return os.path.join(os.getcwd(), path)
+
+
 def _resolve_local_cluster_selector(selector: str, is_local: bool) -> str:
     """Resolves filesystem-path cluster selectors against caller cwd for local
-    daemons while preserving symbolic run IDs and names."""
+    daemons while preserving symbolic run IDs and names (never letting an
+    unrelated local file/directory without `cluster.json` shadow a run name)."""
     if not is_local or not selector:
         return selector
     if (
         os.sep in selector
         or (os.altsep and os.altsep in selector)
         or selector in (".", "..")
-        or os.path.exists(selector)
+        or os.path.isfile(os.path.join(selector, "cluster.json"))
     ):
-        return os.path.abspath(selector)
+        return _prefix_cwd(selector)
     return selector
 
 
@@ -237,20 +245,26 @@ class ClusterInspection:
         rewind_bin: Optional[str] = None,
         target: Optional[str] = None,
         socket_path: Optional[str] = None,
+        dedicated: bool = False,
     ) -> None:
         self._cluster_ref = cluster
         self._specs = [_normalize_forward_spec(f) for f in forward]
         self._at_ms_req = int(at_ms)
         self._bind = bind
         self._owns_client = grpc_client is None
-        resolved_socket = (
-            "auto"
-            if socket_path == "auto"
-            else (socket_path or os.environ.get("REWIND_CLUSTER_SOCK"))
-        )
+        if dedicated:
+            resolved_target = None
+            resolved_socket = None
+        else:
+            resolved_target = target or os.environ.get("REWIND_GRPC_TARGET")
+            resolved_socket = (
+                "auto"
+                if socket_path == "auto"
+                else (socket_path or os.environ.get("REWIND_CLUSTER_SOCK"))
+            )
         self._grpc = grpc_client or AsyncGrpcClient(
-            rewind_bin=find_rewind_bin(rewind_bin),
-            target=target or os.environ.get("REWIND_GRPC_TARGET"),
+            rewind_bin=rewind_bin,
+            target=resolved_target,
             socket_path=resolved_socket,
         )
         self._cluster_ref = (
@@ -381,6 +395,7 @@ class Cluster:
         rewind_bin: Optional[str] = None,
         target: Optional[str] = None,
         socket_path: Optional[str] = None,
+        dedicated: bool = False,
     ) -> None:
         self.name = name
         self._network: Dict[str, Any] = {
@@ -415,15 +430,20 @@ class Cluster:
         self._keyframes = keyframes
         self._echo = echo
         self._wall_timeout_ms = wall_timeout_ms
-        resolved_socket = (
-            "auto"
-            if socket_path == "auto"
-            else (socket_path or os.environ.get("REWIND_CLUSTER_SOCK"))
-        )
+        if dedicated:
+            resolved_target = None
+            resolved_socket = None
+        else:
+            resolved_target = target or os.environ.get("REWIND_GRPC_TARGET")
+            resolved_socket = (
+                "auto"
+                if socket_path == "auto"
+                else (socket_path or os.environ.get("REWIND_CLUSTER_SOCK"))
+            )
         explicit_server_opts = clock is not None or cpu is not None
         self._grpc = AsyncGrpcClient(
-            rewind_bin=find_rewind_bin(rewind_bin),
-            target=target or os.environ.get("REWIND_GRPC_TARGET"),
+            rewind_bin=rewind_bin,
+            target=resolved_target,
             socket_path=resolved_socket,
             clock=clock or os.environ.get("REWIND_CLOCK"),
             cpu=cpu,
@@ -439,7 +459,7 @@ class Cluster:
     def _host_path(self, path: Union[str, os.PathLike[str]]) -> str:
         raw = os.fspath(path)
         if self._grpc.is_local_target:
-            return os.path.abspath(raw)
+            return _prefix_cwd(raw)
         return raw
 
     def _resolve_cluster(self, cluster: Optional[str]) -> Optional[str]:
@@ -614,6 +634,8 @@ class Cluster:
             lambda s: s.Start(cluster_pb2.StartRequest(params_json=json.dumps(params)))
         )
         self._started = True
+        self._finished = False
+        self.result = None
         return json.loads(resp.json)
 
     async def status(self) -> Dict[str, Any]:
@@ -1709,6 +1731,7 @@ class Cluster:
         rewind_bin: Optional[str] = None,
         target: Optional[str] = None,
         socket_path: Optional[str] = None,
+        dedicated: bool = False,
     ) -> "Cluster":
         c = cls(
             name=name or "snapshot-branch",
@@ -1719,6 +1742,7 @@ class Cluster:
             rewind_bin=rewind_bin,
             target=target,
             socket_path=socket_path,
+            dedicated=dedicated,
         )
         req = cluster_pb2.StartFromSnapshotRequest(
             path=c._host_path(path), echo=bool(echo)
@@ -1729,6 +1753,8 @@ class Cluster:
             req.keyframes = bool(keyframes)
         await c._grpc.invoke(lambda s: s.StartFromSnapshot(req))
         c._started = True
+        c._finished = False
+        c.result = None
         return c
 
     @classmethod
@@ -1759,6 +1785,7 @@ class Cluster:
                     clock=clock,
                     cpu=cpu,
                     rewind_bin=rewind_bin,
+                    dedicated=True,
                 )
                 async with c:
                     return item, await worker_fn(c, item)

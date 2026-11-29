@@ -304,14 +304,22 @@ mod native {
                 thread: Mutex::new(None),
             });
 
-            let handle = std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name("rewind-api-daemon".into())
                 .spawn(move || {
                     supervise_loop(bundle, socket_path, shared);
-                })
-                .ok();
-            if let Ok(mut slot) = daemon.thread.lock() {
-                *slot = handle;
+                }) {
+                Ok(handle) => {
+                    if let Ok(mut slot) = daemon.thread.lock() {
+                        *slot = Some(handle);
+                    }
+                }
+                Err(e) => {
+                    set_status(
+                        &daemon.shared,
+                        ApiStatus::Failed(format!("could not spawn API supervisor thread: {e}")),
+                    );
+                }
             }
             daemon
         }
@@ -434,6 +442,10 @@ mod native {
         matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
     }
 
+    fn socket_connectable(socket_path: &Path) -> bool {
+        std::os::unix::net::UnixStream::connect(socket_path).is_ok()
+    }
+
     fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
         if dir.exists() {
             return Ok(());
@@ -456,13 +468,36 @@ mod native {
         let mut consecutive_quick_failures: u32 = 0;
 
         while !is_stopping(&shared) {
-            // If another Rewind server already owns `<socket>.lock`, watch it
-            // and seamlessly take over if the owner exits.
+            // If another Rewind server already owns `<socket>.lock`, monitor both
+            // lock ownership AND actual socket connectivity so a deleted/dead
+            // socket is never reported as live.
             if lock_held_by_rewind(&socket_path) {
                 let endpoint = format!("unix://{}", socket_path.display());
-                set_status(&shared, ApiStatus::External { endpoint });
                 consecutive_quick_failures = 0;
+                let mut unconnectable_ticks: u32 = 0;
                 while !is_stopping(&shared) && lock_held_by_rewind(&socket_path) {
+                    if socket_connectable(&socket_path) {
+                        unconnectable_ticks = 0;
+                        set_status(
+                            &shared,
+                            ApiStatus::External {
+                                endpoint: endpoint.clone(),
+                            },
+                        );
+                    } else {
+                        unconnectable_ticks = unconnectable_ticks.saturating_add(1);
+                        if unconnectable_ticks <= 3 {
+                            set_status(&shared, ApiStatus::Starting);
+                        } else {
+                            set_status(
+                                &shared,
+                                ApiStatus::Failed(format!(
+                                    "existing Rewind daemon holds lock, but {} is unreachable",
+                                    socket_path.display()
+                                )),
+                            );
+                        }
+                    }
                     sleep_interruptible(&shared, Duration::from_secs(1));
                 }
                 continue;
@@ -558,23 +593,31 @@ mod native {
                 })
             });
 
-            // Read the single JSON ready line printed by `rewind cluster serve`.
+            // Read stdout until we receive a valid JSON ready line carrying a
+            // non-empty `"endpoint"`, then keep draining until child exit.
             let mut became_ready = false;
             if let Some(out) = stdout {
                 let mut reader = BufReader::new(out);
                 let mut line = String::new();
-                if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
-                    let endpoint = serde_json::from_str::<serde_json::Value>(&line)
-                        .ok()
-                        .and_then(|v| v.get("endpoint")?.as_str().map(str::to_string))
-                        .unwrap_or_else(|| format!("unix://{}", socket_path.display()));
-                    became_ready = true;
-                    consecutive_quick_failures = 0;
-                    set_status(&shared, ApiStatus::Listening { endpoint, pid });
-                }
-                let mut rest = String::new();
-                while reader.read_line(&mut rest).is_ok_and(|n| n > 0) {
-                    rest.clear();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+                    if !became_ready
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim())
+                        && let Some(endpoint) = val
+                            .get("endpoint")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                    {
+                        became_ready = true;
+                        consecutive_quick_failures = 0;
+                        set_status(
+                            &shared,
+                            ApiStatus::Listening {
+                                endpoint: endpoint.to_string(),
+                                pid,
+                            },
+                        );
+                    }
+                    line.clear();
                 }
             }
 

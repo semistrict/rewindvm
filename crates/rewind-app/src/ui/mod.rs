@@ -439,6 +439,25 @@ fn bind_keys(cx: &mut App) {
     // The Open link dialog's text field edits with its own keys.
     cx.bind_keys(rewind_text_input::bindings());
     let context = Some(SCRUBBER_KEYS);
+
+    // On macOS, register Command bindings BEFORE Control bindings so native
+    // AppKit menus (File -> Open, Edit -> Find, Rewind VM -> Quit / Local API)
+    // display Command key equivalents rather than Control shortcuts.
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-f", OpenSearch, context),
+        KeyBinding::new("cmd-c", CopySelection, context),
+        KeyBinding::new("cmd-a", SelectAll, context),
+        KeyBinding::new("cmd-c", CopySelection, Some(LICENSE_CONTEXT)),
+        KeyBinding::new("cmd-a", SelectAll, Some(LICENSE_CONTEXT)),
+        KeyBinding::new("cmd-v", PasteLicense, Some(LICENSE_CONTEXT)),
+        KeyBinding::new("cmd-c", TerminalCopy, Some(TERMINAL_CONTEXT)),
+        KeyBinding::new("cmd-v", TerminalPaste, Some(TERMINAL_CONTEXT)),
+        KeyBinding::new("cmd-o", OpenRun, Some(APP_KEYS)),
+        KeyBinding::new("cmd-q", Quit, Some(APP_KEYS)),
+        KeyBinding::new("cmd-shift-a", OpenApiDialog, Some(APP_KEYS)),
+    ]);
+
     cx.bind_keys([
         KeyBinding::new("left", PreviousEvent, context),
         KeyBinding::new("right", NextEvent, context),
@@ -501,20 +520,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("f1", StartTour, Some(APP_KEYS)),
         KeyBinding::new("ctrl-o", OpenRun, Some(APP_KEYS)),
         KeyBinding::new("ctrl-q", Quit, Some(APP_KEYS)),
-    ]);
-
-    #[cfg(target_os = "macos")]
-    cx.bind_keys([
-        KeyBinding::new("cmd-f", OpenSearch, context),
-        KeyBinding::new("cmd-c", CopySelection, context),
-        KeyBinding::new("cmd-a", SelectAll, context),
-        KeyBinding::new("cmd-c", CopySelection, Some(LICENSE_CONTEXT)),
-        KeyBinding::new("cmd-a", SelectAll, Some(LICENSE_CONTEXT)),
-        KeyBinding::new("cmd-v", PasteLicense, Some(LICENSE_CONTEXT)),
-        KeyBinding::new("cmd-c", TerminalCopy, Some(TERMINAL_CONTEXT)),
-        KeyBinding::new("cmd-v", TerminalPaste, Some(TERMINAL_CONTEXT)),
-        KeyBinding::new("cmd-o", OpenRun, Some(APP_KEYS)),
-        KeyBinding::new("cmd-q", Quit, Some(APP_KEYS)),
+        KeyBinding::new("ctrl-shift-a", OpenApiDialog, Some(APP_KEYS)),
     ]);
 }
 

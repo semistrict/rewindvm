@@ -66,6 +66,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         "The app",
         &[
             ("Ctrl+o", "open a run"),
+            ("Ctrl+Shift+a", "local API, CLI & SDK"),
             ("F1", "start the tour"),
             ("?", "this sheet"),
             ("Ctrl+q", "quit"),

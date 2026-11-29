@@ -40,10 +40,10 @@ fn main() {
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                 .unwrap_or_else(|| dir.clone());
             let common = std::path::Path::new(&common_dir);
+            // Always watch the loose branch ref path (even when currently packed)
+            // so Cargo re-runs the build script as soon as a commit creates it.
             let ref_file = common.join(symref);
-            if ref_file.exists() {
-                println!("cargo:rerun-if-changed={}", ref_file.display());
-            }
+            println!("cargo:rerun-if-changed={}", ref_file.display());
             let packed = common.join("packed-refs");
             if packed.exists() {
                 println!("cargo:rerun-if-changed={}", packed.display());

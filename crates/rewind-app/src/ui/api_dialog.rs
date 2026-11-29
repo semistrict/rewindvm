@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::api_daemon::{ApiStatus, SOCKET_ENV};
-use crate::cli_install::{self, InstallPreset, InstallState};
+use crate::cli_install::{self, InstallPreset, InstallState, PathStatus};
 use crate::theme::{self, size};
 use crate::ui::scrubber::{NoticeTone, Scrubber};
 use crate::ui::widgets::{Availability, ButtonStyle, PillTone, button, pill, tooltip};
@@ -109,10 +109,17 @@ impl Scrubber {
         let _ = cx;
     }
 
-    fn run_install_cli(&mut self, bundled_cli: PathBuf, cx: &mut Context<Self>) {
+    fn run_install_cli(
+        &mut self,
+        bundled_cli: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.cli_installing {
             return;
         }
+        // Keep focus on a persistent modal control while action buttons disable.
+        window.focus(&self.api_dialog_focus.preset_sys, cx);
         self.cli_installing = true;
         let dir = self.cli_install_dir.clone();
         cx.notify();
@@ -126,15 +133,17 @@ impl Scrubber {
                 this.cli_installing = false;
                 match result {
                     Ok(out) => {
-                        let detail = match out.path_snippet {
-                            Some(snippet) => format!(
+                        let detail = match out.path_status {
+                            PathStatus::OnPath => {
+                                format!("Linked {} (already on PATH)", out.link_path.display())
+                            }
+                            PathStatus::AddSnippet(snippet) => format!(
                                 "Linked {} — add to your shell profile: {snippet}",
                                 out.link_path.display()
                             ),
-                            None => format!(
-                                "Linked {} (already on PATH)",
-                                out.link_path.display()
-                            ),
+                            PathStatus::Unrepresentable(reason) => {
+                                format!("Linked {}, but {reason}", out.link_path.display())
+                            }
                         };
                         this.notify_user(
                             NoticeTone::Info,
@@ -158,10 +167,17 @@ impl Scrubber {
         .detach();
     }
 
-    fn run_uninstall_cli(&mut self, bundled_cli: PathBuf, cx: &mut Context<Self>) {
+    fn run_uninstall_cli(
+        &mut self,
+        bundled_cli: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.cli_installing {
             return;
         }
+        // Transfer focus to a persistent modal control before Uninstall detaches.
+        window.focus(&self.api_dialog_focus.preset_sys, cx);
         self.cli_installing = true;
         let dir = self.cli_install_dir.clone();
         cx.notify();
@@ -407,7 +423,7 @@ impl Scrubber {
         let cli_path_for_uninstall_a11y = cli_path.clone();
         let cli_path_for_uninstall_key = cli_path.clone();
 
-        let path_hint = cli_install::path_export_snippet(&self.cli_install_dir);
+        let path_status = cli_install::path_status_for_dir(&self.cli_install_dir);
 
         let install_section = div()
             .flex()
@@ -537,25 +553,28 @@ impl Scrubber {
                                         btn.track_focus(&self.api_dialog_focus.uninstall)
                                             .focus(|s| s.border_color(rgb(theme::AMBER_HI)))
                                             .on_action(cx.listener(
-                                                move |this, _: &ApiActivate, _, cx| {
+                                                move |this, _: &ApiActivate, window, cx| {
                                                     this.run_uninstall_cli(
                                                         cli_path_for_uninstall_key.clone(),
+                                                        window,
                                                         cx,
                                                     )
                                                 },
                                             ))
                                             .on_a11y_action(
                                                 AccessibleAction::Click,
-                                                a11y_click(cx, move |this, _, cx| {
+                                                a11y_click(cx, move |this, window, cx| {
                                                     this.run_uninstall_cli(
                                                         cli_path_for_uninstall_a11y.clone(),
+                                                        window,
                                                         cx,
                                                     )
                                                 }),
                                             )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.run_uninstall_cli(
                                                     cli_path_for_uninstall.clone(),
+                                                    window,
                                                     cx,
                                                 )
                                             }))
@@ -575,25 +594,28 @@ impl Scrubber {
                                         btn.track_focus(&self.api_dialog_focus.install)
                                             .focus(|s| s.border_color(rgb(theme::TEXT)))
                                             .on_action(cx.listener(
-                                                move |this, _: &ApiActivate, _, cx| {
+                                                move |this, _: &ApiActivate, window, cx| {
                                                     this.run_install_cli(
                                                         cli_path_for_key.clone(),
+                                                        window,
                                                         cx,
                                                     )
                                                 },
                                             ))
                                             .on_a11y_action(
                                                 AccessibleAction::Click,
-                                                a11y_click(cx, move |this, _, cx| {
+                                                a11y_click(cx, move |this, window, cx| {
                                                     this.run_install_cli(
                                                         cli_path_for_a11y.clone(),
+                                                        window,
                                                         cx,
                                                     )
                                                 }),
                                             )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.run_install_cli(
                                                     cli_path_for_install.clone(),
+                                                    window,
                                                     cx,
                                                 )
                                             }))
@@ -601,71 +623,97 @@ impl Scrubber {
                             ),
                     ),
             )
-            .when_some(path_hint, |section, snippet| {
-                let copy_key = snippet.clone();
-                let copy_a11y = snippet.clone();
-                let copy_click = snippet.clone();
-                section.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(size::BUTTON_GAP))
-                        .pt(px(2.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family(mono.clone())
-                                .text_size(px(size::TEXT_SMALL))
-                                .text_color(rgb(theme::MUTED))
-                                .overflow_x_hidden()
-                                .child(format!("Not on PATH — add to profile: {snippet}")),
-                        )
-                        .child(
-                            button("cli-copy-path", ButtonStyle::Neutral, Availability::Enabled)
-                                .aria_label("Copy PATH export command")
-                                .track_focus(&self.api_dialog_focus.copy_path_hint)
-                                .focus(|s| s.border_color(rgb(theme::AMBER_HI)))
-                                .child("Copy PATH")
-                                .on_action(cx.listener(move |this, _: &ApiActivate, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_key.clone(),
-                                    ));
-                                    this.notify_user(
-                                        NoticeTone::Info,
-                                        "Copied PATH command",
-                                        copy_key.clone(),
-                                        cx,
-                                    );
-                                }))
-                                .on_a11y_action(
-                                    AccessibleAction::Click,
-                                    a11y_click(cx, move |this, _, cx| {
+            .when_some(
+                match &path_status {
+                    PathStatus::AddSnippet(s) => Some(s.clone()),
+                    _ => None,
+                },
+                |section, snippet| {
+                    let copy_key = snippet.clone();
+                    let copy_a11y = snippet.clone();
+                    let copy_click = snippet.clone();
+                    section.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(size::BUTTON_GAP))
+                            .pt(px(2.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(mono.clone())
+                                    .text_size(px(size::TEXT_SMALL))
+                                    .text_color(rgb(theme::MUTED))
+                                    .overflow_x_hidden()
+                                    .child(format!("Not on PATH — add to profile: {snippet}")),
+                            )
+                            .child(
+                                button("cli-copy-path", ButtonStyle::Neutral, Availability::Enabled)
+                                    .aria_label("Copy PATH export command")
+                                    .track_focus(&self.api_dialog_focus.copy_path_hint)
+                                    .focus(|s| s.border_color(rgb(theme::AMBER_HI)))
+                                    .child("Copy PATH")
+                                    .on_action(cx.listener(move |this, _: &ApiActivate, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_a11y.clone(),
+                                            copy_key.clone(),
                                         ));
                                         this.notify_user(
                                             NoticeTone::Info,
                                             "Copied PATH command",
-                                            copy_a11y.clone(),
+                                            copy_key.clone(),
                                             cx,
                                         );
-                                    }),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_click.clone(),
-                                    ));
-                                    this.notify_user(
-                                        NoticeTone::Info,
-                                        "Copied PATH command",
-                                        copy_click.clone(),
-                                        cx,
-                                    );
-                                })),
-                        ),
-                )
-            });
+                                    }))
+                                    .on_a11y_action(
+                                        AccessibleAction::Click,
+                                        a11y_click(cx, move |this, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_a11y.clone(),
+                                            ));
+                                            this.notify_user(
+                                                NoticeTone::Info,
+                                                "Copied PATH command",
+                                                copy_a11y.clone(),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_click.clone(),
+                                        ));
+                                        this.notify_user(
+                                            NoticeTone::Info,
+                                            "Copied PATH command",
+                                            copy_click.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                },
+            )
+            .when_some(
+                match &path_status {
+                    PathStatus::Unrepresentable(reason) => Some(reason.clone()),
+                    _ => None,
+                },
+                |section, reason| {
+                    section.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(size::RADIUS_BUTTON))
+                            .bg(rgb(theme::AMBER_CARD))
+                            .border_1()
+                            .border_color(rgb(theme::AMBER))
+                            .text_size(px(size::TEXT_SMALL))
+                            .text_color(rgb(theme::AMBER_PALE))
+                            .child(reason),
+                    )
+                },
+            );
 
         let copy_row = |id: &'static str,
                         caption: &'static str,
@@ -855,6 +903,7 @@ impl Scrubber {
 
         let card = div()
             .w(px(DIALOG_WIDTH))
+            .max_h_full()
             .flex()
             .flex_col()
             .gap(px(size::SECTION_GAP))
@@ -865,14 +914,19 @@ impl Scrubber {
             .border_color(rgb(theme::LINE_2))
             .shadow_lg()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(body)
             .child(
-                div().flex().justify_end().child(
+                div()
+                    .id("api-dialog-body-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .child(
+                div().flex().flex_none().justify_end().child(
                     button("api-dialog-close", ButtonStyle::Primary, Availability::Enabled)
                         .aria_label("Done")
                         .track_focus(&self.api_dialog_focus.done)
-                        .tab_stop(true)
-                        .tab_index(11)
                         .focus(|s| s.border_color(rgb(theme::TEXT)))
                         .child("Done")
                         .on_action(cx.listener(|this, _: &ApiActivate, window, cx| {
@@ -913,6 +967,7 @@ impl Scrubber {
                     .top_0()
                     .left_0()
                     .size_full()
+                    .p(px(16.0))
                     .flex()
                     .items_center()
                     .justify_center()

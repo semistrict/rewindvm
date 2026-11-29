@@ -21,7 +21,7 @@ use rewind_app::engine::CliEngine;
 use rewind_app::run::Session;
 use rewind_app::ui::{self, Launch, RightColumn};
 
-const USAGE: &str = "usage: rewind-app [<run>] [--compare <run>] [--step <n>] [--source] [--socket <path>] [--no-api]\n       rewind-app --install-cli [<dir>]\n       rewind-app --uninstall-cli [<dir>]\n       rewind-app --license <file | ->\n\na run is a run directory, a .rwd export, an https URL of one, or a bare trace file;\n--source opens the source panel at the step;\n--socket exposes the cluster gRPC API on a specific Unix domain socket;\n--no-api disables the embedded gRPC Unix domain socket server;\n--install-cli symlinks the bundled rewind CLI into <dir> (default ~/.local/bin);\n--uninstall-cli removes the rewind CLI symlink from <dir>;\n--license registers with the license block in a file, or - for standard input, and exits";
+const USAGE: &str = "usage: rewind-app [<run>] [--compare <run>] [--step <n>] [--source] [--socket <path>] [--no-api]\n       rewind-app --install-cli [<dir>]\n       rewind-app --uninstall-cli [<dir>]\n       rewind-app --license <file | ->\n\na run is a run directory, a .rwd export, an https URL of one, or a bare trace file;\n--source opens the source panel at the step;\n--socket exposes the cluster gRPC API on a specific Unix domain socket;\n--no-api disables the embedded gRPC Unix domain socket server;\n--install-cli symlinks the bundled rewind CLI into <dir> (default /usr/local/bin);\n--uninstall-cli removes the rewind CLI symlink from <dir>;\n--license registers with the license block in a file, or - for standard input, and exits";
 
 /// The --license value that means standard input.
 const STDIN: &str = "-";
@@ -88,7 +88,8 @@ fn init_log() {
     }
 }
 
-fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, String> {
+fn parse(args: impl Iterator<Item = String>) -> Result<Parsed, String> {
+    let mut args = args.peekable();
     let mut parsed = Args {
         run: None,
         compare: None,
@@ -98,6 +99,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, String> {
         no_api: false,
     };
     let mut license = None;
+    let mut install_cli: Option<Option<PathBuf>> = None;
+    let mut uninstall_cli: Option<Option<PathBuf>> = None;
     let mut others = 0;
     while let Some(arg) = args.next() {
         // macOS LaunchServices may pass a `-psn_...` process serial number
@@ -113,18 +116,22 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, String> {
             continue;
         }
         if arg == "--install-cli" {
-            let dir = args.next().map(PathBuf::from);
-            if args.next().is_some() || others > 0 {
-                return Err("--install-cli takes at most one directory argument".into());
-            }
-            return Ok(Parsed::InstallCli(dir));
+            let dir = if args.peek().is_some_and(|next| !next.starts_with('-')) {
+                args.next().map(PathBuf::from)
+            } else {
+                None
+            };
+            install_cli = Some(dir);
+            continue;
         }
         if arg == "--uninstall-cli" {
-            let dir = args.next().map(PathBuf::from);
-            if args.next().is_some() || others > 0 {
-                return Err("--uninstall-cli takes at most one directory argument".into());
-            }
-            return Ok(Parsed::UninstallCli(dir));
+            let dir = if args.peek().is_some_and(|next| !next.starts_with('-')) {
+                args.next().map(PathBuf::from)
+            } else {
+                None
+            };
+            uninstall_cli = Some(dir);
+            continue;
         }
         others += 1;
         match arg.as_str() {
@@ -163,11 +170,32 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, String> {
             }
         }
     }
+    let special_count = usize::from(license.is_some())
+        + usize::from(install_cli.is_some())
+        + usize::from(uninstall_cli.is_some());
+    if special_count > 1 {
+        return Err(
+            "--license, --install-cli, and --uninstall-cli cannot be combined; give one alone"
+                .into(),
+        );
+    }
     if let Some(file) = license {
         if others > 0 {
             return Err("--license registers and exits; give it alone".into());
         }
         return Ok(Parsed::License(file));
+    }
+    if let Some(dir) = install_cli {
+        if others > 0 {
+            return Err("--install-cli takes at most one directory argument".into());
+        }
+        return Ok(Parsed::InstallCli(dir));
+    }
+    if let Some(dir) = uninstall_cli {
+        if others > 0 {
+            return Err("--uninstall-cli takes at most one directory argument".into());
+        }
+        return Ok(Parsed::UninstallCli(dir));
     }
     if parsed.compare.is_some() && parsed.run.is_none() {
         return Err("--compare needs a run to compare with".into());
@@ -192,7 +220,7 @@ fn main() -> ExitCode {
         }
         Ok(Parsed::InstallCli(dir)) => {
             let bundle = BundleInfo::discover();
-            let dest = dir.unwrap_or_else(cli_install::default_user_bin_dir);
+            let dest = dir.unwrap_or_else(|| cli_install::InstallPreset::SystemLocal.dir());
             return match cli_install::install_cli(&dest, std::path::Path::new(&bundle.rewind_bin)) {
                 Ok(out) => {
                     println!(
@@ -200,11 +228,17 @@ fn main() -> ExitCode {
                         out.link_path.display(),
                         out.target.display()
                     );
-                    if let Some(snippet) = out.path_snippet {
-                        println!(
-                            "rewind-app: {} is not on PATH; add it with:\n  {snippet}",
-                            out.dir.display()
-                        );
+                    match out.path_status {
+                        cli_install::PathStatus::OnPath => {}
+                        cli_install::PathStatus::AddSnippet(snippet) => {
+                            println!(
+                                "rewind-app: {} is not on PATH; add it with:\n  {snippet}",
+                                out.dir.display()
+                            );
+                        }
+                        cli_install::PathStatus::Unrepresentable(reason) => {
+                            eprintln!("rewind-app: warning: {reason}");
+                        }
                     }
                     ExitCode::SUCCESS
                 }
@@ -219,7 +253,7 @@ fn main() -> ExitCode {
             let bundled_cli = std::path::Path::new(&bundle.rewind_bin);
             let dest = dir
                 .or_else(|| cli_install::find_existing_install_dir(bundled_cli))
-                .unwrap_or_else(cli_install::default_user_bin_dir);
+                .unwrap_or_else(|| cli_install::InstallPreset::SystemLocal.dir());
             return match cli_install::uninstall_cli(&dest, bundled_cli) {
                 Ok(out) => {
                     if let Some(link) = out.removed_link {
@@ -418,5 +452,40 @@ mod tests {
         assert!(parse_list(&["a", "--step", "soon"]).is_err());
         assert!(parse_list(&["a", "--fast"]).is_err());
         assert!(matches!(parse_list(&["--help"]), Ok(Parsed::Help)));
+    }
+
+    #[test]
+    fn install_cli_options() {
+        assert!(matches!(
+            parse_list(&["--install-cli"]),
+            Ok(Parsed::InstallCli(None))
+        ));
+        assert!(matches!(
+            parse_list(&["--install-cli", "/tmp/bin"]),
+            Ok(Parsed::InstallCli(Some(ref p))) if p == std::path::Path::new("/tmp/bin")
+        ));
+        assert!(matches!(
+            parse_list(&["--uninstall-cli"]),
+            Ok(Parsed::UninstallCli(None))
+        ));
+        assert!(matches!(
+            parse_list(&["--uninstall-cli", "/tmp/bin"]),
+            Ok(Parsed::UninstallCli(Some(ref p))) if p == std::path::Path::new("/tmp/bin")
+        ));
+        // --help after --install-cli / --uninstall-cli prints help instead of
+        // treating "--help" as a destination directory.
+        assert!(matches!(
+            parse_list(&["--install-cli", "--help"]),
+            Ok(Parsed::Help)
+        ));
+        assert!(matches!(
+            parse_list(&["--uninstall-cli", "--help"]),
+            Ok(Parsed::Help)
+        ));
+        // Combining exclusive commands or passing extra flags/args fails.
+        assert!(parse_list(&["--license", "lic.txt", "--install-cli"]).is_err());
+        assert!(parse_list(&["--install-cli", "--uninstall-cli"]).is_err());
+        assert!(parse_list(&["--install-cli", "/tmp/a", "/tmp/b"]).is_err());
+        assert!(parse_list(&["--install-cli", "--no-api"]).is_err());
     }
 }
