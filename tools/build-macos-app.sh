@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Builds and signs Rewind VM.app for macOS (Apple Silicon) with:
+# Builds and signs Rewind VM.app for macOS (Apple Silicon, macOS 15+) with:
 #   - Contents/MacOS/rewind-app            (GPUI desktop app, exposes gRPC UDS API)
 #   - Contents/MacOS/rewind                (full CLI, signed with com.apple.security.hypervisor)
 #   - Contents/Resources/guest/            (ARM64 Linux guest Image + initrd)
-#   - Contents/Resources/sdk/              (Python async SDK + C/Go/Java/Rust/Shell SDKs)
+#   - Contents/Resources/sdk/              (Python async SDK + installable .whl + C/Go/Java/Rust/Shell SDKs)
 #   - Contents/Resources/proto/            (rewind.cluster.v1 gRPC protobuf schema)
 #   - Contents/Resources/AppIcon.icns      (generated from surf.lunchtime.Rewind.svg)
 #
@@ -11,14 +11,15 @@
 #   tools/build-macos-app.sh [options]
 #
 # Options:
-#   --out <path>         Output .app bundle path (default: dist/Rewind VM.app)
-#   --sign <identity>    codesign identity (default: auto-detect Developer ID Application)
-#   --adhoc              Sign ad-hoc (`-`) instead of Developer ID
-#   --guest-dir <dir>    Directory holding guest `Image` and `initrd`
-#   --fonts-dir <dir>    Optional directory of .ttf/.otf fonts to bundle
-#   --dmg                Also build and sign dist/Rewind-VM-<version>-arm64.dmg
-#   --install            Also copy the signed Rewind VM.app to /Applications/Rewind VM.app
-#   --skip-build         Skip cargo release builds and package existing binaries
+#   --out <path>            Output .app bundle path (default: dist/Rewind VM.app)
+#   --sign <identity>       codesign identity (default: auto-detect Developer ID Application)
+#   --adhoc                 Sign ad-hoc (`-`) instead of Developer ID
+#   --guest-dir <dir>       Directory holding guest `Image` and `initrd`
+#   --allow-missing-guest   Allow building without guest Image/initrd (dev only)
+#   --fonts-dir <dir>       Optional directory of .ttf/.otf fonts to bundle
+#   --dmg                   Also build and sign dist/Rewind-VM-<version>-arm64.dmg
+#   --install               Also copy the signed Rewind VM.app to /Applications/Rewind VM.app
+#   --skip-build            Skip cargo release builds and package existing binaries
 
 set -euo pipefail
 
@@ -28,6 +29,7 @@ OUT="$ROOT/dist/Rewind VM.app"
 SIGN_IDENTITY="${REWIND_SIGN_IDENTITY:-}"
 ADHOC=0
 GUEST_DIR=""
+ALLOW_MISSING_GUEST=0
 FONTS_DIR=""
 MAKE_DMG=0
 INSTALL_APP=0
@@ -51,6 +53,10 @@ while [[ $# -gt 0 ]]; do
             GUEST_DIR="$2"
             shift 2
             ;;
+        --allow-missing-guest)
+            ALLOW_MISSING_GUEST=1
+            shift
+            ;;
         --fonts-dir)
             FONTS_DIR="$2"
             shift 2
@@ -68,7 +74,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -81,6 +87,23 @@ done
 if [[ "$(uname -s)" != "Darwin" ]]; then
     echo "error: build-macos-app.sh must run on macOS" >&2
     exit 1
+fi
+
+# Validate --out so we never erase an unrelated directory (e.g. `--out dist`).
+OUT="${OUT%/}"
+if [[ -z "$OUT" || "$OUT" == "/" || "$OUT" != *.app ]]; then
+    echo "error: --out must be a path ending in .app (got: '$OUT')" >&2
+    exit 2
+fi
+if [[ -e "$OUT" ]]; then
+    if [[ ! -d "$OUT" || -L "$OUT" ]]; then
+        echo "error: refusing to overwrite non-directory output path: $OUT" >&2
+        exit 2
+    fi
+    if [[ ! -f "$OUT/Contents/Info.plist" ]] && [[ -n "$(ls -A "$OUT" 2>/dev/null)" ]]; then
+        echo "error: refusing to overwrite non-bundle directory (missing Contents/Info.plist): $OUT" >&2
+        exit 2
+    fi
 fi
 
 # Resolve signing identity.
@@ -135,14 +158,20 @@ echo "==> Signing:  $SIGN_IDENTITY"
 if [[ -n "$GUEST_KERNEL" && -n "$GUEST_INITRD" ]]; then
     echo "==> Kernel:   $GUEST_KERNEL"
     echo "==> Initrd:   $GUEST_INITRD"
+elif [[ "$ALLOW_MISSING_GUEST" -eq 1 ]]; then
+    echo "warning: building without guest Image/initrd (--allow-missing-guest); bundled CLI will require REWIND_KERNEL and REWIND_INITRD" >&2
 else
-    echo "warning: no guest Image/initrd found; bundled CLI will require REWIND_KERNEL and REWIND_INITRD" >&2
+    echo "error: missing guest Image and/or initrd (pass --guest-dir <dir>, set REWIND_KERNEL & REWIND_INITRD, or pass --allow-missing-guest for dev builds)" >&2
+    exit 1
 fi
 
+# Match Info.plist LSMinimumSystemVersion (15.0) for Hypervisor.framework EL2 / GIC symbols.
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
+
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-    echo "==> Building rewind CLI (release)..."
+    echo "==> Building rewind CLI (release, macOS $MACOSX_DEPLOYMENT_TARGET+)..."
     cargo build --release --manifest-path "$ROOT/Cargo.toml" --bin rewind
-    echo "==> Building rewind-app desktop UI (release)..."
+    echo "==> Building rewind-app desktop UI (release, macOS $MACOSX_DEPLOYMENT_TARGET+)..."
     cargo build --release --manifest-path "$ROOT/crates/rewind-app/Cargo.toml" --bin rewind-app
 fi
 
@@ -167,25 +196,50 @@ ICNS="$TMPDIR_WORK/AppIcon.icns"
 swift "$ROOT/tools/make-macos-icon.swift" "$ICONSET"
 iconutil -c icns "$ICONSET" -o "$ICNS"
 
-echo "==> Assembling $OUT..."
-if [[ -e "$OUT" ]]; then
-    chmod -R u+w "$OUT" 2>/dev/null || true
-    rm -rf "$OUT"
+# Build a clean wheel for the Python SDK from a temporary copy so the git
+# checkout stays spotless and users can `pip install` / `uv pip install`
+# directly from the read-only signed bundle without an in-place setuptools build.
+WHEEL_SRC="$TMPDIR_WORK/py-src"
+WHEEL_STAGE="$TMPDIR_WORK/wheels"
+mkdir -p "$WHEEL_SRC" "$WHEEL_STAGE"
+rsync -a \
+    --exclude='__pycache__' \
+    --exclude='*.pyc' \
+    --exclude='*.egg-info' \
+    --exclude='build' \
+    --exclude='dist' \
+    "$ROOT/sdk/python/" "$WHEEL_SRC/"
+echo "==> Building Python SDK wheel..."
+if command -v uv >/dev/null 2>&1; then
+    uv build --wheel --out-dir "$WHEEL_STAGE" "$WHEEL_SRC"
+elif python3 -m pip --version >/dev/null 2>&1; then
+    python3 -m pip wheel --no-deps --wheel-dir "$WHEEL_STAGE" "$WHEEL_SRC"
+else
+    echo "error: neither uv nor pip is available to build the bundled Python SDK wheel" >&2
+    exit 1
 fi
+if ! ls "$WHEEL_STAGE"/*.whl >/dev/null 2>&1; then
+    echo "error: Python SDK wheel build produced no .whl file" >&2
+    exit 1
+fi
+
+# Assemble, sign, and verify inside a temporary staging bundle before replacing $OUT.
+STAGE="$TMPDIR_WORK/Rewind VM.app"
+echo "==> Assembling staged bundle..."
 mkdir -p \
-    "$OUT/Contents/MacOS" \
-    "$OUT/Contents/Resources/sdk" \
-    "$OUT/Contents/Resources/proto/rewind/cluster/v1"
+    "$STAGE/Contents/MacOS" \
+    "$STAGE/Contents/Resources/sdk" \
+    "$STAGE/Contents/Resources/proto/rewind/cluster/v1"
 
-sed "s/@VERSION@/$VERSION/g" "$ROOT/macos/Info.plist.in" > "$OUT/Contents/Info.plist"
-cp "$APP_BIN" "$OUT/Contents/MacOS/rewind-app"
-cp "$REWIND_BIN" "$OUT/Contents/MacOS/rewind"
-chmod 755 "$OUT/Contents/MacOS/rewind-app" "$OUT/Contents/MacOS/rewind"
+sed "s/@VERSION@/$VERSION/g" "$ROOT/macos/Info.plist.in" > "$STAGE/Contents/Info.plist"
+cp "$APP_BIN" "$STAGE/Contents/MacOS/rewind-app"
+cp "$REWIND_BIN" "$STAGE/Contents/MacOS/rewind"
+chmod 755 "$STAGE/Contents/MacOS/rewind-app" "$STAGE/Contents/MacOS/rewind"
 
-cp "$ICNS" "$OUT/Contents/Resources/AppIcon.icns"
-cp "$ROOT/LICENSE" "$OUT/Contents/Resources/LICENSE"
-cp "$ROOT/crates/rewind-app/LICENSE" "$OUT/Contents/Resources/LICENSE-APP"
-cp "$ROOT/proto/rewind/cluster/v1/cluster.proto" "$OUT/Contents/Resources/proto/rewind/cluster/v1/cluster.proto"
+cp "$ICNS" "$STAGE/Contents/Resources/AppIcon.icns"
+cp "$ROOT/LICENSE" "$STAGE/Contents/Resources/LICENSE"
+cp "$ROOT/crates/rewind-app/LICENSE" "$STAGE/Contents/Resources/LICENSE-APP"
+cp "$ROOT/proto/rewind/cluster/v1/cluster.proto" "$STAGE/Contents/Resources/proto/rewind/cluster/v1/cluster.proto"
 
 # Bundle all SDKs cleanly (excluding caches/build artifacts).
 rsync -a \
@@ -194,31 +248,37 @@ rsync -a \
     --exclude='*.pyo' \
     --exclude='*.egg-info' \
     --exclude='.pytest_cache' \
+    --exclude='build' \
+    --exclude='dist' \
     --exclude='target' \
     --exclude='.DS_Store' \
-    "$ROOT/sdk/" "$OUT/Contents/Resources/sdk/"
+    "$ROOT/sdk/" "$STAGE/Contents/Resources/sdk/"
+
+mkdir -p "$STAGE/Contents/Resources/sdk/python/dist"
+cp "$WHEEL_STAGE"/*.whl "$STAGE/Contents/Resources/sdk/python/dist/"
 
 if [[ -n "$GUEST_KERNEL" && -n "$GUEST_INITRD" ]]; then
-    mkdir -p "$OUT/Contents/Resources/guest"
-    cp "$GUEST_KERNEL" "$OUT/Contents/Resources/guest/Image"
-    cp "$GUEST_INITRD" "$OUT/Contents/Resources/guest/initrd"
+    mkdir -p "$STAGE/Contents/Resources/guest"
+    cp "$GUEST_KERNEL" "$STAGE/Contents/Resources/guest/Image"
+    cp "$GUEST_INITRD" "$STAGE/Contents/Resources/guest/initrd"
     if [[ -n "$GUEST_NESTED" && -f "$GUEST_NESTED" ]]; then
-        cp "$GUEST_NESTED" "$OUT/Contents/Resources/guest/Image-nested"
+        cp "$GUEST_NESTED" "$STAGE/Contents/Resources/guest/Image-nested"
     fi
 fi
 
 if [[ -n "$FONTS_DIR" && -d "$FONTS_DIR" ]]; then
-    mkdir -p "$OUT/Contents/Resources/fonts"
-    cp "$FONTS_DIR"/*.ttf "$FONTS_DIR"/*.otf "$OUT/Contents/Resources/fonts/" 2>/dev/null || true
+    mkdir -p "$STAGE/Contents/Resources/fonts"
+    cp "$FONTS_DIR"/*.ttf "$FONTS_DIR"/*.otf "$STAGE/Contents/Resources/fonts/" 2>/dev/null || true
 fi
 
 # Strip extended attributes / resource forks before freezing permissions & signing.
-xattr -cr "$OUT"
+xattr -cr "$STAGE"
 
 # Mark bundled SDK read-only so importing the Python SDK directly from
-# Rewind.app/Contents/Resources/sdk/python never writes __pycache__/*.pyc
+# Rewind VM.app/Contents/Resources/sdk/python never writes __pycache__/*.pyc
 # inside the signed bundle (which would break the sealed code signature).
-chmod -R a-w "$OUT/Contents/Resources/sdk"
+# Users installing into a venv should install the prebuilt .whl in sdk/python/dist/.
+chmod -R a-w "$STAGE/Contents/Resources/sdk"
 
 SIGN_FLAGS=(--force --sign "$SIGN_IDENTITY")
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
@@ -228,17 +288,26 @@ fi
 echo "==> Signing bundled rewind CLI (with com.apple.security.hypervisor)..."
 codesign "${SIGN_FLAGS[@]}" \
     --entitlements "$ROOT/crates/rewind/entitlements.plist" \
-    "$OUT/Contents/MacOS/rewind"
+    "$STAGE/Contents/MacOS/rewind"
 
 echo "==> Signing Rewind VM.app bundle..."
 codesign "${SIGN_FLAGS[@]}" \
     --entitlements "$ROOT/macos/rewind-app.entitlements.plist" \
-    "$OUT"
+    "$STAGE"
 
-echo "==> Verifying signature..."
-codesign --verify --deep --strict --verbose=2 "$OUT"
+echo "==> Verifying staged signature..."
+codesign --verify --deep --strict --verbose=2 "$STAGE"
 echo "==> Bundled CLI entitlements:"
-codesign -d --entitlements - "$OUT/Contents/MacOS/rewind" 2>&1 | sed 's/^/    /'
+codesign -d --entitlements - "$STAGE/Contents/MacOS/rewind" 2>&1 | sed 's/^/    /'
+
+echo "==> Installing staged bundle to $OUT..."
+mkdir -p "$(dirname "$OUT")"
+if [[ -e "$OUT" ]]; then
+    chmod -R u+w "$OUT" 2>/dev/null || true
+    rm -rf "$OUT"
+fi
+mv "$STAGE" "$OUT"
+codesign --verify --deep --strict "$OUT"
 
 if [[ "$MAKE_DMG" -eq 1 ]]; then
     DMG_PATH="$(dirname "$OUT")/Rewind-VM-${VERSION}-arm64.dmg"

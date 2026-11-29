@@ -42,6 +42,8 @@ pub struct BundleInfo {
     pub sdk_dir: Option<PathBuf>,
     /// `Contents/Resources/sdk/python`, when present.
     pub python_sdk_dir: Option<PathBuf>,
+    /// `Contents/Resources/sdk/python/dist/*.whl`, when present.
+    pub python_wheel: Option<PathBuf>,
     /// `Contents/Resources/proto/rewind/cluster/v1/cluster.proto`, when present.
     pub proto_file: Option<PathBuf>,
     /// `Contents/Resources/fonts`, when present.
@@ -100,6 +102,19 @@ impl BundleInfo {
                 if sdk.is_dir() {
                     let py = sdk.join("python");
                     if py.is_dir() {
+                        let dist = py.join("dist");
+                        if let Ok(entries) = std::fs::read_dir(&dist) {
+                            let mut wheels: Vec<PathBuf> = entries
+                                .filter_map(Result::ok)
+                                .map(|e| e.path())
+                                .filter(|p| {
+                                    p.is_file()
+                                        && p.extension().and_then(|e| e.to_str()) == Some("whl")
+                                })
+                                .collect();
+                            wheels.sort();
+                            info.python_wheel = wheels.pop();
+                        }
                         info.python_sdk_dir = Some(py);
                     }
                     info.sdk_dir = Some(sdk);
@@ -217,11 +232,13 @@ fn rewind_home_dir() -> Option<PathBuf> {
 #[cfg(not(target_family = "wasm"))]
 mod native {
     use super::*;
-    use std::io::{BufRead, BufReader};
+    use std::fs::OpenOptions;
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
     use std::process::{Child, ChildStdin, Command, Stdio};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     struct RunningChild {
@@ -229,11 +246,16 @@ mod native {
         stdin: Option<ChildStdin>,
     }
 
+    struct Lifecycle {
+        stopping: bool,
+        child: Option<RunningChild>,
+        /// PID of the daemon we recorded into `api.json`, if this app wrote it.
+        owned_discovery_pid: Option<u32>,
+    }
+
     struct Shared {
         status: Mutex<ApiStatus>,
-        child: Mutex<Option<RunningChild>>,
-        stopping: AtomicBool,
-        wrote_discovery: AtomicBool,
+        lifecycle: Mutex<Lifecycle>,
     }
 
     /// Handle to the background `rewind cluster serve` UDS daemon supervised by
@@ -255,9 +277,11 @@ mod native {
                 bundle,
                 shared: Arc::new(Shared {
                     status: Mutex::new(ApiStatus::Disabled),
-                    child: Mutex::new(None),
-                    stopping: AtomicBool::new(true),
-                    wrote_discovery: AtomicBool::new(false),
+                    lifecycle: Mutex::new(Lifecycle {
+                        stopping: true,
+                        child: None,
+                        owned_discovery_pid: None,
+                    }),
                 }),
                 thread: Mutex::new(None),
             })
@@ -267,15 +291,17 @@ mod native {
         /// background.
         pub fn start(bundle: BundleInfo, socket_override: Option<PathBuf>) -> Arc<Self> {
             let socket_path = resolve_socket_path(socket_override);
-            let discovery_path = socket_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(|p| p.join(DISCOVERY_FILE_NAME));
+            // Always place discovery metadata in Rewind's owned home directory
+            // (`<REWIND_HOME>/api.json`) so custom `--socket` overrides never
+            // collide in shared directories and always match Python SDK discovery.
+            let discovery_path = rewind_home_dir().map(|h| h.join(DISCOVERY_FILE_NAME));
             let shared = Arc::new(Shared {
                 status: Mutex::new(ApiStatus::Starting),
-                child: Mutex::new(None),
-                stopping: AtomicBool::new(false),
-                wrote_discovery: AtomicBool::new(false),
+                lifecycle: Mutex::new(Lifecycle {
+                    stopping: false,
+                    child: None,
+                    owned_discovery_pid: None,
+                }),
             });
 
             let daemon = Arc::new(Self {
@@ -314,22 +340,24 @@ mod native {
         }
 
         /// Gracefully stops the supervised `rewind cluster serve` daemon and
-        /// cleans up the discovery file.
+        /// cleans up the discovery file if owned by this app.
         pub fn stop(&self) {
-            if self.shared.stopping.swap(true, Ordering::SeqCst) {
-                return;
-            }
-            // Dropping stdin signals `--exit-on-stdin-eof`.
-            let pgid = self
-                .shared
-                .child
-                .lock()
-                .ok()
-                .and_then(|mut slot| slot.take())
-                .map(|mut running| {
+            let (pgid, owned_pid) = {
+                let Ok(mut lc) = self.shared.lifecycle.lock() else {
+                    return;
+                };
+                if lc.stopping {
+                    return;
+                }
+                lc.stopping = true;
+                // Dropping stdin signals `--exit-on-stdin-eof`.
+                let pgid = lc.child.take().map(|mut running| {
                     drop(running.stdin.take());
                     running.pgid
                 });
+                let owned_pid = lc.owned_discovery_pid.take();
+                (pgid, owned_pid)
+            };
 
             if let Some(handle) = self.thread.lock().ok().and_then(|mut t| t.take()) {
                 let deadline = Instant::now() + Duration::from_secs(2);
@@ -339,23 +367,26 @@ mod native {
                 if !handle.is_finished()
                     && let Some(pgid) = pgid
                 {
-                    sigterm_group(pgid);
+                    signal_group(pgid, libc::SIGTERM);
                     let kill_deadline = Instant::now() + Duration::from_secs(1);
                     while !handle.is_finished() && Instant::now() < kill_deadline {
                         std::thread::sleep(Duration::from_millis(25));
+                    }
+                    if !handle.is_finished() {
+                        signal_group(pgid, libc::SIGKILL);
                     }
                 }
                 if handle.is_finished() {
                     let _ = handle.join();
                 }
             } else if let Some(pgid) = pgid {
-                sigterm_group(pgid);
+                signal_group(pgid, libc::SIGTERM);
             }
 
-            if self.shared.wrote_discovery.swap(false, Ordering::SeqCst)
+            if let Some(pid) = owned_pid
                 && let Some(path) = &self.discovery_path
             {
-                let _ = std::fs::remove_file(path);
+                remove_owned_discovery_file(path, pid);
             }
             if let Ok(mut status) = self.shared.status.lock()
                 && !matches!(*status, ApiStatus::Disabled)
@@ -371,17 +402,25 @@ mod native {
         }
     }
 
+    fn is_stopping(shared: &Shared) -> bool {
+        shared
+            .lifecycle
+            .lock()
+            .map(|lc| lc.stopping)
+            .unwrap_or(true)
+    }
+
     fn set_status(shared: &Shared, next: ApiStatus) {
         if let Ok(mut guard) = shared.status.lock() {
             *guard = next;
         }
     }
 
-    fn sigterm_group(pgid: u32) {
+    fn signal_group(pgid: u32, sig: libc::c_int) {
         if let Ok(pgid) = i32::try_from(pgid) {
-            // SAFETY: sends SIGTERM to the child process group this app spawned.
+            // SAFETY: sends a signal to the child process group this app spawned.
             unsafe {
-                libc::kill(-pgid, libc::SIGTERM);
+                libc::kill(-pgid, sig);
             }
         }
     }
@@ -390,15 +429,62 @@ mod native {
         path.exists() && UnixStream::connect(path).is_ok()
     }
 
-    fn write_discovery_file(
+    fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+        if dir.exists() {
+            return Ok(());
+        }
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+
+    /// Returns true when `disc` already advertises a *different* live socket.
+    fn discovery_owned_by_other_live_socket(disc: &Path, my_socket: &Path) -> bool {
+        let Ok(raw) = std::fs::read_to_string(disc) else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return false;
+        };
+        let Some(other) = val.get("socket").and_then(|v| v.as_str()) else {
+            return false;
+        };
+        let other_path = Path::new(other);
+        other_path != my_socket && socket_already_live(other_path)
+    }
+
+    /// Removes `path` only if its JSON `"pid"` matches `owner_pid`.
+    pub(super) fn remove_owned_discovery_file(path: &Path, owner_pid: u32) {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return;
+        };
+        if val.get("pid").and_then(|v| v.as_u64()) == Some(u64::from(owner_pid)) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Atomically writes `path` using a unique `O_CREAT | O_EXCL` temp file
+    /// (mode `0600`) so symlinks in shared dirs cannot be followed. Returns
+    /// `true` only when the rename into `path` succeeded.
+    pub(super) fn write_discovery_file(
         path: &Path,
         socket_path: &Path,
         endpoint: &str,
         pid: u32,
         bundle: &BundleInfo,
-    ) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    ) -> bool {
+        if discovery_owned_by_other_live_socket(path, socket_path) {
+            return false;
+        }
+        let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return false;
+        };
+        if ensure_private_dir(parent).is_err() {
+            return false;
         }
         let payload = serde_json::json!({
             "transport": "unix",
@@ -410,13 +496,44 @@ mod native {
             "app_bundle": bundle.app_bundle.as_ref().map(|p| p.display().to_string()),
             "sdk_dir": bundle.sdk_dir.as_ref().map(|p| p.display().to_string()),
             "python_sdk": bundle.python_sdk_dir.as_ref().map(|p| p.display().to_string()),
+            "python_wheel": bundle.python_wheel.as_ref().map(|p| p.display().to_string()),
             "proto": bundle.proto_file.as_ref().map(|p| p.display().to_string()),
         });
-        if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
+        let Ok(bytes) = serde_json::to_vec_pretty(&payload) else {
+            return false;
+        };
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..8 {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = parent.join(format!(".api.{}.{seq}.tmp", std::process::id()));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+            {
+                Ok(mut f) => {
+                    let ok = f.write_all(&bytes).is_ok()
+                        && f.sync_all().is_ok()
+                        && std::fs::rename(&tmp, path).is_ok();
+                    if !ok {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                    return ok;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return false,
             }
+        }
+        false
+    }
+
+    fn sleep_interruptible(shared: &Shared, total: Duration) {
+        let end = Instant::now() + total;
+        while Instant::now() < end && !is_stopping(shared) {
+            let remaining = end.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(50)));
         }
     }
 
@@ -426,21 +543,26 @@ mod native {
         discovery_path: Option<PathBuf>,
         shared: Arc<Shared>,
     ) {
-        // If another instance of Rewind.app or `rewind cluster serve` is
-        // already serving on this socket, don't clobber it.
-        if socket_already_live(&socket_path) {
-            let endpoint = format!("unix://{}", socket_path.display());
-            set_status(&shared, ApiStatus::External { endpoint });
-            return;
-        }
-
         let mut consecutive_quick_failures: u32 = 0;
 
-        while !shared.stopping.load(Ordering::SeqCst) {
+        while !is_stopping(&shared) {
+            // If another instance of Rewind VM.app or `rewind cluster serve` is
+            // already serving on this socket, watch it and seamlessly take over
+            // if the owner exits.
+            if socket_already_live(&socket_path) {
+                let endpoint = format!("unix://{}", socket_path.display());
+                set_status(&shared, ApiStatus::External { endpoint });
+                consecutive_quick_failures = 0;
+                while !is_stopping(&shared) && socket_already_live(&socket_path) {
+                    sleep_interruptible(&shared, Duration::from_secs(1));
+                }
+                continue;
+            }
+
             set_status(&shared, ApiStatus::Starting);
             if let Some(parent) = socket_path.parent()
                 && !parent.as_os_str().is_empty()
-                && let Err(e) = std::fs::create_dir_all(parent)
+                && let Err(e) = ensure_private_dir(parent)
             {
                 set_status(
                     &shared,
@@ -449,11 +571,20 @@ mod native {
                 return;
             }
 
+            // Re-check stopping right before spawning so stop() can never race.
+            if is_stopping(&shared) {
+                set_status(&shared, ApiStatus::Stopped);
+                return;
+            }
+
             let mut cmd = Command::new(&bundle.rewind_bin);
             cmd.args(["cluster", "serve", "--socket"])
                 .arg(&socket_path)
-                .arg("--exit-on-stdin-eof")
-                .stdin(Stdio::piped())
+                .arg("--exit-on-stdin-eof");
+            if let Some(disc) = &discovery_path {
+                cmd.arg("--discovery-file").arg(disc);
+            }
+            cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .process_group(0);
@@ -463,7 +594,7 @@ mod native {
                 Err(e) => {
                     let msg = if e.kind() == std::io::ErrorKind::NotFound {
                         format!(
-                            "rewind CLI not found ({}); install rewind or run from Rewind.app",
+                            "rewind CLI not found ({}); install rewind or run from Rewind VM.app",
                             bundle.rewind_bin_display()
                         )
                     } else {
@@ -475,12 +606,33 @@ mod native {
             };
 
             let pid = child.id();
-            let stdin = child.stdin.take();
+            let mut stdin = child.stdin.take();
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
 
-            if let Ok(mut slot) = shared.child.lock() {
-                *slot = Some(RunningChild { pgid: pid, stdin });
+            // Atomically check `stopping` and publish the child under the same
+            // mutex so `stop()` can never miss a child spawned concurrently.
+            let aborted_during_start = {
+                if let Ok(mut lc) = shared.lifecycle.lock() {
+                    if lc.stopping {
+                        true
+                    } else {
+                        lc.child = Some(RunningChild {
+                            pgid: pid,
+                            stdin: stdin.take(),
+                        });
+                        false
+                    }
+                } else {
+                    true
+                }
+            };
+            if aborted_during_start {
+                drop(stdin);
+                signal_group(pid, libc::SIGTERM);
+                let _ = child.wait();
+                set_status(&shared, ApiStatus::Stopped);
+                return;
             }
 
             // Drain stderr on a helper thread so the child never blocks on a
@@ -513,9 +665,11 @@ mod native {
                         .unwrap_or_else(|| format!("unix://{}", socket_path.display()));
                     became_ready = true;
                     consecutive_quick_failures = 0;
-                    if let Some(disc) = &discovery_path {
-                        write_discovery_file(disc, &socket_path, &endpoint, pid, &bundle);
-                        shared.wrote_discovery.store(true, Ordering::SeqCst);
+                    if let Some(disc) = &discovery_path
+                        && write_discovery_file(disc, &socket_path, &endpoint, pid, &bundle)
+                        && let Ok(mut lc) = shared.lifecycle.lock()
+                    {
+                        lc.owned_discovery_pid = Some(pid);
                     }
                     set_status(&shared, ApiStatus::Listening { endpoint, pid });
                 }
@@ -530,21 +684,29 @@ mod native {
             if let Some(t) = stderr_thread {
                 let _ = t.join();
             }
-            if let Ok(mut slot) = shared.child.lock() {
-                *slot = None;
-            }
-            if shared.wrote_discovery.swap(false, Ordering::SeqCst)
+            let owned_pid = if let Ok(mut lc) = shared.lifecycle.lock() {
+                lc.child = None;
+                lc.owned_discovery_pid.take()
+            } else {
+                None
+            };
+            if let Some(owner_pid) = owned_pid
                 && let Some(disc) = &discovery_path
             {
-                let _ = std::fs::remove_file(disc);
+                remove_owned_discovery_file(disc, owner_pid);
             }
 
-            if shared.stopping.load(Ordering::SeqCst) {
+            if is_stopping(&shared) {
                 set_status(&shared, ApiStatus::Stopped);
                 return;
             }
 
             if !became_ready {
+                // If another app instance won the socket lock concurrently,
+                // seamlessly switch to watching it instead of reporting failure.
+                if socket_already_live(&socket_path) {
+                    continue;
+                }
                 consecutive_quick_failures += 1;
                 let err_line = last_err
                     .lock()
@@ -562,7 +724,7 @@ mod native {
             }
 
             // Brief backoff before restarting (e.g. if a client sent Shutdown).
-            std::thread::sleep(Duration::from_millis(300));
+            sleep_interruptible(&shared, Duration::from_millis(300));
         }
     }
 }
@@ -647,6 +809,38 @@ mod tests {
         let overridden = BundleInfo::from_paths(Some(&app_exe), Some(OsString::from("/opt/rewind")));
         assert!(!overridden.bundled_cli);
         assert_eq!(overridden.rewind_bin, OsString::from("/opt/rewind"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn discovery_file_verifies_ownership_on_cleanup() {
+        let root = std::env::temp_dir().join(format!(
+            "rewind-app-disc-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let disc = root.join("api.json");
+        let sock = root.join("rewind.sock");
+        let bundle = BundleInfo::default();
+
+        assert!(native::write_discovery_file(
+            &disc,
+            &sock,
+            &format!("unix://{}", sock.display()),
+            4242,
+            &bundle,
+        ));
+        assert!(disc.is_file());
+
+        // Different owner PID must not delete our api.json.
+        native::remove_owned_discovery_file(&disc, 9999);
+        assert!(disc.is_file());
+
+        // Matching owner PID removes it cleanly.
+        native::remove_owned_discovery_file(&disc, 4242);
+        assert!(!disc.exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

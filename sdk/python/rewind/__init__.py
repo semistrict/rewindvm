@@ -25,6 +25,7 @@ from .grpc_client import (
     TunnelReader,
     TunnelWriter,
     default_app_socket,
+    discover_app_socket,
     find_rewind_bin,
 )
 from .hid import (
@@ -66,6 +67,7 @@ __all__ = [
     "TunnelReader",
     "TunnelWriter",
     "default_app_socket",
+    "discover_app_socket",
     "find_rewind_bin",
     "guest",
     "EV_SYN",

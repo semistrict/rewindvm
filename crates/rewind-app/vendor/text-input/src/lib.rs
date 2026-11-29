@@ -44,7 +44,7 @@ const CARET_WIDTH: f32 = 2.0;
 /// The field's keys, for the app to bind once.
 pub fn bindings() -> Vec<KeyBinding> {
     let context = Some(KEY_CONTEXT);
-    vec![
+    let mut keys = vec![
         KeyBinding::new("backspace", Backspace, context),
         KeyBinding::new("delete", Delete, context),
         KeyBinding::new("left", Left, context),
@@ -58,7 +58,15 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-insert", Paste, context),
         KeyBinding::new("ctrl-c", Copy, context),
         KeyBinding::new("ctrl-x", Cut, context),
-    ]
+    ];
+    #[cfg(target_os = "macos")]
+    keys.extend([
+        KeyBinding::new("cmd-a", SelectAll, context),
+        KeyBinding::new("cmd-v", Paste, context),
+        KeyBinding::new("cmd-c", Copy, context),
+        KeyBinding::new("cmd-x", Cut, context),
+    ]);
+    keys
 }
 
 /// How the field looks: its placeholder and its colors.

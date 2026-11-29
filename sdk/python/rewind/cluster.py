@@ -25,7 +25,6 @@ from .grpc_client import (
     AsyncGrpcClient,
     TunnelReader,
     TunnelWriter,
-    default_app_socket,
     find_rewind_bin,
 )
 from .node import NodeHandle
@@ -230,7 +229,7 @@ class ClusterInspection:
         self._bind = bind
         self._owns_client = grpc_client is None
         resolved_socket = (
-            default_app_socket()
+            "auto"
             if socket_path == "auto"
             else (socket_path or os.environ.get("REWIND_CLUSTER_SOCK"))
         )
@@ -397,16 +396,18 @@ class Cluster:
         self._echo = echo
         self._wall_timeout_ms = wall_timeout_ms
         resolved_socket = (
-            default_app_socket()
+            "auto"
             if socket_path == "auto"
             else (socket_path or os.environ.get("REWIND_CLUSTER_SOCK"))
         )
+        explicit_server_opts = clock is not None or cpu is not None
         self._grpc = AsyncGrpcClient(
             rewind_bin=find_rewind_bin(rewind_bin),
             target=target or os.environ.get("REWIND_GRPC_TARGET"),
             socket_path=resolved_socket,
             clock=clock or os.environ.get("REWIND_CLOCK"),
             cpu=cpu,
+            strict_server_options=explicit_server_opts,
         )
 
         self._nodes: List[Dict[str, Any]] = []
@@ -414,6 +415,12 @@ class Cluster:
         self._started = False
         self._finished = False
         self.result: Optional[Dict[str, Any]] = None
+
+    def _host_path(self, path: Union[str, os.PathLike[str]]) -> str:
+        raw = os.fspath(path)
+        if self._grpc.is_local_target:
+            return os.path.abspath(raw)
+        return raw
 
     def add_node(
         self,
@@ -473,7 +480,7 @@ class Cluster:
         if dc is not None:
             node["dc"] = dc
         if root is not None:
-            node["root"] = root
+            node["root"] = self._host_path(root)
         if packages is not None:
             node["packages"] = list(packages)
         if cwd is not None:
@@ -1304,7 +1311,7 @@ class Cluster:
     ) -> Dict[str, Any]:
         """Writes guest file ``path`` directly to ``out_path`` on disk."""
         req = cluster_pb2.CatRequest(
-            node=node, path=path, out_path=os.fspath(out_path)
+            node=node, path=path, out_path=self._host_path(out_path)
         )
         if pid is not None:
             req.pid = int(pid)
@@ -1354,7 +1361,7 @@ class Cluster:
         """Captures ``node``'s live framebuffer directly to ``path`` on disk."""
         req = cluster_pb2.ScreenshotRequest(
             node=node,
-            path=os.fspath(path),
+            path=self._host_path(path),
             timestamp=bool(timestamp),
             show_input=bool(show_input),
         )
@@ -1375,7 +1382,7 @@ class Cluster:
     ) -> Dict[str, Any]:
         req = cluster_pb2.ExportVideoRequest(
             node=node,
-            path=os.fspath(path),
+            path=self._host_path(path),
             fps=int(fps),
             timestamp=bool(timestamp),
             show_input=bool(show_input),
@@ -1513,7 +1520,7 @@ class Cluster:
         to_ms: Optional[int] = None,
         cluster: Optional[str] = None,
     ) -> Dict[str, Any]:
-        req = cluster_pb2.ExportPcapRequest(path=os.fspath(path))
+        req = cluster_pb2.ExportPcapRequest(path=self._host_path(path))
         if node is not None:
             req.node = node
         if from_ms is not None:
@@ -1541,7 +1548,7 @@ class Cluster:
         echo: bool = False,
         wall_timeout_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
-        req = cluster_pb2.RunSpecRequest(path=os.fspath(path), echo=bool(echo))
+        req = cluster_pb2.RunSpecRequest(path=self._host_path(path), echo=bool(echo))
         if seed is not None:
             req.seed = int(seed)
         if schedule is not None:
@@ -1634,7 +1641,7 @@ class Cluster:
     async def save_snapshot(
         self, path: Union[str, os.PathLike[str]], name: Optional[str] = None
     ) -> str:
-        req = cluster_pb2.SaveSnapshotRequest(path=os.fspath(path))
+        req = cluster_pb2.SaveSnapshotRequest(path=self._host_path(path))
         if name is not None:
             req.name = name
         resp = await self._grpc.invoke(lambda s: s.SaveSnapshot(req))
@@ -1665,7 +1672,7 @@ class Cluster:
             socket_path=socket_path,
         )
         req = cluster_pb2.StartFromSnapshotRequest(
-            path=os.fspath(path), echo=bool(echo)
+            path=c._host_path(path), echo=bool(echo)
         )
         if name is not None:
             req.name = name
@@ -1792,7 +1799,7 @@ class Cluster:
             "record_failure": bool(record_failure),
         }
         if spec_path is not None:
-            params["spec_path"] = os.fspath(spec_path)
+            params["spec_path"] = self._host_path(spec_path)
         else:
             if not self._nodes:
                 raise ClusterError(

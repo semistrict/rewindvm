@@ -90,6 +90,31 @@ def verify_bundled_contents(app: Path) -> None:
     )
     print(f"[ok] bundled CLI version: {ver.stdout.strip()}")
 
+    wheels = list((app / "Contents/Resources/sdk/python/dist").glob("*.whl"))
+    assert wheels, f"missing bundled Python SDK wheel under {app}/Contents/Resources/sdk/python/dist/"
+    wheel = wheels[0]
+    with tempfile.TemporaryDirectory(prefix="rwd-wheel-venv-") as tmp:
+        venv_dir = Path(tmp) / "venv"
+        subprocess.run(["uv", "venv", str(venv_dir)], check=True, capture_output=True)
+        venv_py = venv_dir / "bin/python"
+        subprocess.run(
+            ["uv", "pip", "install", "--no-deps", "--python", str(venv_py), str(wheel)],
+            check=True,
+            capture_output=True,
+        )
+        out = subprocess.run(
+            [
+                str(venv_py),
+                "-c",
+                "import importlib.util; spec = importlib.util.find_spec('rewind'); print(spec.origin)",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert str(venv_dir) in out.stdout, f"wheel did not install into venv: {out.stdout}"
+    print(f"[ok] bundled Python wheel installs cleanly into venv: {wheel.name}")
+
 
 async def verify_app_uds_and_sdk(app: Path) -> None:
     sdk_py = app / "Contents/Resources/sdk/python"
@@ -175,17 +200,32 @@ async def verify_app_uds_and_sdk(app: Path) -> None:
             old_sock = os.environ.pop("REWIND_CLUSTER_SOCK", None)
             os.environ["REWIND_HOME"] = tmp
             try:
-                discovered = rewind.default_app_socket()
+                discovered = await rewind.discover_app_socket()
                 assert discovered == str(sock), (
-                    f"default_app_socket() returned {discovered}, expected {sock}"
+                    f"discover_app_socket() returned {discovered}, expected {sock}"
                 )
-                print(f"[ok] bundled SDK default_app_socket() -> {discovered}")
+                assert rewind.default_app_socket() == str(sock)
+                print(f"[ok] bundled SDK discover_app_socket() -> {discovered}")
                 async with rewind.Cluster("sdk-check", socket_path="auto") as c:
                     listed = await c.ls()
                     assert isinstance(listed, list), f"unexpected ls(): {listed}"
+                    assert c._grpc.endpoint == f"unix://{sock}"
+                    # Verify relative host paths resolve to caller cwd for local UDS.
+                    assert c._host_path("cluster.json") == os.path.abspath("cluster.json")
                     print(
                         f"[ok] Cluster(socket_path='auto').ls() -> {len(listed)} clusters"
                     )
+                # Verify explicit clock with socket_path="auto" does not silently attach to app daemon.
+                c_clock = rewind.Cluster("clock-check", socket_path="auto", clock="exits")
+                assert c_clock._grpc._auto_socket is True
+                assert c_clock._grpc._clock == "exits"
+                # Verify explicit clock with explicit socket_path is rejected.
+                try:
+                    rewind.Cluster("bad-clock", socket_path=str(sock), clock="exits")
+                    raise AssertionError("expected ValueError for clock with explicit socket_path")
+                except ValueError:
+                    pass
+                print("[ok] SDK clock/cpu validation + relative host path resolution")
             finally:
                 if old_home is None:
                     os.environ.pop("REWIND_HOME", None)
@@ -201,12 +241,13 @@ async def verify_app_uds_and_sdk(app: Path) -> None:
                 proc.kill()
                 proc.wait(timeout=5)
 
-        # Give rewind cluster serve a brief moment to unlink socket after stdin EOF.
+        # Give rewind cluster serve a brief moment to unlink socket & api.json after stdin EOF.
         deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and sock.exists():
+        while time.monotonic() < deadline and (sock.exists() or api_json.exists()):
             await asyncio.sleep(0.1)
         assert not sock.exists(), f"stale socket left behind after app exit: {sock}"
-        print("[ok] UDS daemon exited cleanly and unlinked socket on app shutdown")
+        assert not api_json.exists(), f"stale api.json left behind after abrupt app exit: {api_json}"
+        print("[ok] UDS daemon exited cleanly and unlinked socket + api.json on SIGTERM")
 
 
 def verify_cli_install(app: Path) -> None:

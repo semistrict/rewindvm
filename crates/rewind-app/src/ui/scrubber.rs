@@ -430,9 +430,9 @@ pub struct Scrubber {
     pub(super) shortcuts_focus: FocusHandle,
     /// Supervised local gRPC Unix domain socket daemon (desktop builds).
     pub(super) api_daemon: Option<Arc<crate::api_daemon::ApiDaemon>>,
-    /// Whether the API / CLI / SDK info dialog is open, and its focus handle.
+    /// Whether the API / CLI / SDK info dialog is open, and its keyboard focus handles.
     pub(super) api_dialog_open: bool,
-    pub(super) api_dialog_focus: FocusHandle,
+    pub(super) api_dialog_focus: crate::ui::api_dialog::ApiDialogFocus,
     /// Selected destination directory for installing the `rewind` CLI symlink.
     pub(super) cli_install_dir: PathBuf,
     /// True while a CLI install/uninstall action is running on a worker thread.
@@ -653,7 +653,7 @@ impl Scrubber {
             shortcuts_focus: cx.focus_handle(),
             api_daemon: launch.api_daemon,
             api_dialog_open: false,
-            api_dialog_focus: cx.focus_handle(),
+            api_dialog_focus: crate::ui::api_dialog::ApiDialogFocus::new(cx),
             cli_install_dir,
             cli_installing: false,
             titlebar_armed: false,

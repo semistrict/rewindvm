@@ -5,8 +5,8 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AccessibleAction, ClipboardItem, Context, Div, FontWeight, MouseButton, Role, SharedString,
-    Window, div, prelude::*, px, rgb, rgba,
+    AccessibleAction, ClipboardItem, Context, Div, FocusHandle, FontWeight, MouseButton, Role,
+    SharedString, Window, div, prelude::*, px, rgb, rgba,
 };
 
 use crate::api_daemon::{ApiStatus, SOCKET_ENV};
@@ -14,11 +14,47 @@ use crate::cli_install::{self, InstallPreset, InstallState};
 use crate::theme::{self, size};
 use crate::ui::scrubber::{NoticeTone, Scrubber};
 use crate::ui::widgets::{Availability, ButtonStyle, PillTone, button, pill, tooltip};
-use crate::ui::{API_CONTEXT, CloseDialog};
+use crate::ui::{API_CONTEXT, ApiActivate, ApiFocusNext, ApiFocusPrev, CloseDialog};
 
 const DIALOG_WIDTH: f32 = 660.0;
 const DIALOG_PAD: f32 = 24.0;
 const BACKDROP_A: u32 = 0x0b0d_11cc;
+
+/// Focus handles for keyboard navigation (`Tab` / `Shift+Tab` / `Enter` /
+/// `Space` / `Escape`) inside the API & CLI installer modal.
+pub(super) struct ApiDialogFocus {
+    pub backdrop: FocusHandle,
+    pub preset_user: FocusHandle,
+    pub preset_sys: FocusHandle,
+    pub choose_dir: FocusHandle,
+    pub uninstall: FocusHandle,
+    pub install: FocusHandle,
+    pub copy_socket: FocusHandle,
+    pub copy_py_wheel: FocusHandle,
+    pub copy_py_sdk: FocusHandle,
+    pub copy_sdk_dir: FocusHandle,
+    pub copy_proto: FocusHandle,
+    pub done: FocusHandle,
+}
+
+impl ApiDialogFocus {
+    pub(super) fn new<V>(cx: &mut Context<V>) -> Self {
+        Self {
+            backdrop: cx.focus_handle(),
+            preset_user: cx.focus_handle(),
+            preset_sys: cx.focus_handle(),
+            choose_dir: cx.focus_handle(),
+            uninstall: cx.focus_handle(),
+            install: cx.focus_handle(),
+            copy_socket: cx.focus_handle(),
+            copy_py_wheel: cx.focus_handle(),
+            copy_py_sdk: cx.focus_handle(),
+            copy_sdk_dir: cx.focus_handle(),
+            copy_proto: cx.focus_handle(),
+            done: cx.focus_handle(),
+        }
+    }
+}
 
 /// Builds a GPUI `on_a11y_action(AccessibleAction::Click, ...)` callback that
 /// updates `Scrubber` directly without synthesizing mouse events.
@@ -35,7 +71,7 @@ fn a11y_click(
 impl Scrubber {
     pub(super) fn open_api_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.api_dialog_open = true;
-        window.focus(&self.api_dialog_focus, cx);
+        window.focus(&self.api_dialog_focus.preset_user, cx);
         cx.notify();
     }
 
@@ -119,7 +155,7 @@ impl Scrubber {
         .detach();
     }
 
-    fn run_uninstall_cli(&mut self, cx: &mut Context<Self>) {
+    fn run_uninstall_cli(&mut self, bundled_cli: PathBuf, cx: &mut Context<Self>) {
         if self.cli_installing {
             return;
         }
@@ -130,7 +166,7 @@ impl Scrubber {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { cli_install::uninstall_cli(&dir) })
+                .spawn(async move { cli_install::uninstall_cli(&dir, &bundled_cli) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.cli_installing = false;
@@ -254,7 +290,11 @@ impl Scrubber {
         let endpoint_str = snap.endpoint();
         let cli_path = PathBuf::from(&snap.bundle.rewind_bin);
         let cli_str = snap.bundle.rewind_bin_display();
-        let env_export = format!("export {SOCKET_ENV}='{}'", socket_str);
+        let env_export = format!(
+            "export {SOCKET_ENV}={}",
+            cli_install::shell_quote(&socket_str)
+        );
+        let ephemeral_warning = cli_install::ephemeral_bundle_reason(&cli_path);
 
         let install_state = cli_install::inspect_install(&self.cli_install_dir, &cli_path);
         let (install_badge, install_badge_color, primary_label, can_uninstall) =
@@ -270,7 +310,10 @@ impl Scrubber {
                     true,
                 ),
                 InstallState::Installed {
-                    link_path, target, ..
+                    link_path,
+                    target,
+                    owned_by_rewind,
+                    ..
                 } => (
                     format!(
                         "{} points to {}",
@@ -279,7 +322,7 @@ impl Scrubber {
                     ),
                     theme::AMBER,
                     "Update symlink in PATH",
-                    true,
+                    *owned_by_rewind,
                 ),
                 InstallState::NotInstalled { link_path } => (
                     format!("Will symlink {}", link_path.display()),
@@ -301,12 +344,18 @@ impl Scrubber {
                            label: &'static str,
                            dest: PathBuf,
                            selected: bool,
+                           focus: &FocusHandle,
+                           tab_idx: isize,
                            cx: &mut Context<Self>| {
             let dest_a11y = dest.clone();
+            let dest_key = dest.clone();
             div()
                 .id(id)
                 .role(Role::Button)
                 .aria_label(format!("Install destination: {label}"))
+                .track_focus(focus)
+                .tab_stop(true)
+                .tab_index(tab_idx)
                 .px(px(8.0))
                 .py(px(3.0))
                 .rounded(px(size::RADIUS_BUTTON))
@@ -321,6 +370,7 @@ impl Scrubber {
                 } else {
                     theme::LINE_2
                 }))
+                .focus(|s| s.border_color(rgb(theme::AMBER_HI)))
                 .font_family(mono.clone())
                 .text_size(px(size::TEXT_SMALL))
                 .text_color(rgb(if selected {
@@ -330,6 +380,10 @@ impl Scrubber {
                 }))
                 .cursor_pointer()
                 .child(label)
+                .on_action(cx.listener(move |this, _: &ApiActivate, _, cx| {
+                    this.cli_install_dir = dest_key.clone();
+                    cx.notify();
+                }))
                 .on_a11y_action(
                     AccessibleAction::Click,
                     a11y_click(cx, move |this, _, cx| {
@@ -343,13 +397,21 @@ impl Scrubber {
                 }))
         };
 
-        let install_avail = if self.cli_installing || !Path::new(&cli_path).is_file() {
-            Availability::Disabled
-        } else {
+        let install_enabled = !self.cli_installing
+            && ephemeral_warning.is_none()
+            && Path::new(&cli_path).is_file();
+        let install_avail = if install_enabled {
             Availability::Enabled
+        } else {
+            Availability::Disabled
         };
         let cli_path_for_install = cli_path.clone();
         let cli_path_for_a11y = cli_path.clone();
+        let cli_path_for_key = cli_path.clone();
+        let cli_path_for_uninstall = cli_path.clone();
+        let cli_path_for_uninstall_a11y = cli_path.clone();
+        let cli_path_for_uninstall_key = cli_path.clone();
+
         let install_section = div()
             .flex()
             .flex_col()
@@ -380,6 +442,20 @@ impl Scrubber {
                             .child(install_badge),
                     ),
             )
+            .when_some(ephemeral_warning.clone(), |section, warning| {
+                section.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(size::RADIUS_BUTTON))
+                        .bg(rgb(theme::AMBER_CARD))
+                        .border_1()
+                        .border_color(rgb(theme::AMBER))
+                        .text_size(px(size::TEXT_SMALL))
+                        .text_color(rgb(theme::AMBER_PALE))
+                        .child(warning),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -390,6 +466,8 @@ impl Scrubber {
                         "~/.local/bin (no sudo)",
                         user_dir.clone(),
                         self.cli_install_dir == user_dir,
+                        &self.api_dialog_focus.preset_user,
+                        1,
                         cx,
                     ))
                     .child(preset_chip(
@@ -397,6 +475,8 @@ impl Scrubber {
                         "/usr/local/bin (system)",
                         sys_dir.clone(),
                         self.cli_install_dir == sys_dir,
+                        &self.api_dialog_focus.preset_sys,
+                        2,
                         cx,
                     ))
                     .child(
@@ -406,7 +486,14 @@ impl Scrubber {
                             Availability::Enabled,
                         )
                         .aria_label("Choose install folder")
+                        .track_focus(&self.api_dialog_focus.choose_dir)
+                        .tab_stop(true)
+                        .tab_index(3)
+                        .focus(|s| s.border_color(rgb(theme::AMBER_HI)))
                         .child("Choose folder\u{2026}")
+                        .on_action(cx.listener(|this, _: &ApiActivate, _, cx| {
+                            this.choose_cli_install_dir(cx)
+                        }))
                         .on_a11y_action(
                             AccessibleAction::Click,
                             a11y_click(cx, |this, _, cx| this.choose_cli_install_dir(cx)),
@@ -451,33 +538,59 @@ impl Scrubber {
                                         },
                                     )
                                     .aria_label("Uninstall rewind CLI")
+                                    .track_focus(&self.api_dialog_focus.uninstall)
+                                    .tab_stop(!self.cli_installing)
+                                    .tab_index(4)
+                                    .focus(|s| s.border_color(rgb(theme::AMBER_HI)))
                                     .child("Uninstall")
+                                    .on_action(cx.listener(move |this, _: &ApiActivate, _, cx| {
+                                        this.run_uninstall_cli(
+                                            cli_path_for_uninstall_key.clone(),
+                                            cx,
+                                        )
+                                    }))
                                     .on_a11y_action(
                                         AccessibleAction::Click,
-                                        a11y_click(cx, |this, _, cx| this.run_uninstall_cli(cx)),
+                                        a11y_click(cx, move |this, _, cx| {
+                                            this.run_uninstall_cli(
+                                                cli_path_for_uninstall_a11y.clone(),
+                                                cx,
+                                            )
+                                        }),
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.run_uninstall_cli(cx)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.run_uninstall_cli(cli_path_for_uninstall.clone(), cx)
                                     })),
                                 )
                             })
                             .child(
                                 button("cli-install", ButtonStyle::Primary, install_avail)
                                     .aria_label(primary_label)
+                                    .track_focus(&self.api_dialog_focus.install)
+                                    .tab_stop(install_enabled)
+                                    .tab_index(5)
+                                    .focus(|s| s.border_color(rgb(theme::TEXT)))
                                     .child(if self.cli_installing {
                                         "Installing\u{2026}"
                                     } else {
                                         primary_label
                                     })
-                                    .on_a11y_action(
-                                        AccessibleAction::Click,
-                                        a11y_click(cx, move |this, _, cx| {
-                                            this.run_install_cli(cli_path_for_a11y.clone(), cx)
-                                        }),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.run_install_cli(cli_path_for_install.clone(), cx)
-                                    })),
+                                    .when(install_enabled, |btn| {
+                                        btn.on_action(cx.listener(
+                                            move |this, _: &ApiActivate, _, cx| {
+                                                this.run_install_cli(cli_path_for_key.clone(), cx)
+                                            },
+                                        ))
+                                        .on_a11y_action(
+                                            AccessibleAction::Click,
+                                            a11y_click(cx, move |this, _, cx| {
+                                                this.run_install_cli(cli_path_for_a11y.clone(), cx)
+                                            }),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.run_install_cli(cli_path_for_install.clone(), cx)
+                                        }))
+                                    }),
                             ),
                     ),
             );
@@ -487,7 +600,11 @@ impl Scrubber {
                         value: String,
                         copy_label: &'static str,
                         copy_value: String,
+                        focus: &FocusHandle,
+                        tab_idx: isize,
                         cx: &mut Context<Self>| {
+            let copy_a11y = copy_value.clone();
+            let copy_key = copy_value.clone();
             div()
                 .flex()
                 .flex_col()
@@ -522,7 +639,36 @@ impl Scrubber {
                         .child(
                             button(id, ButtonStyle::Neutral, Availability::Enabled)
                                 .aria_label(format!("{copy_label} ({caption})"))
+                                .track_focus(focus)
+                                .tab_stop(true)
+                                .tab_index(tab_idx)
+                                .focus(|s| s.border_color(rgb(theme::AMBER_HI)))
                                 .child(copy_label)
+                                .on_action(cx.listener(move |this, _: &ApiActivate, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_key.clone(),
+                                    ));
+                                    this.notify_user(
+                                        NoticeTone::Info,
+                                        format!("Copied {caption}"),
+                                        copy_key.clone(),
+                                        cx,
+                                    );
+                                }))
+                                .on_a11y_action(
+                                    AccessibleAction::Click,
+                                    a11y_click(cx, move |this, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_a11y.clone(),
+                                        ));
+                                        this.notify_user(
+                                            NoticeTone::Info,
+                                            format!("Copied {caption}"),
+                                            copy_a11y.clone(),
+                                            cx,
+                                        );
+                                    }),
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         copy_value.clone(),
@@ -568,14 +714,32 @@ impl Scrubber {
                 endpoint_str,
                 "Copy export",
                 env_export,
+                &self.api_dialog_focus.copy_socket,
+                6,
                 cx,
             ));
+
+        if let Some(wheel) = &snap.bundle.python_wheel {
+            let wheel_str = wheel.display().to_string();
+            let pip_cmd = format!("pip install {}", cli_install::shell_quote(&wheel_str));
+            body = body.child(copy_row(
+                "copy-py-wheel",
+                "Bundled Python SDK Wheel (pip / uv install)",
+                wheel_str,
+                "Copy pip",
+                pip_cmd,
+                &self.api_dialog_focus.copy_py_wheel,
+                7,
+                cx,
+            ));
+        }
 
         if let Some(py_sdk) = &snap.bundle.python_sdk_dir {
             let py_str = py_sdk.display().to_string();
             let py_cmd = format!(
-                "PYTHONPATH='{}' {SOCKET_ENV}='{}' python3",
-                py_str, socket_str
+                "PYTHONPATH={} {SOCKET_ENV}={} python3",
+                cli_install::shell_quote(&py_str),
+                cli_install::shell_quote(&socket_str)
             );
             body = body.child(copy_row(
                 "copy-py-sdk",
@@ -583,6 +747,8 @@ impl Scrubber {
                 py_str,
                 "Copy env",
                 py_cmd,
+                &self.api_dialog_focus.copy_py_sdk,
+                8,
                 cx,
             ));
         }
@@ -595,6 +761,8 @@ impl Scrubber {
                 sdk_str.clone(),
                 "Copy path",
                 sdk_str,
+                &self.api_dialog_focus.copy_sdk_dir,
+                9,
                 cx,
             ));
         }
@@ -607,6 +775,8 @@ impl Scrubber {
                 proto_str.clone(),
                 "Copy path",
                 proto_str,
+                &self.api_dialog_focus.copy_proto,
+                10,
                 cx,
             ));
         }
@@ -628,7 +798,14 @@ impl Scrubber {
                 div().flex().justify_end().child(
                     button("api-dialog-close", ButtonStyle::Primary, Availability::Enabled)
                         .aria_label("Done")
+                        .track_focus(&self.api_dialog_focus.done)
+                        .tab_stop(true)
+                        .tab_index(11)
+                        .focus(|s| s.border_color(rgb(theme::TEXT)))
                         .child("Done")
+                        .on_action(cx.listener(|this, _: &ApiActivate, window, cx| {
+                            this.close_api_dialog(window, cx)
+                        }))
                         .on_a11y_action(
                             AccessibleAction::Click,
                             a11y_click(cx, |this, window, cx| this.close_api_dialog(window, cx)),
@@ -644,10 +821,17 @@ impl Scrubber {
                 div()
                     .id("api-dialog-backdrop")
                     .occlude()
-                    .track_focus(&self.api_dialog_focus)
+                    .tab_group()
+                    .track_focus(&self.api_dialog_focus.backdrop)
                     .key_context(API_CONTEXT)
                     .on_action(cx.listener(|this, _: &CloseDialog, window, cx| {
                         this.close_api_dialog(window, cx)
+                    }))
+                    .on_action(cx.listener(|_, _: &ApiFocusNext, window, cx| {
+                        window.focus_next(cx);
+                    }))
+                    .on_action(cx.listener(|_, _: &ApiFocusPrev, window, cx| {
+                        window.focus_prev(cx);
                     }))
                     .on_mouse_down(
                         MouseButton::Left,

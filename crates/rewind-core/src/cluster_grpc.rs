@@ -26,7 +26,7 @@ use rewind_vmm::net::{ClogMode, HidEvent, LinkOverride, NetEvent};
 use rewind_vmm::{ClockSource, CpuModel};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc as tokio_mpsc, oneshot};
+use tokio::sync::{mpsc as tokio_mpsc, oneshot, watch};
 use tokio_stream::Stream;
 use tokio_stream::wrappers::{TcpListenerStream, UnixListenerStream};
 use tonic::transport::Server;
@@ -71,6 +71,9 @@ pub struct ServeDefaults {
     pub cpu: CpuModel,
     pub clock: ClockSource,
     pub workdir: PathBuf,
+    /// Optional discovery JSON file (e.g. `<REWIND_HOME>/api.json`) to remove
+    /// on shutdown if its `"pid"` field still matches this server's PID.
+    pub discovery_file: Option<PathBuf>,
 }
 
 /// Bind target for `rewind cluster serve`.
@@ -98,17 +101,240 @@ pub fn serve_grpc(
     rt.block_on(serve_grpc_async(bind, defaults, exit_on_stdin_eof))
 }
 
+/// Owns a bound Unix domain socket, its sibling `.lock` file, and its `(dev, ino)`
+/// identity so cleanup only ever unlinks the exact socket created by this server.
+#[derive(Debug)]
+struct OwnedUnixSocket {
+    path: PathBuf,
+    discovery_file: Option<PathBuf>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    _lock: std::fs::File,
+}
+
+impl OwnedUnixSocket {
+    fn bind(path: PathBuf, discovery_file: Option<PathBuf>) -> Result<(tokio::net::UnixListener, Self)> {
+        let parent_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        if let Some(parent) = &parent_dir {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating socket directory {}", parent.display()))?;
+        }
+
+        #[cfg(unix)]
+        {
+            use std::fs::OpenOptions;
+            use std::os::unix::fs::{
+                DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _,
+                PermissionsExt as _,
+            };
+
+            let file_name = path
+                .file_name()
+                .ok_or_else(|| anyhow::anyhow!("Unix socket path has no file name: {}", path.display()))?;
+            let mut lock_name = file_name.to_os_string();
+            lock_name.push(".lock");
+            let lock_path = match &parent_dir {
+                Some(p) => p.join(lock_name),
+                None => PathBuf::from(lock_name),
+            };
+            let lock_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&lock_path)
+                .with_context(|| format!("opening socket lockfile {}", lock_path.display()))?;
+            match lock_file.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    bail!(
+                        "gRPC Unix socket {} is already owned by another rewind server",
+                        path.display()
+                    );
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(e).with_context(|| {
+                        format!("locking socket lockfile {}", lock_path.display())
+                    });
+                }
+            }
+
+            // While holding the exclusive lock, inspect any existing entry.
+            // Never unlink a regular file, symlink, or a live socket.
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    if !meta.file_type().is_socket() {
+                        bail!(
+                            "refusing to overwrite non-socket path {}",
+                            path.display()
+                        );
+                    }
+                    if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+                        bail!(
+                            "gRPC Unix socket {} is already accepting connections",
+                            path.display()
+                        );
+                    }
+                    std::fs::remove_file(&path).with_context(|| {
+                        format!("removing stale Unix socket {}", path.display())
+                    })?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("inspecting socket path {}", path.display()));
+                }
+            }
+
+            // Bind inside a private 0700 staging directory, set mode 0600 before
+            // exposing the socket, then atomically rename it into `path`. This
+            // guarantees private permissions from the outset with zero unsafe code
+            // and no permissive window even in shared directories.
+            //
+            // Unix `sockaddr_un.sun_path` is limited to 104 bytes on macOS (108 on
+            // Linux), so prefer a staging dir beside `path` when it fits, falling
+            // back to a short `/tmp` staging dir (same APFS volume on macOS).
+            const MAX_STAGE_SOCK_LEN: usize = 96;
+            static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let stage_name = format!(".r{:x}-{seq}", std::process::id());
+            let sibling_stage = match &parent_dir {
+                Some(p) => p.join(&stage_name),
+                None => PathBuf::from(&stage_name),
+            };
+            let stage_dir = if sibling_stage.join("s").as_os_str().len() <= MAX_STAGE_SOCK_LEN {
+                sibling_stage
+            } else {
+                PathBuf::from("/tmp").join(&stage_name)
+            };
+
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&stage_dir)
+                .with_context(|| {
+                    format!("creating private socket staging dir {}", stage_dir.display())
+                })?;
+
+            let staged_sock = stage_dir.join("s");
+            let bind_res = (|| -> Result<tokio::net::UnixListener> {
+                let listener = tokio::net::UnixListener::bind(&staged_sock).with_context(|| {
+                    format!("binding gRPC Unix socket at {}", staged_sock.display())
+                })?;
+                std::fs::set_permissions(&staged_sock, std::fs::Permissions::from_mode(0o600))
+                    .with_context(|| {
+                        format!("setting 0600 permissions on {}", staged_sock.display())
+                    })?;
+                match std::fs::rename(&staged_sock, &path) {
+                    Ok(()) => Ok(listener),
+                    Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                        // Cross-device rename (e.g. `/tmp` tmpfs -> ext4) on a long path:
+                        // drop the staged listener, bind directly, and enforce 0600.
+                        drop(listener);
+                        let _ = std::fs::remove_file(&staged_sock);
+                        let direct = tokio::net::UnixListener::bind(&path).with_context(|| {
+                            format!("binding gRPC Unix socket at {}", path.display())
+                        })?;
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                            .with_context(|| {
+                                format!("setting 0600 permissions on {}", path.display())
+                            })?;
+                        Ok(direct)
+                    }
+                    Err(e) => Err(e).with_context(|| {
+                        format!(
+                            "publishing gRPC Unix socket {} -> {}",
+                            staged_sock.display(),
+                            path.display()
+                        )
+                    }),
+                }
+            })();
+
+            let _ = std::fs::remove_file(&staged_sock);
+            let _ = std::fs::remove_dir(&stage_dir);
+            let listener = bind_res?;
+
+            let meta = std::fs::symlink_metadata(&path)
+                .with_context(|| format!("reading metadata of bound socket {}", path.display()))?;
+            let owned = Self {
+                path,
+                discovery_file,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                _lock: lock_file,
+            };
+            Ok((listener, owned))
+        }
+
+        #[cfg(not(unix))]
+        {
+            let listener = tokio::net::UnixListener::bind(&path)
+                .with_context(|| format!("binding gRPC Unix socket at {}", path.display()))?;
+            let owned = Self {
+                path,
+                discovery_file,
+            };
+            Ok((listener, owned))
+        }
+    }
+}
+
+impl Drop for OwnedUnixSocket {
+    fn drop(&mut self) {
+        if let Some(disc) = &self.discovery_file {
+            remove_owned_discovery_file(disc, std::process::id());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+            if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+                && meta.file_type().is_socket()
+                && meta.dev() == self.dev
+                && meta.ino() == self.ino
+            {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Removes `path` only if it is a JSON discovery record owned by `owner_pid`.
+fn remove_owned_discovery_file(path: &Path, owner_pid: u32) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    if val.get("pid").and_then(Value::as_u64) == Some(u64::from(owner_pid)) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 async fn serve_grpc_async(
     bind: GrpcBind,
     defaults: ServeDefaults,
     exit_on_stdin_eof: bool,
 ) -> Result<()> {
-    let shutdown = Arc::new(Notify::new());
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let shutdown_tx = Arc::new(shutdown_tx);
     let (worker_tx, worker_handle) = spawn_session_worker(defaults.clone());
     let inspections = Arc::new(InspectionRegistry::new());
+    let discovery_file = defaults.discovery_file.clone();
 
     if exit_on_stdin_eof {
-        let notify = Arc::clone(&shutdown);
+        let tx = Arc::clone(&shutdown_tx);
         std::thread::Builder::new()
             .name("rewind-grpc-stdin".into())
             .spawn(move || {
@@ -117,7 +343,7 @@ async fn serve_grpc_async(
                 loop {
                     match std::io::Read::read(&mut stdin, &mut buf) {
                         Ok(0) | Err(_) => {
-                            notify.notify_waiters();
+                            let _ = tx.send(true);
                             break;
                         }
                         Ok(_) => {}
@@ -131,76 +357,81 @@ async fn serve_grpc_async(
         defaults,
         worker_tx: worker_tx.clone(),
         inspections: Arc::clone(&inspections),
-        shutdown: Arc::clone(&shutdown),
+        shutdown: Arc::clone(&shutdown_tx),
     };
     let server = ClusterServiceServer::new(svc)
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
     let shutdown_fut = {
-        let notify = Arc::clone(&shutdown);
+        let mut rx = shutdown_rx.clone();
         async move {
-            notify.notified().await;
+            let _ = rx.wait_for(|&v| v).await;
             // Allow the Shutdown RPC response frame to flush cleanly.
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     };
 
-    let serve_result = match bind {
-        GrpcBind::Unix(path) => {
-            if path.exists() {
-                let _ = std::fs::remove_file(&path);
-            }
-            if let Some(parent) = path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-            let listener = tokio::net::UnixListener::bind(&path)
-                .with_context(|| format!("binding gRPC Unix socket at {}", path.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-            }
-            let path_str = path.display().to_string();
-            let ready = json!({
-                "transport": "unix",
-                "endpoint": format!("unix://{path_str}"),
-                "socket": path_str,
-            });
-            println!("{ready}");
-            let _ = std::io::stdout().flush();
+    let serve_result = if *shutdown_rx.borrow() {
+        Ok(())
+    } else {
+        match bind {
+            GrpcBind::Unix(path) => {
+                let (listener, _owned_socket) = OwnedUnixSocket::bind(path.clone(), discovery_file)?;
+                if *shutdown_rx.borrow() {
+                    Ok(())
+                } else {
+                    let path_str = path.display().to_string();
+                    let ready = json!({
+                        "transport": "unix",
+                        "endpoint": format!("unix://{path_str}"),
+                        "socket": path_str,
+                    });
+                    println!("{ready}");
+                    let _ = std::io::stdout().flush();
 
-            let res = Server::builder()
-                .add_service(server)
-                .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown_fut)
-                .await
-                .context("gRPC Unix socket server failed");
-            let _ = std::fs::remove_file(&path);
-            res
-        }
-        GrpcBind::Tcp(addr) => {
-            let listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .with_context(|| format!("binding gRPC TCP listener on {addr}"))?;
-            let actual = listener.local_addr()?;
-            let endpoint = actual.to_string();
-            let ready = json!({
-                "transport": "tcp",
-                "endpoint": endpoint,
-                "listen": endpoint,
-            });
-            println!("{ready}");
-            let _ = std::io::stdout().flush();
+                    Server::builder()
+                        .add_service(server)
+                        .serve_with_incoming_shutdown(
+                            UnixListenerStream::new(listener),
+                            shutdown_fut,
+                        )
+                        .await
+                        .context("gRPC Unix socket server failed")
+                }
+            }
+            GrpcBind::Tcp(addr) => {
+                let listener = tokio::net::TcpListener::bind(addr)
+                    .await
+                    .with_context(|| format!("binding gRPC TCP listener on {addr}"))?;
+                if *shutdown_rx.borrow() {
+                    Ok(())
+                } else {
+                    let actual = listener.local_addr()?;
+                    let endpoint = actual.to_string();
+                    let ready = json!({
+                        "transport": "tcp",
+                        "endpoint": endpoint,
+                        "listen": endpoint,
+                    });
+                    println!("{ready}");
+                    let _ = std::io::stdout().flush();
 
-            Server::builder()
-                .add_service(server)
-                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown_fut)
-                .await
-                .context("gRPC TCP server failed")
+                    Server::builder()
+                        .add_service(server)
+                        .serve_with_incoming_shutdown(
+                            TcpListenerStream::new(listener),
+                            shutdown_fut,
+                        )
+                        .await
+                        .context("gRPC TCP server failed")
+                }
+            }
         }
     };
+
+    // Ensure `shutdown_rx` stays live until after serve finishes.
+    let _ = &mut shutdown_rx;
 
     // Cleanly tear down all inspection forks and the session worker thread.
     inspections.stop_all();
@@ -667,7 +898,11 @@ fn handle_worker_op(
                 parent: None,
             };
 
-            *session = None;
+            if session.is_some() {
+                bail!(
+                    "a cluster session is already active on this server; call Finish before starting another cluster, or connect to a dedicated server"
+                );
+            }
             *last_finished_dir = None;
             let s = ClusterSession::start(
                 defaults.home.clone(),
@@ -681,6 +916,11 @@ fn handle_worker_op(
             Ok(WorkerResp::Json(serde_json::to_string(&status)?))
         }
         WorkerOp::StartFromSnapshot(p) => {
+            if session.is_some() {
+                bail!(
+                    "a cluster session is already active on this server; call Finish before starting another cluster, or connect to a dedicated server"
+                );
+            }
             let resolved = resolve_path(PathBuf::from(p.path), defaults);
             let take_kf = env_bool("REWIND_KEYFRAMES")
                 .or(p.keyframes)
@@ -690,7 +930,6 @@ fn handle_worker_op(
             } else {
                 Keyframes::Skip
             };
-            *session = None;
             *last_finished_dir = None;
             let s = ClusterSession::start_from_snapshot(
                 defaults.home.clone(),
@@ -1668,7 +1907,7 @@ struct ClusterGrpcService {
     defaults: ServeDefaults,
     worker_tx: std_mpsc::Sender<WorkerTask>,
     inspections: Arc<InspectionRegistry>,
-    shutdown: Arc<Notify>,
+    shutdown: Arc<watch::Sender<bool>>,
 }
 
 impl ClusterGrpcService {
@@ -1723,7 +1962,7 @@ impl ClusterService for ClusterGrpcService {
     ) -> std::result::Result<Response<ShutdownResponse>, Status> {
         let _ = self.call_worker(WorkerOp::Shutdown).await;
         self.inspections.stop_all();
-        self.shutdown.notify_waiters();
+        let _ = self.shutdown.send(true);
         Ok(Response::new(ShutdownResponse { ok: true }))
     }
 
@@ -2559,4 +2798,57 @@ fn processes_json(trace: &rewind_trace::Trace, step: Option<u64>, all: bool) -> 
         })
         .collect();
     json!({ "step": at, "processes": processes })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[tokio::test]
+    async fn owned_unix_socket_enforces_mode_lock_and_preserves_regular_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind-grpc-sock-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Regular files must never be unlinked.
+        let regular = dir.join("important.txt");
+        std::fs::write(&regular, "keep me").unwrap();
+        let err = OwnedUnixSocket::bind(regular.clone(), None).unwrap_err();
+        assert!(
+            err.to_string().contains("non-socket"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&regular).unwrap(), "keep me");
+
+        // Binding sets mode 0600, prevents a concurrent second bind, and removes
+        // owned discovery file on drop.
+        let sock = dir.join("rewind.sock");
+        let disc = dir.join("api.json");
+        std::fs::write(&disc, format!(r#"{{"pid": {}}}"#, std::process::id())).unwrap();
+        {
+            let (_listener, _owned) = OwnedUnixSocket::bind(sock.clone(), Some(disc.clone())).unwrap();
+            let mode = std::fs::symlink_metadata(&sock).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            // Second concurrent bind must fail without unlinking the first socket.
+            let second = OwnedUnixSocket::bind(sock.clone(), None);
+            assert!(second.is_err());
+            assert!(sock.exists());
+        }
+        assert!(!sock.exists(), "socket should be unlinked on drop");
+        assert!(!disc.exists(), "owned api.json should be unlinked on drop");
+
+        // Unrelated discovery file (different PID) must not be removed on drop.
+        std::fs::write(&disc, r#"{"pid": 99999999}"#).unwrap();
+        {
+            let (_listener, _owned) = OwnedUnixSocket::bind(sock.clone(), Some(disc.clone())).unwrap();
+        }
+        assert!(disc.exists(), "foreign api.json must be preserved");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

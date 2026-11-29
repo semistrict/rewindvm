@@ -136,7 +136,13 @@ impl Render for Scrubber {
             .on_action(cx.listener(|this, _: &CopySelection, _, cx| {
                 this.copy_selection(cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)));
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
+            .on_action(cx.listener(|this, _: &rewind_text_input::Copy, _, cx| {
+                this.copy_selection(cx);
+            }))
+            .on_action(cx.listener(|this, _: &rewind_text_input::SelectAll, _, cx| {
+                this.select_all(cx);
+            }));
 
         // A run on screen, or the empty state asking for one.
         let body: AnyElement = if self.session.is_some() {

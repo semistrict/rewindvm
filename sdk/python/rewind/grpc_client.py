@@ -85,27 +85,64 @@ def _unix_socket_live(path: Path) -> bool:
         sock.close()
 
 
-def default_app_socket() -> Optional[str]:
-    """Returns the live Unix domain socket exposed by a running ``Rewind.app``
-    (or ``REWIND_CLUSTER_SOCK``), or ``None`` if no live socket is found."""
-    env_sock = os.environ.get("REWIND_CLUSTER_SOCK")
-    if env_sock:
-        return env_sock
+async def _unix_socket_live_async(path: Path) -> bool:
+    if not path.exists():
+        return False
+    try:
+        _reader, writer = await asyncio.wait_for(
+            asyncio.open_unix_connection(str(path)), timeout=0.25
+        )
+    except (OSError, asyncio.TimeoutError):
+        return False
+    writer.close()
+    try:
+        await writer.wait_closed()
+    except OSError:
+        pass
+    return True
 
+
+def _candidate_app_sockets() -> list[Path]:
+    candidates: list[Path] = []
     home = _rewind_home()
     api_json = home / "api.json"
     if api_json.is_file():
         try:
             data = json.loads(api_json.read_text(encoding="utf-8"))
             sock_str = data.get("socket")
-            if sock_str and _unix_socket_live(Path(sock_str)):
-                return str(sock_str)
+            if sock_str:
+                candidates.append(Path(sock_str))
         except (OSError, ValueError):
             pass
-
     default_sock = home / "rewind.sock"
-    if _unix_socket_live(default_sock):
-        return str(default_sock)
+    if default_sock not in candidates:
+        candidates.append(default_sock)
+    return candidates
+
+
+def default_app_socket() -> Optional[str]:
+    """Returns the live Unix domain socket exposed by a running ``Rewind VM.app``
+    (or ``REWIND_CLUSTER_SOCK``), or ``None`` if no live socket is found."""
+    env_sock = os.environ.get("REWIND_CLUSTER_SOCK")
+    if env_sock:
+        return env_sock
+
+    for candidate in _candidate_app_sockets():
+        if _unix_socket_live(candidate):
+            return str(candidate)
+    return None
+
+
+async def discover_app_socket() -> Optional[str]:
+    """Async equivalent of :func:`default_app_socket` that probes Unix sockets
+    without blocking the running asyncio event loop."""
+    env_sock = os.environ.get("REWIND_CLUSTER_SOCK")
+    if env_sock:
+        return env_sock
+
+    for candidate in _candidate_app_sockets():
+        if await _unix_socket_live_async(candidate):
+            return str(candidate)
     return None
 
 
@@ -348,10 +385,15 @@ class AsyncGrpcClient:
         socket_path: Optional[str] = None,
         clock: Optional[str] = None,
         cpu: Optional[str] = None,
+        strict_server_options: bool = False,
     ) -> None:
         self._rewind_bin = rewind_bin
+        self._auto_socket = False
         if target:
             self._target: Optional[str] = target
+        elif socket_path == "auto":
+            self._target = None
+            self._auto_socket = True
         elif socket_path:
             self._target = (
                 socket_path
@@ -360,6 +402,11 @@ class AsyncGrpcClient:
             )
         else:
             self._target = None
+        if self._target is not None and strict_server_options and (clock or cpu):
+            raise ValueError(
+                "clock and cpu cannot be configured when connecting to an "
+                "existing gRPC server via target or socket_path"
+            )
         self._clock = clock
         self._cpu = cpu
         self._proc: Optional[asyncio.subprocess.Process] = None
@@ -367,6 +414,11 @@ class AsyncGrpcClient:
         self._stub: Optional[cluster_grpc.ClusterServiceStub] = None
         self._connect_lock: Optional[asyncio.Lock] = None
         self.endpoint: Optional[str] = self._target
+
+    @property
+    def is_local_target(self) -> bool:
+        """True when this client talks to a local server (spawned or Unix socket)."""
+        return self._target is None or self._target.startswith("unix:")
 
     @property
     def connected(self) -> bool:
@@ -381,6 +433,14 @@ class AsyncGrpcClient:
             if self._stub is not None:
                 return self._stub
             endpoint = self._target
+            if endpoint is None and self._auto_socket and not self._clock and not self._cpu:
+                discovered = await discover_app_socket()
+                if discovered:
+                    endpoint = (
+                        discovered
+                        if discovered.startswith("unix:")
+                        else f"unix://{os.path.abspath(discovered)}"
+                    )
             if endpoint is None:
                 cmd = [
                     self._rewind_bin,

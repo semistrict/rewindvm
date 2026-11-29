@@ -201,7 +201,11 @@ fn main() -> ExitCode {
                         out.target.display()
                     );
                     if let Some(rc) = out.updated_rc {
-                        println!("rewind-app: added {} to PATH in {}", dest.display(), rc.display());
+                        println!(
+                            "rewind-app: added {} to PATH in {}",
+                            out.dir.display(),
+                            rc.display()
+                        );
                     }
                     ExitCode::SUCCESS
                 }
@@ -213,12 +217,11 @@ fn main() -> ExitCode {
         }
         Ok(Parsed::UninstallCli(dir)) => {
             let bundle = BundleInfo::discover();
+            let bundled_cli = std::path::Path::new(&bundle.rewind_bin);
             let dest = dir
-                .or_else(|| {
-                    cli_install::find_existing_install_dir(std::path::Path::new(&bundle.rewind_bin))
-                })
+                .or_else(|| cli_install::find_existing_install_dir(bundled_cli))
                 .unwrap_or_else(cli_install::default_user_bin_dir);
-            return match cli_install::uninstall_cli(&dest) {
+            return match cli_install::uninstall_cli(&dest, bundled_cli) {
                 Ok(out) => {
                     if let Some(link) = out.removed_link {
                         println!("rewind-app: removed {}", link.display());
