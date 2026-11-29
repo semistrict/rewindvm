@@ -125,8 +125,6 @@ struct OwnedUnixSocket {
     #[cfg(unix)]
     ino: u64,
     #[cfg(unix)]
-    safe_to_unlink: bool,
-    #[cfg(unix)]
     _lock: std::fs::File,
 }
 
@@ -235,10 +233,17 @@ impl OwnedUnixSocket {
             let parent_meta = std::fs::metadata(parent_path).with_context(|| {
                 format!("inspecting socket parent directory {}", parent_path.display())
             })?;
-            // Only perform destructive pathname unlink when the parent directory
-            // is not group- or world-writable (e.g. a 0700 ephemeral/home dir).
-            let safe_to_unlink =
-                ephemeral_dir.is_some() || (parent_meta.mode() & 0o022 == 0);
+            // Reject explicit sockets placed in group- or world-writable
+            // directories upfront so every published socket can be safely
+            // cleaned up on Drop and restarted cleanly without stale files.
+            if ephemeral_dir.is_none() && (parent_meta.mode() & 0o022 != 0) {
+                bail!(
+                    "refusing to bind gRPC Unix socket {} in group- or world-writable directory {} (mode {:o}); use a private 0700 subdirectory instead",
+                    path.display(),
+                    parent_path.display(),
+                    parent_meta.mode() & 0o7777
+                );
+            }
 
             let file_name = path
                 .file_name()
@@ -291,13 +296,6 @@ impl OwnedUnixSocket {
                             );
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                            if !safe_to_unlink {
-                                bail!(
-                                    "refusing to remove stale Unix socket {} in shared writable directory {}",
-                                    path.display(),
-                                    parent_path.display()
-                                );
-                            }
                             std::fs::remove_file(&path).with_context(|| {
                                 format!("removing stale Unix socket {}", path.display())
                             })?;
@@ -403,7 +401,6 @@ impl OwnedUnixSocket {
                 lock_path,
                 dev,
                 ino,
-                safe_to_unlink,
                 _lock: lock_file,
             };
             Ok((listener, owned))
@@ -427,8 +424,7 @@ impl Drop for OwnedUnixSocket {
         #[cfg(unix)]
         {
             use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
-            if self.safe_to_unlink
-                && let Ok(meta) = std::fs::symlink_metadata(&self.path)
+            if let Ok(meta) = std::fs::symlink_metadata(&self.path)
                 && meta.file_type().is_socket()
                 && meta.dev() == self.dev
                 && meta.ino() == self.ino
@@ -3017,6 +3013,19 @@ mod tests {
         let dir = PathBuf::from(format!("/tmp/rwd-sock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Group- or world-writable directories must be rejected BEFORE binding.
+        let shared_dir = dir.join("shared");
+        std::fs::create_dir(&shared_dir).unwrap();
+        std::fs::set_permissions(&shared_dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let shared_sock = shared_dir.join("rewind.sock");
+        let err = OwnedUnixSocket::bind(shared_sock.clone(), None).unwrap_err();
+        assert!(
+            err.to_string().contains("group- or world-writable"),
+            "expected shared-dir rejection, got: {err:#}"
+        );
+        assert!(!shared_sock.exists(), "rejected bind must not publish socket");
 
         // Regular files must never be unlinked.
         let regular = dir.join("important.txt");

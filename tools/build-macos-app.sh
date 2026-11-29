@@ -287,9 +287,11 @@ cargo_configured_target() {
 }
 
 resolve_prebuilt_bin() {
-    local manifest="$1" target_dir="$2" bin="$3"
+    local target_dir="$1" bin="$2"
     local configured_target
-    configured_target="$(cargo_configured_target "$(dirname "$manifest")")"
+    # Discover Cargo [build].target from the caller's working directory ($PWD),
+    # matching how `cargo build --manifest-path` resolves Cargo config.
+    configured_target="$(cargo_configured_target "$PWD")"
     if [[ -n "$configured_target" ]]; then
         printf '%s\n' "$target_dir/$configured_target/release/$bin"
         return 0
@@ -331,8 +333,8 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
 else
     REWIND_TARGET_DIR="$(cargo_target_dir "$ROOT/Cargo.toml")"
     APP_TARGET_DIR="$(cargo_target_dir "$ROOT/crates/rewind-app/Cargo.toml")"
-    REWIND_BIN="$(resolve_prebuilt_bin "$ROOT/Cargo.toml" "$REWIND_TARGET_DIR" rewind)"
-    APP_BIN="$(resolve_prebuilt_bin "$ROOT/crates/rewind-app/Cargo.toml" "$APP_TARGET_DIR" rewind-app)"
+    REWIND_BIN="$(resolve_prebuilt_bin "$REWIND_TARGET_DIR" rewind)"
+    APP_BIN="$(resolve_prebuilt_bin "$APP_TARGET_DIR" rewind-app)"
 fi
 
 if [[ -z "$REWIND_BIN" || ! -x "$REWIND_BIN" ]]; then
