@@ -3134,6 +3134,11 @@ impl LiveNode {
                 for e in &mut cov.events {
                     e.time_ns = self.local_to_cluster_ns(e.time_ns);
                 }
+                for site in cov.sites.values_mut() {
+                    if site.kind & crate::coverage::KIND_MAX != 0 && site.state != 0 {
+                        site.calls = self.local_to_cluster_ns(site.calls);
+                    }
+                }
                 cov
             });
         Ok(match (now, &self.coverage_carry) {
