@@ -520,6 +520,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("f1", StartTour, Some(APP_KEYS)),
         KeyBinding::new("ctrl-o", OpenRun, Some(APP_KEYS)),
         KeyBinding::new("ctrl-q", Quit, Some(APP_KEYS)),
+        #[cfg(not(target_arch = "wasm32"))]
         KeyBinding::new("ctrl-shift-a", OpenApiDialog, Some(APP_KEYS)),
     ]);
 }

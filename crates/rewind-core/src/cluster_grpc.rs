@@ -125,6 +125,8 @@ struct OwnedUnixSocket {
     #[cfg(unix)]
     ino: u64,
     #[cfg(unix)]
+    safe_to_unlink: bool,
+    #[cfg(unix)]
     _lock: std::fs::File,
 }
 
@@ -204,7 +206,18 @@ impl OwnedUnixSocket {
             .map(Path::to_path_buf);
         if ephemeral_dir.is_none()
             && let Some(parent) = &parent_dir
+            && !parent.exists()
         {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .with_context(|| format!("creating socket directory {}", parent.display()))?;
+            }
+            #[cfg(not(unix))]
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating socket directory {}", parent.display()))?;
         }
@@ -217,6 +230,15 @@ impl OwnedUnixSocket {
                 DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _,
                 PermissionsExt as _,
             };
+
+            let parent_path = parent_dir.as_deref().unwrap_or(Path::new("."));
+            let parent_meta = std::fs::metadata(parent_path).with_context(|| {
+                format!("inspecting socket parent directory {}", parent_path.display())
+            })?;
+            // Only perform destructive pathname unlink when the parent directory
+            // is not group- or world-writable (e.g. a 0700 ephemeral/home dir).
+            let safe_to_unlink =
+                ephemeral_dir.is_some() || (parent_meta.mode() & 0o022 == 0);
 
             let file_name = path
                 .file_name()
@@ -251,8 +273,8 @@ impl OwnedUnixSocket {
             }
 
             // While holding the exclusive lock, inspect any existing entry.
-            // Never unlink a regular file, symlink, live socket, or socket whose
-            // connect probe failed ambiguously (e.g. PermissionDenied).
+            // Never unlink a regular file, symlink, live socket, socket in a
+            // shared writable directory, or socket whose probe failed ambiguously.
             match std::fs::symlink_metadata(&path) {
                 Ok(meta) => {
                     if !meta.file_type().is_socket() {
@@ -269,6 +291,13 @@ impl OwnedUnixSocket {
                             );
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                            if !safe_to_unlink {
+                                bail!(
+                                    "refusing to remove stale Unix socket {} in shared writable directory {}",
+                                    path.display(),
+                                    parent_path.display()
+                                );
+                            }
                             std::fs::remove_file(&path).with_context(|| {
                                 format!("removing stale Unix socket {}", path.display())
                             })?;
@@ -293,9 +322,7 @@ impl OwnedUnixSocket {
             // with `hard_link` (atomic EEXIST if an intervening file appeared).
             static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
             let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let parent_dev = std::fs::metadata(parent_dir.as_deref().unwrap_or(Path::new(".")))
-                .map(|m| m.dev())
-                .ok();
+            let parent_dev = Some(parent_meta.dev());
             let stage_candidates = [
                 parent_dir
                     .as_deref()
@@ -376,6 +403,7 @@ impl OwnedUnixSocket {
                 lock_path,
                 dev,
                 ino,
+                safe_to_unlink,
                 _lock: lock_file,
             };
             Ok((listener, owned))
@@ -399,7 +427,8 @@ impl Drop for OwnedUnixSocket {
         #[cfg(unix)]
         {
             use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
-            if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+            if self.safe_to_unlink
+                && let Ok(meta) = std::fs::symlink_metadata(&self.path)
                 && meta.file_type().is_socket()
                 && meta.dev() == self.dev
                 && meta.ino() == self.ino

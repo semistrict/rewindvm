@@ -214,16 +214,11 @@ def _prefix_cwd(path: str) -> str:
 
 def _resolve_local_cluster_selector(selector: str, is_local: bool) -> str:
     """Resolves filesystem-path cluster selectors against caller cwd for local
-    daemons while preserving symbolic run IDs and names (never letting an
-    unrelated local file/directory without `cluster.json` shadow a run name)."""
-    if not is_local or not selector:
+    daemons while preserving symbolic run IDs and names (including names
+    containing '/' such as 'nightly/network')."""
+    if not is_local or not selector or os.path.isabs(selector):
         return selector
-    if (
-        os.sep in selector
-        or (os.altsep and os.altsep in selector)
-        or selector in (".", "..")
-        or os.path.isfile(os.path.join(selector, "cluster.json"))
-    ):
+    if os.path.isfile(os.path.join(selector, "cluster.json")):
         return _prefix_cwd(selector)
     return selector
 
@@ -1751,7 +1746,11 @@ class Cluster:
             req.name = name
         if keyframes is not None:
             req.keyframes = bool(keyframes)
-        await c._grpc.invoke(lambda s: s.StartFromSnapshot(req))
+        try:
+            await c._grpc.invoke(lambda s: s.StartFromSnapshot(req))
+        except BaseException:
+            await c._grpc.close()
+            raise
         c._started = True
         c._finished = False
         c.result = None
@@ -1771,8 +1770,20 @@ class Cluster:
         clock: Optional[str] = None,
         cpu: Optional[str] = None,
         rewind_bin: Optional[str] = None,
+        target: Optional[str] = None,
     ) -> List[Tuple[T, R]]:
         workers = max_workers or min(len(items), os.cpu_count() or 1) or 1
+        effective_target = target or os.environ.get("REWIND_GRPC_TARGET")
+        if effective_target:
+            if workers > 1 and len(items) > 1:
+                raise ValueError(
+                    "Cluster.fan_out with max_workers > 1 cannot share a single "
+                    "remote gRPC server (REWIND_GRPC_TARGET); set max_workers=1 "
+                    "or unset REWIND_GRPC_TARGET to spawn parallel local servers"
+                )
+            use_dedicated = False
+        else:
+            use_dedicated = True
         sem = asyncio.Semaphore(workers)
 
         async def _run_one(item: T) -> Tuple[T, R]:
@@ -1785,7 +1796,8 @@ class Cluster:
                     clock=clock,
                     cpu=cpu,
                     rewind_bin=rewind_bin,
-                    dedicated=True,
+                    target=effective_target,
+                    dedicated=use_dedicated,
                 )
                 async with c:
                     return item, await worker_fn(c, item)

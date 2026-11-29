@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AccessibleAction, ClipboardItem, Context, Div, FocusHandle, FontWeight, MouseButton, Role,
-    SharedString, Window, div, prelude::*, px, rgb, rgba,
+    ScrollHandle, SharedString, Window, div, prelude::*, px, rgb, rgba,
 };
 
 use crate::api_daemon::{ApiStatus, SOCKET_ENV};
@@ -20,9 +20,10 @@ const DIALOG_WIDTH: f32 = 660.0;
 const DIALOG_PAD: f32 = 24.0;
 const BACKDROP_A: u32 = 0x0b0d_11cc;
 
-/// Focus handles for keyboard navigation (`Tab` / `Shift+Tab` / `Enter` /
-/// `Space` / `Escape`) inside the API & CLI installer modal.
+/// Focus handles and scroll handle for keyboard navigation (`Tab` /
+/// `Shift+Tab` / `Enter` / `Space` / `Escape`) inside the API & CLI modal.
 pub(super) struct ApiDialogFocus {
+    pub scroll: ScrollHandle,
     pub backdrop: FocusHandle,
     pub preset_sys: FocusHandle,
     pub preset_user: FocusHandle,
@@ -41,6 +42,7 @@ pub(super) struct ApiDialogFocus {
 impl ApiDialogFocus {
     pub(super) fn new<V>(cx: &mut Context<V>) -> Self {
         Self {
+            scroll: ScrollHandle::new(),
             backdrop: cx.focus_handle(),
             preset_sys: cx.focus_handle().tab_stop(true).tab_index(1),
             preset_user: cx.focus_handle().tab_stop(true).tab_index(2),
@@ -72,9 +74,63 @@ fn a11y_click(
 
 impl Scrubber {
     pub(super) fn open_api_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Only open when a desktop API daemon exists (avoids stranding focus on wasm).
+        if self.api_daemon.is_none() {
+            return;
+        }
         self.api_dialog_open = true;
+        self.api_dialog_focus.scroll.scroll_to_item(0);
         window.focus(&self.api_dialog_focus.preset_sys, cx);
         cx.notify();
+    }
+
+    fn reveal_focused_api_control(&self, window: &Window) {
+        let f = &self.api_dialog_focus;
+        if f.preset_sys.is_focused(window) || f.preset_user.is_focused(window) {
+            f.scroll.scroll_to_item(0);
+            return;
+        }
+        if f.choose_dir.is_focused(window)
+            || f.uninstall.is_focused(window)
+            || f.install.is_focused(window)
+            || f.copy_path_hint.is_focused(window)
+        {
+            f.scroll.scroll_to_item(1);
+            return;
+        }
+        if f.copy_socket.is_focused(window) {
+            f.scroll.scroll_to_item(2);
+            return;
+        }
+        let Some(daemon) = &self.api_daemon else {
+            return;
+        };
+        let bundle = daemon.snapshot().bundle;
+        let mut idx = 3usize;
+        if bundle.python_wheel.is_some() {
+            if f.copy_py_wheel.is_focused(window) {
+                f.scroll.scroll_to_item(idx);
+                return;
+            }
+            idx += 1;
+        }
+        if bundle.python_sdk_dir.is_some() {
+            if f.copy_py_sdk.is_focused(window) {
+                f.scroll.scroll_to_item(idx);
+                return;
+            }
+            idx += 1;
+        }
+        if bundle.sdk_dir.is_some() {
+            if f.copy_sdk_dir.is_focused(window) {
+                f.scroll.scroll_to_item(idx);
+                return;
+            }
+            idx += 1;
+        }
+        if bundle.proto_file.is_some() && f.copy_proto.is_focused(window) {
+            f.scroll.scroll_to_item(idx);
+        }
     }
 
     pub(super) fn close_api_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -805,6 +861,11 @@ impl Scrubber {
         };
 
         let mut body = div()
+            .id("api-dialog-body-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.api_dialog_focus.scroll)
             .flex()
             .flex_col()
             .gap(px(size::SECTION_GAP))
@@ -914,14 +975,7 @@ impl Scrubber {
             .border_color(rgb(theme::LINE_2))
             .shadow_lg()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .id("api-dialog-body-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(body),
-            )
+            .child(body)
             .child(
                 div().flex().flex_none().justify_end().child(
                     button("api-dialog-close", ButtonStyle::Primary, Availability::Enabled)
@@ -953,11 +1007,13 @@ impl Scrubber {
                     .on_action(cx.listener(|this, _: &CloseDialog, window, cx| {
                         this.close_api_dialog(window, cx)
                     }))
-                    .on_action(cx.listener(|_, _: &ApiFocusNext, window, cx| {
+                    .on_action(cx.listener(|this, _: &ApiFocusNext, window, cx| {
                         window.focus_next(cx);
+                        this.reveal_focused_api_control(window);
                     }))
-                    .on_action(cx.listener(|_, _: &ApiFocusPrev, window, cx| {
+                    .on_action(cx.listener(|this, _: &ApiFocusPrev, window, cx| {
                         window.focus_prev(cx);
+                        this.reveal_focused_api_control(window);
                     }))
                     .on_mouse_down(
                         MouseButton::Left,

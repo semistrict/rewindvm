@@ -21,7 +21,7 @@ use rewind_app::engine::CliEngine;
 use rewind_app::run::Session;
 use rewind_app::ui::{self, Launch, RightColumn};
 
-const USAGE: &str = "usage: rewind-app [<run>] [--compare <run>] [--step <n>] [--source] [--socket <path>] [--no-api]\n       rewind-app --install-cli [<dir>]\n       rewind-app --uninstall-cli [<dir>]\n       rewind-app --license <file | ->\n\na run is a run directory, a .rwd export, an https URL of one, or a bare trace file;\n--source opens the source panel at the step;\n--socket exposes the cluster gRPC API on a specific Unix domain socket;\n--no-api disables the embedded gRPC Unix domain socket server;\n--install-cli symlinks the bundled rewind CLI into <dir> (default /usr/local/bin);\n--uninstall-cli removes the rewind CLI symlink from <dir>;\n--license registers with the license block in a file, or - for standard input, and exits";
+const USAGE: &str = "usage: rewind-app [<run>] [--compare <run>] [--step <n>] [--source] [--socket <path>] [--no-api]\n       rewind-app --install-cli [<dir>]\n       rewind-app --uninstall-cli [<dir>]\n       rewind-app --license <file | ->\n\na run is a run directory, a .rwd export, an https URL of one, or a bare trace file;\n--source opens the source panel at the step;\n--socket exposes the cluster gRPC API on a specific Unix domain socket;\n--no-api disables the embedded gRPC Unix domain socket server;\n--install-cli symlinks the bundled rewind CLI into <dir> (default /usr/local/bin);\n--uninstall-cli removes the rewind CLI symlink from <dir> (default /usr/local/bin);\n--license registers with the license block in a file, or - for standard input, and exits";
 
 /// The --license value that means standard input.
 const STDIN: &str = "-";
@@ -251,9 +251,7 @@ fn main() -> ExitCode {
         Ok(Parsed::UninstallCli(dir)) => {
             let bundle = BundleInfo::discover();
             let bundled_cli = std::path::Path::new(&bundle.rewind_bin);
-            let dest = dir
-                .or_else(|| cli_install::find_existing_install_dir(bundled_cli))
-                .unwrap_or_else(|| cli_install::InstallPreset::SystemLocal.dir());
+            let dest = dir.unwrap_or_else(|| cli_install::InstallPreset::SystemLocal.dir());
             return match cli_install::uninstall_cli(&dest, bundled_cli) {
                 Ok(out) => {
                     if let Some(link) = out.removed_link {

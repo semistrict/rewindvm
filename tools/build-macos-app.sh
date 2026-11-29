@@ -105,7 +105,12 @@ verify_replaceable_bundle() {
         echo "error: refusing to overwrite non-directory output path: $target" >&2
         exit 2
     fi
-    if [[ -z "$(ls -A "$target" 2>/dev/null)" ]]; then
+    local entries
+    if ! entries="$(ls -A "$target")"; then
+        echo "error: refusing to overwrite unreadable directory: $target" >&2
+        exit 2
+    fi
+    if [[ -z "$entries" ]]; then
         return 0
     fi
     local plist="$target/Contents/Info.plist"
@@ -240,14 +245,66 @@ cargo_build_bin() {
         | python3 -c 'import json,sys; name=sys.argv[1]; out=[m["executable"] for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("target",{}).get("name")==name and m.get("executable")]; print(out[-1] if out else "")' "$bin"
 }
 
-resolve_prebuilt_bin() {
-    local target_dir="$1" bin="$2"
+extract_cargo_build_target() {
+    awk '/^[[:space:]]*\[build\][[:space:]]*(#.*)?$/ { in_build=1; next } /^[[:space:]]*\[/ { in_build=0 } in_build && /^[[:space:]]*target[[:space:]]*=/ { sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]*(#.*)?$/, ""); gsub(/^["\x27]|["\x27]$/, ""); if (length($0) > 0) { print; exit } }' "$1"
+}
+
+cargo_configured_target() {
+    local manifest_dir="$1"
     if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
-        printf '%s\n' "$target_dir/$CARGO_BUILD_TARGET/release/$bin"
-    elif [[ -x "$target_dir/release/$bin" ]]; then
-        printf '%s\n' "$target_dir/release/$bin"
-    elif [[ -x "$target_dir/aarch64-apple-darwin/release/$bin" ]]; then
-        printf '%s\n' "$target_dir/aarch64-apple-darwin/release/$bin"
+        printf '%s\n' "$CARGO_BUILD_TARGET"
+        return 0
+    fi
+    local dir="$manifest_dir"
+    local cfg found
+    while true; do
+        for cfg in "$dir/.cargo/config.toml" "$dir/.cargo/config"; do
+            if [[ -f "$cfg" ]]; then
+                found="$(extract_cargo_build_target "$cfg")"
+                if [[ -n "$found" ]]; then
+                    printf '%s\n' "$found"
+                    return 0
+                fi
+            fi
+        done
+        local parent
+        parent="$(dirname "$dir")"
+        if [[ "$parent" == "$dir" ]]; then
+            break
+        fi
+        dir="$parent"
+    done
+    local cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+    for cfg in "$cargo_home/config.toml" "$cargo_home/config"; do
+        if [[ -f "$cfg" ]]; then
+            found="$(extract_cargo_build_target "$cfg")"
+            if [[ -n "$found" ]]; then
+                printf '%s\n' "$found"
+                return 0
+            fi
+        fi
+    done
+}
+
+resolve_prebuilt_bin() {
+    local manifest="$1" target_dir="$2" bin="$3"
+    local configured_target
+    configured_target="$(cargo_configured_target "$(dirname "$manifest")")"
+    if [[ -n "$configured_target" ]]; then
+        printf '%s\n' "$target_dir/$configured_target/release/$bin"
+        return 0
+    fi
+    local candidates=()
+    [[ -x "$target_dir/release/$bin" ]] && candidates+=("$target_dir/release/$bin")
+    local triple_bin
+    for triple_bin in "$target_dir"/*/release/"$bin"; do
+        [[ -x "$triple_bin" ]] && candidates+=("$triple_bin")
+    done
+    if [[ "${#candidates[@]}" -gt 1 ]]; then
+        echo "error: ambiguous prebuilt '$bin' binaries (${candidates[*]}); set CARGO_BUILD_TARGET=<triple> or omit --skip-build" >&2
+        exit 1
+    elif [[ "${#candidates[@]}" -eq 1 ]]; then
+        printf '%s\n' "${candidates[0]}"
     else
         printf '%s\n' "$target_dir/release/$bin"
     fi
@@ -257,8 +314,8 @@ verify_arm64_binary() {
     local bin="$1"
     local archs
     archs="$(lipo -archs "$bin" 2>/dev/null || true)"
-    if [[ " $archs " != *" arm64 "* ]]; then
-        echo "error: expected arm64 Mach-O binary at $bin (found archs: '${archs:-unknown}')" >&2
+    if [[ "$archs" != "arm64" ]]; then
+        echo "error: expected single-architecture arm64 Mach-O binary at $bin (found archs: '${archs:-unknown}')" >&2
         exit 1
     fi
 }
@@ -274,8 +331,8 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
 else
     REWIND_TARGET_DIR="$(cargo_target_dir "$ROOT/Cargo.toml")"
     APP_TARGET_DIR="$(cargo_target_dir "$ROOT/crates/rewind-app/Cargo.toml")"
-    REWIND_BIN="$(resolve_prebuilt_bin "$REWIND_TARGET_DIR" rewind)"
-    APP_BIN="$(resolve_prebuilt_bin "$APP_TARGET_DIR" rewind-app)"
+    REWIND_BIN="$(resolve_prebuilt_bin "$ROOT/Cargo.toml" "$REWIND_TARGET_DIR" rewind)"
+    APP_BIN="$(resolve_prebuilt_bin "$ROOT/crates/rewind-app/Cargo.toml" "$APP_TARGET_DIR" rewind-app)"
 fi
 
 if [[ -z "$REWIND_BIN" || ! -x "$REWIND_BIN" ]]; then

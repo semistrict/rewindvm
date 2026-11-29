@@ -594,34 +594,93 @@ mod native {
             });
 
             // Read stdout until we receive a valid JSON ready line carrying a
-            // non-empty `"endpoint"`, then keep draining until child exit.
-            let mut became_ready = false;
+            // non-empty `"endpoint"`, then hand off remaining stdout draining
+            // to a helper thread so the supervisor can actively probe socket
+            // health while the child stays alive.
+            let mut ready_endpoint: Option<String> = None;
+            let mut stdout_thread: Option<std::thread::JoinHandle<()>> = None;
             if let Some(out) = stdout {
                 let mut reader = BufReader::new(out);
                 let mut line = String::new();
                 while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
-                    if !became_ready
-                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim())
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim())
                         && let Some(endpoint) = val
                             .get("endpoint")
                             .and_then(|v| v.as_str())
                             .filter(|s| !s.is_empty())
                     {
-                        became_ready = true;
-                        consecutive_quick_failures = 0;
-                        set_status(
-                            &shared,
-                            ApiStatus::Listening {
-                                endpoint: endpoint.to_string(),
-                                pid,
-                            },
-                        );
+                        ready_endpoint = Some(endpoint.to_string());
+                        break;
                     }
                     line.clear();
                 }
+                if ready_endpoint.is_some() {
+                    stdout_thread = Some(std::thread::spawn(move || {
+                        let mut sink = String::new();
+                        while reader.read_line(&mut sink).is_ok_and(|n| n > 0) {
+                            sink.clear();
+                        }
+                    }));
+                }
             }
 
-            let exit_status = child.wait().ok();
+            let became_ready = ready_endpoint.is_some();
+            let exit_status = if let Some(endpoint) = ready_endpoint {
+                consecutive_quick_failures = 0;
+                set_status(
+                    &shared,
+                    ApiStatus::Listening {
+                        endpoint: endpoint.clone(),
+                        pid,
+                    },
+                );
+                let mut unconnectable_ticks: u32 = 0;
+                let mut status = None;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(st)) => {
+                            status = Some(st);
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(_) => break,
+                    }
+                    if is_stopping(&shared) {
+                        status = child.wait().ok();
+                        break;
+                    }
+                    if socket_connectable(&socket_path) {
+                        if unconnectable_ticks > 0 {
+                            unconnectable_ticks = 0;
+                            set_status(
+                                &shared,
+                                ApiStatus::Listening {
+                                    endpoint: endpoint.clone(),
+                                    pid,
+                                },
+                            );
+                        }
+                    } else {
+                        unconnectable_ticks = unconnectable_ticks.saturating_add(1);
+                        if unconnectable_ticks >= 2 {
+                            set_status(
+                                &shared,
+                                ApiStatus::Failed(format!(
+                                    "gRPC socket {} is no longer reachable",
+                                    socket_path.display()
+                                )),
+                            );
+                        }
+                    }
+                    sleep_interruptible(&shared, Duration::from_millis(500));
+                }
+                status
+            } else {
+                child.wait().ok()
+            };
+            if let Some(t) = stdout_thread {
+                let _ = t.join();
+            }
             if let Some(t) = stderr_thread {
                 let _ = t.join();
             }
