@@ -338,7 +338,7 @@ impl Sampler {
                     names.entry(site.hash).or_insert_with(|| name.clone());
                 }
                 if site.kind & KIND_MAX != 0 && site.state != 0 {
-                    max_values.push((node as u16, site.hash, site.hits, site.calls));
+                    max_values.push((node as u16, site.hash, site.hits, site.calls.min(now)));
                 }
                 if site.kind & KIND_BUGGIFY != 0 {
                     *drawn.entry(site.hash).or_insert(false) |= site.state == STATE_ACTIVE;
