@@ -3,7 +3,6 @@
 #   - Contents/MacOS/rewind-app            (GPUI desktop app, exposes gRPC UDS API)
 #   - Contents/MacOS/rewind                (full CLI, signed with com.apple.security.hypervisor)
 #   - Contents/Resources/guest/            (ARM64 Linux guest Image + initrd)
-#   - Contents/Resources/sdk/              (Python async SDK + installable .whl + C/Go/Java/Rust/Shell SDKs)
 #   - Contents/Resources/proto/            (rewind.cluster.v1 gRPC protobuf schema)
 #   - Contents/Resources/AppIcon.icns      (generated from surf.lunchtime.Rewind.svg)
 #
@@ -437,54 +436,11 @@ ICNS="$TMPDIR_WORK/AppIcon.icns"
 swift "$ROOT/tools/make-macos-icon.swift" "$ICONSET"
 iconutil -c icns "$ICONSET" -o "$ICNS"
 
-SDK_EXCLUDES=(
-    --exclude='__pycache__'
-    --exclude='*.pyc'
-    --exclude='*.pyo'
-    --exclude='*.egg-info'
-    --exclude='.pytest_cache'
-    --exclude='.mypy_cache'
-    --exclude='.ruff_cache'
-    --exclude='.venv'
-    --exclude='venv'
-    --exclude='.tox'
-    --exclude='.nox'
-    --exclude='.git'
-    --exclude='.hg'
-    --exclude='node_modules'
-    --exclude='build'
-    --exclude='dist'
-    --exclude='target'
-    --exclude='.DS_Store'
-)
-
-# Build a clean wheel for the Python SDK from a temporary copy so the git
-# checkout stays spotless and users can `pip install` / `uv pip install`
-# directly from the read-only signed bundle without an in-place setuptools build.
-WHEEL_SRC="$TMPDIR_WORK/py-src"
-WHEEL_STAGE="$TMPDIR_WORK/wheels"
-mkdir -p "$WHEEL_SRC" "$WHEEL_STAGE"
-rsync -a "${SDK_EXCLUDES[@]}" "$ROOT/sdk/python/" "$WHEEL_SRC/"
-echo "==> Building Python SDK wheel..."
-if command -v uv >/dev/null 2>&1; then
-    uv build --wheel --out-dir "$WHEEL_STAGE" "$WHEEL_SRC"
-elif python3 -m pip --version >/dev/null 2>&1; then
-    python3 -m pip wheel --no-deps --wheel-dir "$WHEEL_STAGE" "$WHEEL_SRC"
-else
-    echo "error: neither uv nor pip is available to build the bundled Python SDK wheel" >&2
-    exit 1
-fi
-if ! ls "$WHEEL_STAGE"/*.whl >/dev/null 2>&1; then
-    echo "error: Python SDK wheel build produced no .whl file" >&2
-    exit 1
-fi
-
 # Assemble, sign, and verify on the destination filesystem before replacing $OUT.
 STAGE="$STAGE_PARENT/Rewind VM.app"
 echo "==> Assembling staged bundle..."
 mkdir -p \
     "$STAGE/Contents/MacOS" \
-    "$STAGE/Contents/Resources/sdk" \
     "$STAGE/Contents/Resources/proto/rewind/cluster/v1"
 
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@MIN_MACOS@/$MIN_MACOS/g" \
@@ -497,12 +453,6 @@ cp "$ICNS" "$STAGE/Contents/Resources/AppIcon.icns"
 cp "$ROOT/LICENSE" "$STAGE/Contents/Resources/LICENSE"
 cp "$ROOT/crates/rewind-app/LICENSE" "$STAGE/Contents/Resources/LICENSE-APP"
 cp "$ROOT/proto/rewind/cluster/v1/cluster.proto" "$STAGE/Contents/Resources/proto/rewind/cluster/v1/cluster.proto"
-
-# Bundle all SDKs cleanly (excluding caches, virtualenvs, and build artifacts).
-rsync -a "${SDK_EXCLUDES[@]}" "$ROOT/sdk/" "$STAGE/Contents/Resources/sdk/"
-
-mkdir -p "$STAGE/Contents/Resources/sdk/python/dist"
-cp "$WHEEL_STAGE"/*.whl "$STAGE/Contents/Resources/sdk/python/dist/"
 
 if [[ -n "$GUEST_KERNEL" && -n "$GUEST_INITRD" ]]; then
     mkdir -p "$STAGE/Contents/Resources/guest"
@@ -518,14 +468,8 @@ if [[ -n "$FONTS_DIR" && -d "$FONTS_DIR" ]]; then
     cp "$FONTS_DIR"/*.ttf "$FONTS_DIR"/*.otf "$STAGE/Contents/Resources/fonts/" 2>/dev/null || true
 fi
 
-# Strip extended attributes / resource forks before freezing permissions & signing.
+# Strip extended attributes / resource forks before signing.
 xattr -cr "$STAGE"
-
-# Mark bundled SDK read-only so importing the Python SDK directly from
-# Rewind VM.app/Contents/Resources/sdk/python never writes __pycache__/*.pyc
-# inside the signed bundle (which would break the sealed code signature).
-# Users installing into a venv should install the prebuilt .whl in sdk/python/dist/.
-chmod -R a-w "$STAGE/Contents/Resources/sdk"
 
 SIGN_FLAGS=(--force --sign "$SIGN_IDENTITY")
 if [[ "$SIGN_IDENTITY" != "-" ]]; then

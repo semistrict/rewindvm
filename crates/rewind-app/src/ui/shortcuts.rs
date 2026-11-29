@@ -67,7 +67,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Ctrl+o", "open a run"),
             #[cfg(not(target_arch = "wasm32"))]
-            ("Ctrl+Shift+a", "local API, CLI & SDK"),
+            ("Ctrl+Shift+a", "local API & CLI"),
             ("F1", "start the tour"),
             ("?", "this sheet"),
             ("Ctrl+q", "quit"),

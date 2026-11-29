@@ -35,12 +35,6 @@ pub struct BundleInfo {
     pub app_bundle: Option<PathBuf>,
     /// `Contents/Resources` inside the bundle, when present.
     pub resources_dir: Option<PathBuf>,
-    /// `Contents/Resources/sdk`, when present.
-    pub sdk_dir: Option<PathBuf>,
-    /// `Contents/Resources/sdk/python`, when present.
-    pub python_sdk_dir: Option<PathBuf>,
-    /// `Contents/Resources/sdk/python/dist/*.whl`, when present.
-    pub python_wheel: Option<PathBuf>,
     /// `Contents/Resources/proto/rewind/cluster/v1/cluster.proto`, when present.
     pub proto_file: Option<PathBuf>,
     /// `Contents/Resources/fonts`, when present.
@@ -50,7 +44,7 @@ pub struct BundleInfo {
 }
 
 impl BundleInfo {
-    /// Discovers bundled CLI and SDK paths from the current executable and
+    /// Discovers bundled CLI and resource paths from the current executable and
     /// environment.
     pub fn discover() -> Self {
         #[cfg(target_family = "wasm")]
@@ -95,27 +89,6 @@ impl BundleInfo {
             let resources = dir.join("../Resources");
             if resources.is_dir() {
                 let resources = std::fs::canonicalize(&resources).unwrap_or(resources);
-                let sdk = resources.join("sdk");
-                if sdk.is_dir() {
-                    let py = sdk.join("python");
-                    if py.is_dir() {
-                        let dist = py.join("dist");
-                        if let Ok(entries) = std::fs::read_dir(&dist) {
-                            let mut wheels: Vec<PathBuf> = entries
-                                .filter_map(Result::ok)
-                                .map(|e| e.path())
-                                .filter(|p| {
-                                    p.is_file()
-                                        && p.extension().and_then(|e| e.to_str()) == Some("whl")
-                                })
-                                .collect();
-                            wheels.sort();
-                            info.python_wheel = wheels.pop();
-                        }
-                        info.python_sdk_dir = Some(py);
-                    }
-                    info.sdk_dir = Some(sdk);
-                }
                 let proto = resources.join("proto/rewind/cluster/v1/cluster.proto");
                 if proto.is_file() {
                     info.proto_file = Some(proto);
@@ -769,7 +742,6 @@ mod tests {
         let macos = root.join("Rewind VM.app/Contents/MacOS");
         let resources = root.join("Rewind VM.app/Contents/Resources");
         std::fs::create_dir_all(&macos).unwrap();
-        std::fs::create_dir_all(resources.join("sdk/python/dist")).unwrap();
         std::fs::create_dir_all(resources.join("proto/rewind/cluster/v1")).unwrap();
         std::fs::create_dir_all(resources.join("fonts")).unwrap();
         std::fs::create_dir_all(resources.join("guest")).unwrap();
@@ -777,11 +749,9 @@ mod tests {
         let app_exe = macos.join("rewind-app");
         let cli_exe = macos.join("rewind");
         let proto = resources.join("proto/rewind/cluster/v1/cluster.proto");
-        let whl = resources.join("sdk/python/dist/rewind_sdk-0.1.0-py3-none-any.whl");
         std::fs::write(&app_exe, b"").unwrap();
         std::fs::write(&cli_exe, b"").unwrap();
         std::fs::write(&proto, b"").unwrap();
-        std::fs::write(&whl, b"").unwrap();
 
         let info = BundleInfo::from_paths(Some(&app_exe), None);
         assert!(info.bundled_cli);
@@ -793,9 +763,6 @@ mod tests {
             std::fs::canonicalize(info.app_bundle.as_ref().unwrap()).unwrap(),
             std::fs::canonicalize(root.join("Rewind VM.app")).unwrap()
         );
-        assert!(info.sdk_dir.is_some());
-        assert!(info.python_sdk_dir.is_some());
-        assert!(info.python_wheel.is_some());
         assert!(info.proto_file.is_some());
         assert!(info.fonts_dir.is_some());
         assert!(info.guest_dir.is_some());

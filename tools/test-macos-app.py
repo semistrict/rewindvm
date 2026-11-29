@@ -4,13 +4,11 @@
 Verifies:
   1. Code signature (`codesign --verify --deep --strict`) and hypervisor entitlement
   2. Bundled CLI (`Contents/MacOS/rewind`) auto-discovers bundled guest Image + initrd
-  3. Bundled `rewind.guest` imports cleanly in a stdlib-only Python interpreter
-     (zero host third-party dependencies)
-  4. Bundled Python SDK wheel installs + imports cleanly in a fresh venv
-  5. Inside that venv (no undeclared host packages required), launching
-     `Contents/MacOS/rewind-app --socket <tmp>` exposes the gRPC API over UDS
-     with 0600 permissions, responds to gRPC Ping + ListClusters from the bundled
-     Python SDK, and cleans up the socket + daemon on exit.
+     and does not embed SDK source trees inside `Contents/Resources/sdk`
+  3. Repo `rewind.guest` imports cleanly in a stdlib-only Python interpreter
+  4. Launching `Contents/MacOS/rewind-app --socket <tmp>` exposes the gRPC API over UDS
+     with 0600 permissions, responds to gRPC Ping + ListClusters from the Python SDK
+     installed in an isolated venv, and cleans up the socket + daemon on exit.
 
 Usage:
     python3 tools/test-macos-app.py [path/to/Rewind VM.app]
@@ -29,6 +27,9 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_PY_SDK = REPO_ROOT / "sdk/python"
 
 
 def clean_env() -> dict[str, str]:
@@ -78,16 +79,25 @@ def create_empty_venv(venv_dir: Path) -> Path:
     return venv_dir / "bin/python"
 
 
-def install_wheel_into_venv(venv_py: Path, wheel: Path) -> None:
+def install_sdk_into_venv(venv_py: Path, sdk_src: Path, tmp_dir: Path) -> None:
+    # Copy sdk/python to a temp dir before building so we never dirty the git tree.
+    copy_dir = tmp_dir / "py-sdk"
+    shutil.copytree(
+        sdk_src,
+        copy_dir,
+        ignore=shutil.ignore_patterns(
+            "__pycache__", "*.pyc", "*.egg-info", "build", "dist", ".venv", ".pytest_cache"
+        ),
+    )
     if shutil.which("uv"):
         subprocess.run(
-            ["uv", "pip", "install", "--python", str(venv_py), str(wheel)],
+            ["uv", "pip", "install", "--python", str(venv_py), str(copy_dir)],
             check=True,
             capture_output=True,
         )
     else:
         subprocess.run(
-            [str(venv_py), "-m", "pip", "install", str(wheel)],
+            [str(venv_py), "-m", "pip", "install", str(copy_dir)],
             check=True,
             capture_output=True,
         )
@@ -102,15 +112,13 @@ def verify_bundled_contents_and_run_uds(app: Path) -> None:
         "Contents/Resources/guest/Image",
         "Contents/Resources/guest/initrd",
         "Contents/Resources/proto/rewind/cluster/v1/cluster.proto",
-        "Contents/Resources/sdk/python/rewind/__init__.py",
-        "Contents/Resources/sdk/c/rewind.h",
-        "Contents/Resources/sdk/go/rewind.go",
-        "Contents/Resources/sdk/rust/Cargo.toml",
-        "Contents/Resources/sdk/sh/rewind.sh",
     ]
     for rel in required:
         p = app / rel
         assert p.exists(), f"missing bundled artifact: {p}"
+    assert not (app / "Contents/Resources/sdk").exists(), (
+        "SDKs must not be embedded inside Rewind VM.app/Contents/Resources/sdk"
+    )
 
     cli = app / "Contents/MacOS/rewind"
     ver = subprocess.run(
@@ -122,20 +130,15 @@ def verify_bundled_contents_and_run_uds(app: Path) -> None:
     )
     print(f"[ok] bundled CLI version: {ver.stdout.strip()}")
 
-    wheels = list((app / "Contents/Resources/sdk/python/dist").glob("*.whl"))
-    assert wheels, (
-        f"missing bundled Python SDK wheel under {app}/Contents/Resources/sdk/python/dist/"
-    )
-    wheel = wheels[0]
-
-    with tempfile.TemporaryDirectory(prefix="rwd-wheel-venv-") as tmp:
-        venv_dir = Path(tmp) / "venv"
+    with tempfile.TemporaryDirectory(prefix="rwd-sdk-venv-") as tmp:
+        tmp_path = Path(tmp)
+        venv_dir = tmp_path / "venv"
         venv_py = create_empty_venv(venv_dir)
 
         # Verify rewind.guest imports cleanly in a stdlib-only Python environment
         # BEFORE any host dependencies (grpclib/protobuf) are installed.
         guest_env = clean_env()
-        guest_env["PYTHONPATH"] = str(app / "Contents/Resources/sdk/python")
+        guest_env["PYTHONPATH"] = str(REPO_PY_SDK)
         guest_out = subprocess.run(
             [
                 str(venv_py),
@@ -148,27 +151,11 @@ def verify_bundled_contents_and_run_uds(app: Path) -> None:
             text=True,
         )
         assert guest_out.stdout.strip() == "meta", guest_out.stdout
-        print("[ok] bundled rewind.guest imports cleanly with stdlib-only Python")
+        print("[ok] rewind.guest imports cleanly with stdlib-only Python")
 
-        # Install the bundled wheel + deps into the isolated venv and verify import.
-        install_wheel_into_venv(venv_py, wheel)
-        out = subprocess.run(
-            [
-                str(venv_py),
-                "-c",
-                "import rewind, rewind.guest; from rewind._proto import cluster_pb2; print(rewind.__file__)",
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        assert str(venv_dir) in out.stdout, (
-            f"wheel did not install into venv: {out.stdout}"
-        )
-        print(f"[ok] bundled Python wheel + deps install and import cleanly: {wheel.name}")
-
-        # Run the UDS + SDK verification phase inside the isolated venv so the
-        # smoke test requires zero undeclared third-party host packages.
+        # Install the repo Python SDK into the isolated venv and run the UDS phase
+        # inside that venv so the smoke test requires zero undeclared host packages.
+        install_sdk_into_venv(venv_py, REPO_PY_SDK, tmp_path)
         subprocess.run(
             [str(venv_py), str(Path(__file__).resolve()), "--uds-phase", str(app)],
             check=True,
@@ -209,25 +196,9 @@ def verify_bundled_contents_and_run_uds(app: Path) -> None:
 
 
 async def verify_app_uds_and_sdk(app: Path) -> None:
-    # Prepend the read-only bundled SDK source directory to exercise direct
-    # imports from the sealed bundle (and confirm afterwards that no __pycache__
-    # is written into the signed app), while grpclib/protobuf come from the venv.
-    sdk_py = app / "Contents/Resources/sdk/python"
-    sys.path.insert(0, str(sdk_py))
     import rewind  # type: ignore[import-not-found]
     from rewind._proto import cluster_pb2  # type: ignore[import-not-found]
     from rewind.grpc_client import AsyncGrpcClient  # type: ignore[import-not-found]
-
-    # Clear REWIND_BIN to verify bundled SDK finds the CLI inside Rewind.app.
-    old_bin = os.environ.pop("REWIND_BIN", None)
-    try:
-        found = Path(rewind.find_rewind_bin()).resolve()
-        expected = (app / "Contents/MacOS/rewind").resolve()
-        assert found == expected, f"find_rewind_bin() returned {found}, expected {expected}"
-        print(f"[ok] bundled SDK find_rewind_bin() -> {found}")
-    finally:
-        if old_bin is not None:
-            os.environ["REWIND_BIN"] = old_bin
 
     with tempfile.TemporaryDirectory(prefix="rwd-app-") as tmp:
         sock = Path(tmp) / "rewind.sock"
@@ -261,7 +232,7 @@ async def verify_app_uds_and_sdk(app: Path) -> None:
             assert mode == 0o600, f"expected 0600 socket permissions, got {oct(mode)}"
             print(f"[ok] Rewind VM.app exposed UDS at {sock} (mode 0600)")
 
-            # Exercise the gRPC API over UDS using the bundled Python SDK!
+            # Exercise the gRPC API over UDS using the Python SDK.
             client = AsyncGrpcClient(
                 rewind_bin=str(app / "Contents/MacOS/rewind"),
                 socket_path=str(sock),
@@ -298,7 +269,7 @@ async def verify_app_uds_and_sdk(app: Path) -> None:
                     f"discover_app_socket() returned {discovered}, expected {sock}"
                 )
                 assert rewind.default_app_socket() == str(sock)
-                print(f"[ok] bundled SDK discover_app_socket() -> {discovered}")
+                print(f"[ok] SDK discover_app_socket() -> {discovered}")
                 async with rewind.Cluster("sdk-check", socket_path="auto") as c:
                     listed = await c.ls()
                     assert isinstance(listed, list), f"unexpected ls(): {listed}"
@@ -425,8 +396,6 @@ def main() -> int:
     verify_codesign(app)
     verify_bundled_contents_and_run_uds(app)
     verify_cli_install(app)
-    # Re-verify codesign AFTER importing the bundled Python SDK to ensure
-    # Python did not write __pycache__ files into the sealed app bundle.
     verify_codesign(app)
     print("ALL CHECKS PASSED")
     return 0

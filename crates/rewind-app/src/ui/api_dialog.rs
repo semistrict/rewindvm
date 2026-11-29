@@ -1,6 +1,6 @@
 //! The header's API pill and modal showing the local gRPC Unix domain socket
 //! endpoint, one-click CLI installation into PATH (like VS Code's "Install
-//! 'code' command in PATH"), and the bundled SDK paths inside `Rewind VM.app`.
+//! 'code' command in PATH"), and the bundled gRPC protobuf schema path.
 
 use std::path::{Path, PathBuf};
 
@@ -32,9 +32,6 @@ pub(super) struct ApiDialogFocus {
     pub install: FocusHandle,
     pub copy_path_hint: FocusHandle,
     pub copy_socket: FocusHandle,
-    pub copy_py_wheel: FocusHandle,
-    pub copy_py_sdk: FocusHandle,
-    pub copy_sdk_dir: FocusHandle,
     pub copy_proto: FocusHandle,
     pub done: FocusHandle,
 }
@@ -51,11 +48,8 @@ impl ApiDialogFocus {
             install: cx.focus_handle().tab_stop(true).tab_index(5),
             copy_path_hint: cx.focus_handle().tab_stop(true).tab_index(6),
             copy_socket: cx.focus_handle().tab_stop(true).tab_index(7),
-            copy_py_wheel: cx.focus_handle().tab_stop(true).tab_index(8),
-            copy_py_sdk: cx.focus_handle().tab_stop(true).tab_index(9),
-            copy_sdk_dir: cx.focus_handle().tab_stop(true).tab_index(10),
-            copy_proto: cx.focus_handle().tab_stop(true).tab_index(11),
-            done: cx.focus_handle().tab_stop(true).tab_index(12),
+            copy_proto: cx.focus_handle().tab_stop(true).tab_index(8),
+            done: cx.focus_handle().tab_stop(true).tab_index(9),
         }
     }
 }
@@ -105,31 +99,8 @@ impl Scrubber {
         let Some(daemon) = &self.api_daemon else {
             return;
         };
-        let bundle = daemon.snapshot().bundle;
-        let mut idx = 3usize;
-        if bundle.python_wheel.is_some() {
-            if f.copy_py_wheel.is_focused(window) {
-                f.scroll.scroll_to_item(idx);
-                return;
-            }
-            idx += 1;
-        }
-        if bundle.python_sdk_dir.is_some() {
-            if f.copy_py_sdk.is_focused(window) {
-                f.scroll.scroll_to_item(idx);
-                return;
-            }
-            idx += 1;
-        }
-        if bundle.sdk_dir.is_some() {
-            if f.copy_sdk_dir.is_focused(window) {
-                f.scroll.scroll_to_item(idx);
-                return;
-            }
-            idx += 1;
-        }
-        if bundle.proto_file.is_some() && f.copy_proto.is_focused(window) {
-            f.scroll.scroll_to_item(idx);
+        if daemon.snapshot().bundle.proto_file.is_some() && f.copy_proto.is_focused(window) {
+            f.scroll.scroll_to_item(3);
         }
     }
 
@@ -282,7 +253,7 @@ impl Scrubber {
                 "API · UDS",
                 PillTone::Passed,
                 format!(
-                    "gRPC API listening at {} — click for CLI install & SDK paths",
+                    "gRPC API listening at {} — click for CLI install & API details",
                     snap.endpoint()
                 ),
             ),
@@ -290,7 +261,7 @@ impl Scrubber {
                 "API · UDS",
                 PillTone::Compared,
                 format!(
-                    "gRPC API active at {} — click for CLI install & SDK paths",
+                    "gRPC API active at {} — click for CLI install & API details",
                     snap.endpoint()
                 ),
             ),
@@ -307,7 +278,7 @@ impl Scrubber {
             ApiStatus::Disabled | ApiStatus::Stopped => (
                 "API · off",
                 PillTone::Quiet,
-                "Local gRPC API daemon is off — click for CLI install & SDK paths".to_string(),
+                "Local gRPC API daemon is off — click for CLI install & API details".to_string(),
             ),
         };
         Some(
@@ -878,7 +849,7 @@ impl Scrubber {
                         div()
                             .text_size(px(size::TEXT_BRAND))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Local API, CLI & SDK"),
+                            .child("Local API & CLI"),
                     )
                     .child(
                         div()
@@ -896,57 +867,9 @@ impl Scrubber {
                 "Copy export",
                 env_export,
                 &self.api_dialog_focus.copy_socket,
-                6,
-                cx,
-            ));
-
-        if let Some(wheel) = &snap.bundle.python_wheel {
-            let wheel_str = wheel.display().to_string();
-            let pip_cmd = format!("pip install {}", cli_install::shell_quote(&wheel_str));
-            body = body.child(copy_row(
-                "copy-py-wheel",
-                "Bundled Python SDK Wheel (pip / uv install)",
-                wheel_str,
-                "Copy pip",
-                pip_cmd,
-                &self.api_dialog_focus.copy_py_wheel,
                 7,
                 cx,
             ));
-        }
-
-        if let Some(py_sdk) = &snap.bundle.python_sdk_dir {
-            let py_str = py_sdk.display().to_string();
-            let py_cmd = format!(
-                "PYTHONPATH={} {SOCKET_ENV}={} python3",
-                cli_install::shell_quote(&py_str),
-                cli_install::shell_quote(&socket_str)
-            );
-            body = body.child(copy_row(
-                "copy-py-sdk",
-                "Bundled Python SDK (async grpclib)",
-                py_str,
-                "Copy env",
-                py_cmd,
-                &self.api_dialog_focus.copy_py_sdk,
-                8,
-                cx,
-            ));
-        }
-
-        if let Some(sdk_dir) = &snap.bundle.sdk_dir {
-            let sdk_str = sdk_dir.display().to_string();
-            body = body.child(copy_row(
-                "copy-sdk-dir",
-                "All Bundled SDKs (C, Go, Java, Python, Rust, Shell)",
-                sdk_str.clone(),
-                "Copy path",
-                sdk_str,
-                &self.api_dialog_focus.copy_sdk_dir,
-                9,
-                cx,
-            ));
-        }
 
         if let Some(proto) = &snap.bundle.proto_file {
             let proto_str = proto.display().to_string();
@@ -957,7 +880,7 @@ impl Scrubber {
                 "Copy path",
                 proto_str,
                 &self.api_dialog_focus.copy_proto,
-                10,
+                8,
                 cx,
             ));
         }

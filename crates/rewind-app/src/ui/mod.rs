@@ -408,7 +408,7 @@ fn set_app_menus(cx: &mut App) {
     cx.set_menus(vec![
         Menu::new("Rewind VM").items([
             MenuItem::action("Install 'rewind' Command in PATH\u{2026}", OpenApiDialog),
-            MenuItem::action("Local API, CLI & SDK\u{2026}", OpenApiDialog),
+            MenuItem::action("Local API & CLI\u{2026}", OpenApiDialog),
             MenuItem::separator(),
             MenuItem::action("Quit Rewind VM", Quit),
         ]),

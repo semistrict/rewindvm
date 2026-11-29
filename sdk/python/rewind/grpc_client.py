@@ -35,25 +35,15 @@ def _rewind_home() -> Path:
 def find_rewind_bin(explicit: Optional[str] = None) -> str:
     """Locates the ``rewind`` CLI binary.
 
-    Search order: explicit argument, ``REWIND_BIN``, sibling binary inside an
-    enclosing ``Rewind.app/Contents/MacOS/rewind`` bundle (when this SDK is
-    imported from ``Contents/Resources/sdk/python``), ``PATH``, standard macOS
-    ``Applications`` locations, and finally bare ``"rewind"``.
+    Search order: explicit argument, ``REWIND_BIN``, ``PATH``, standard macOS
+    ``Applications`` locations (``Rewind VM.app`` / ``Rewind.app``), and
+    finally bare ``"rewind"``.
     """
     if explicit:
         return explicit
     env_bin = os.environ.get("REWIND_BIN")
     if env_bin:
         return env_bin
-
-    # If imported from Rewind.app/Contents/Resources/sdk/python/rewind/...
-    pkg_dir = Path(__file__).resolve().parent
-    for parent in pkg_dir.parents:
-        if parent.name == "Contents":
-            bundled = parent / "MacOS" / "rewind"
-            if bundled.is_file() and os.access(bundled, os.X_OK):
-                return str(bundled)
-            break
 
     on_path = shutil.which("rewind")
     if on_path:
