@@ -28,6 +28,10 @@ pub(crate) struct OpenArgs {
     /// Select a node inside a multi-node cluster run.
     #[arg(long, value_name = "NAME")]
     pub(crate) node: Option<String>,
+    /// Launch the desktop app detached with null stdio, print one JSON status
+    /// line on stdout, and exit immediately (used by `rewind mcp`).
+    #[arg(long, hide = true)]
+    pub(crate) detach: bool,
 }
 
 pub(crate) fn open(home: &Home, args: OpenArgs) -> Result<ExitCode> {
@@ -36,8 +40,10 @@ pub(crate) fn open(home: &Home, args: OpenArgs) -> Result<ExitCode> {
         step,
         compare,
         node,
+        detach,
     } = args;
     use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
     let (target_dir, step) = if let Some(node_name) = node.as_deref() {
         let resolved = crate::cmd::cluster::resolve_run_or_node(home, &run, Some(node_name))?;
         let step = step.map(|s| resolved.check_step(s)).transpose()?;
@@ -56,6 +62,46 @@ pub(crate) fn open(home: &Home, args: OpenArgs) -> Result<ExitCode> {
     };
     let program = std::env::var_os(APP_ENV).unwrap_or_else(|| APP_PROGRAM.into());
     let args = app_args(&target_dir, step, compare_dir.as_deref());
+
+    if detach {
+        let mut cmd = std::process::Command::new(&program);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `setsid` is async-signal-safe and detaches the spawned GUI
+        // application into its own session before `exec`.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        match cmd.spawn() {
+            Ok(child) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "accepted": true,
+                        "status": "launched",
+                        "pid": child.id(),
+                    })
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                bail!(
+                    "the desktop app, {}, is not on PATH; install it from \
+                         https://rewindvm.dev, or set {APP_ENV} to it",
+                    program.to_string_lossy()
+                );
+            }
+            Err(e) => {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("starting {}", program.to_string_lossy())));
+            }
+        }
+    }
 
     // exec only returns when the app did not start.
     let e = std::process::Command::new(&program).args(args).exec();

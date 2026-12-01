@@ -211,6 +211,23 @@ $ rewind gc
 $ rewind export <run> --replayable
 $ rewind import <file>.rwd
 $ rewind import https://github.com/fzakaria/rewindvm/releases/download/case-studies/nix-gc-closure-sigpipe-replayable.rwd
+
+# expose the rewind CLI over a local MCP server (stdio JSON-RPC 2.0)
+$ rewind mcp
+```
+
+To connect an MCP client (such as Claude Code, Cursor, or T3 Code), configure a
+local stdio server running `rewind mcp`:
+
+```json
+{
+  "mcpServers": {
+    "rewind": {
+      "command": "rewind",
+      "args": ["mcp"]
+    }
+  }
+}
 ```
 
 A program can say what a correct run is from the inside with the

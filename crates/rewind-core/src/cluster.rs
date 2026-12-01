@@ -2809,6 +2809,21 @@ impl ClusterRun {
             .to_ms
             .map(|ms| ms.saturating_mul(1_000_000))
             .or_else(|| self.manifest.outcome.as_ref().map(|o| o.cluster_ns));
+        let ext = out_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp4")
+            .to_ascii_lowercase();
+        let single_image = matches!(
+            ext.as_str(),
+            "png" | "bmp" | "ppm" | "jpg" | "jpeg" | "webp"
+        );
+        if !single_image
+            && let Some(end) = end_ns
+            && from_ns > end
+        {
+            bail!("video window start ({from_ns}ns) exceeds end ({end}ns)");
+        }
 
         let mut cluster = self.open_cluster_at(home, from_ns)?;
         let mut noop = NoopObserver;
@@ -2830,12 +2845,6 @@ impl ClusterRun {
             fs::create_dir_all(parent)?;
         }
 
-        let ext = out_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("mp4")
-            .to_ascii_lowercase();
-        let single_image = matches!(ext.as_str(), "png" | "bmp" | "ppm" | "jpg" | "jpeg" | "webp");
         let raw_mode = ext == "raw" || ext == "bgr0";
 
         let mut raw_file: Option<std::io::BufWriter<File>> = None;
@@ -2930,6 +2939,9 @@ impl ClusterRun {
             }
         }
 
+        if frames == 0 {
+            bail!("no video frames captured in requested window");
+        }
         if let Some(mut f) = raw_file {
             f.flush()?;
         }
@@ -3155,7 +3167,20 @@ impl ClusterRun {
         echo: bool,
         wall_timeout: Option<Duration>,
     ) -> Result<ClusterRun> {
+        if let Some(d) = wall_timeout
+            && Instant::now().checked_add(d).is_none()
+        {
+            bail!("wall timeout is out of representable range");
+        }
         let _in_use = home.in_use()?;
+        let started = Instant::now();
+        let deadline = wall_timeout
+            .map(|d| {
+                started
+                    .checked_add(d)
+                    .ok_or_else(|| anyhow::anyhow!("wall timeout is out of representable range"))
+            })
+            .transpose()?;
         let dir = home.clusters().join(prepared.id.as_str());
         fs::create_dir_all(&dir)?;
 
@@ -3163,8 +3188,6 @@ impl ClusterRun {
             Keyframes::Take | Keyframes::AtExit => DirtyLog::On,
             Keyframes::Skip => DirtyLog::Off,
         };
-        let started = Instant::now();
-        let deadline = wall_timeout.map(|d| started + d);
 
         let mut cluster = Cluster::boot(prepared.cluster_config.clone(), dirty_log)?;
         let node_names: Vec<String> = prepared
@@ -4423,7 +4446,14 @@ impl ClusterRun {
         wall_timeout: Option<Duration>,
     ) -> Result<ClusterEvalResult> {
         let started = Instant::now();
-        let deadline = wall_timeout.map(|d| started + d);
+        let deadline = match wall_timeout {
+            Some(d) => Some(
+                started
+                    .checked_add(d)
+                    .ok_or_else(|| anyhow::anyhow!("wall timeout is out of representable range"))?,
+            ),
+            None => None,
+        };
         let stop_when = cfg.stop_when;
         let node_meta: Vec<(String, NodeRole)> = cfg
             .nodes

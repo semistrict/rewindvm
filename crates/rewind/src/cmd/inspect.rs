@@ -253,28 +253,24 @@ pub(crate) fn files(home: &Home, args: FilesArgs) -> Result<ExitCode> {
     let (bytes, resolved_step) = if let Some(node_name) = node {
         let cluster = rewind_core::cluster::ClusterRun::find(home, &run)?;
         let (mut machine, actual_step) = cluster.seek_node(home, &node_name, step)?;
-        let bytes = match rewind_core::inspect::list_on_machine(
-            &mut machine,
-            actual_step,
-            pid,
-            &path,
-        )? {
-            Inspection::Contents(bytes) => bytes,
-            Inspection::NotFound(message) => {
-                eprintln!("{} {message}", paint.prefix());
-                return Ok(ExitCode::from(CAT_NOT_FOUND));
-            }
-            Inspection::Failed(message) if names_no_directory(&message) => {
-                eprintln!(
-                    "{} {path} is not a directory at step {actual_step}",
-                    paint.prefix()
-                );
-                return Ok(ExitCode::from(FILES_NOT_A_DIRECTORY));
-            }
-            Inspection::Failed(message) => {
-                bail!("listing {path} on node {node_name} at step {actual_step}: {message}")
-            }
-        };
+        let bytes =
+            match rewind_core::inspect::list_on_machine(&mut machine, actual_step, pid, &path)? {
+                Inspection::Contents(bytes) => bytes,
+                Inspection::NotFound(message) => {
+                    eprintln!("{} {message}", paint.prefix());
+                    return Ok(ExitCode::from(CAT_NOT_FOUND));
+                }
+                Inspection::Failed(message) if names_no_directory(&message) => {
+                    eprintln!(
+                        "{} {path} is not a directory at step {actual_step}",
+                        paint.prefix()
+                    );
+                    return Ok(ExitCode::from(FILES_NOT_A_DIRECTORY));
+                }
+                Inspection::Failed(message) => {
+                    bail!("listing {path} on node {node_name} at step {actual_step}: {message}")
+                }
+            };
         (bytes, actual_step)
     } else {
         let run = Run::find(home, &run)?;
@@ -532,6 +528,10 @@ pub(crate) struct GdbArgs {
     /// Serve on this address, such as 127.0.0.1:1234, and start no gdb.
     #[arg(long)]
     pub(crate) listen: Option<String>,
+    /// Print one JSON ready line on standard output once `--listen` is bound
+    /// (for parent-managed lifecycles such as `rewind mcp`).
+    #[arg(long = "ready-json", hide = true, requires = "listen")]
+    pub(crate) ready_json: bool,
     /// More arguments for gdb, after `--`, such as -batch -ex bt.
     ///
     /// They come after the ones that load the symbols and connect.
@@ -547,13 +547,22 @@ pub(crate) fn gdb(home: &Home, args: GdbArgs) -> Result<ExitCode> {
         tid,
         frame,
         listen,
+        ready_json,
         gdb_args,
     } = args;
     let run = Run::find(home, &run)?;
     let step = run.check_step(step)?;
     warn_of_machine(&run, step);
     let start = gdb::Start { pid, tid, frame };
-    gdb::gdb(home, &run, step, start, listen.as_deref(), &gdb_args)
+    gdb::gdb(
+        home,
+        &run,
+        step,
+        start,
+        listen.as_deref(),
+        ready_json,
+        &gdb_args,
+    )
 }
 
 /// The arguments of `rewind where`.

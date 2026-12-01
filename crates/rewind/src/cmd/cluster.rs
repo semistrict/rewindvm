@@ -541,11 +541,13 @@ fn resolve_cpu(arg: Option<CpuArg>) -> Result<CpuModel> {
 fn resolve_clock(home: &Home, guest: &Guest, arg: Option<ClockArg>) -> Result<ClockSource> {
     use rewind_core::pmu::{self, Vendor};
     let effective = arg.or_else(|| {
-        std::env::var("REWIND_CLOCK").ok().and_then(|v| match v.as_str() {
-            "exits" => Some(ClockArg::Exits),
-            "branches" => Some(ClockArg::Branches),
-            _ => None,
-        })
+        std::env::var("REWIND_CLOCK")
+            .ok()
+            .and_then(|v| match v.as_str() {
+                "exits" => Some(ClockArg::Exits),
+                "branches" => Some(ClockArg::Branches),
+                _ => None,
+            })
     });
     let vendor = Vendor::detect()?;
     let branches = || {
@@ -624,7 +626,10 @@ fn default_recorded() -> bool {
 
 static TRIAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[allow(clippy::too_many_arguments, reason = "script trial invocation parameters")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "script trial invocation parameters"
+)]
 fn run_script_trial(
     home: &Home,
     rewind_bin: &PathBuf,
@@ -986,9 +991,14 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
             "\nbaseline (schedule 0): {}  cluster {base_id}",
             if baseline.passed { "passed" } else { "FAILED" }
         );
-        println!("checked {} perturbed runs: {diff_count} ended differently", entries.len());
+        println!(
+            "checked {} perturbed runs: {diff_count} ended differently",
+            entries.len()
+        );
         if let Some((seed, sched, from_ms, until_ms, run)) = &narrowed_info {
-            println!("narrowed schedule {sched} (seed {seed}) to fault window {from_ms}ms..{until_ms}ms:");
+            println!(
+                "narrowed schedule {sched} (seed {seed}) to fault window {from_ms}ms..{until_ms}ms:"
+            );
             if let Some(r) = run {
                 println!("  failing: cluster {}", r.manifest.id);
                 println!(
@@ -1126,10 +1136,7 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         &opts,
         |o| {
             if print_progress && !o.passed {
-                let reason = o
-                    .failure_reasons
-                    .first()
-                    .map_or("failed", String::as_str);
+                let reason = o.failure_reasons.first().map_or("failed", String::as_str);
                 eprintln!(
                     "  FAIL seed={} schedule={} depth={} at {:.1}ms: {}",
                     o.seed,
@@ -1330,7 +1337,14 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
             let path: Vec<String> = err
                 .lineage
                 .iter()
-                .map(|s| format!("{:.1}ms:{}:{}", s.from_ns as f64 / 1_000_000.0, s.seed, s.schedule))
+                .map(|s| {
+                    format!(
+                        "{:.1}ms:{}:{}",
+                        s.from_ns as f64 / 1_000_000.0,
+                        s.seed,
+                        s.schedule
+                    )
+                })
                 .collect();
             println!(
                 "  {} run(s) Rewind failed to make; the first: {} (lineage {})",
@@ -1351,7 +1365,7 @@ fn explore_exit_code(failed: usize, errors: usize) -> ExitCode {
     if failed > 0 {
         ExitCode::from(exit::DIFFERS)
     } else if errors > 0 {
-        ExitCode::FAILURE
+        ExitCode::from(exit::ERROR)
     } else {
         ExitCode::SUCCESS
     }
@@ -1605,7 +1619,8 @@ fn cmd_video(home: &Home, args: ClusterVideoArgs) -> Result<ExitCode> {
 fn cmd_frames(home: &Home, args: ClusterFramesArgs) -> Result<ExitCode> {
     rewind_vmm::kvm::open()?;
     let run = ClusterRun::find(home, &args.cluster)?;
-    let stats = run.export_frame_strip(home, &args.node, args.fps, args.max_width, !args.no_input)?;
+    let stats =
+        run.export_frame_strip(home, &args.node, args.fps, args.max_width, !args.no_input)?;
     if args.json {
         println!("{}", serde_json::to_string(&stats)?);
     } else {
@@ -1797,11 +1812,7 @@ fn print_cluster_summary(run: &ClusterRun) {
         }
     }
     if !m.probes.is_empty() {
-        let items: Vec<String> = m
-            .probes
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
+        let items: Vec<String> = m.probes.iter().map(|(k, v)| format!("{k}={v}")).collect();
         println!("  probes:  {}", items.join(", "));
     }
     if let Some(hash) = &m.trace_hash {
@@ -1830,10 +1841,17 @@ mod tests {
 
     #[test]
     fn explore_exit_code_fails_on_engine_errors() {
-        assert_eq!(format!("{:?}", explore_exit_code(0, 0)), format!("{:?}", ExitCode::SUCCESS));
+        assert_eq!(
+            format!("{:?}", explore_exit_code(0, 0)),
+            format!("{:?}", ExitCode::SUCCESS)
+        );
         assert_eq!(
             format!("{:?}", explore_exit_code(0, 1)),
-            format!("{:?}", ExitCode::FAILURE)
+            format!("{:?}", ExitCode::from(exit::ERROR))
+        );
+        assert_ne!(
+            format!("{:?}", explore_exit_code(0, 1)),
+            format!("{:?}", explore_exit_code(1, 0))
         );
         assert_eq!(
             format!("{:?}", explore_exit_code(1, 0)),

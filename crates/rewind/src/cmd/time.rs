@@ -14,6 +14,121 @@ use rewind_trace::time_report::{
 
 use crate::{RUN_HELP, RUN_LONG_HELP};
 
+/// Writes `bytes` to `target` safely:
+/// - Special files (FIFOs, character devices such as `/dev/null`) are written
+///   directly so streaming behavior is preserved.
+/// - Symlinks are followed to their resolved target path so the symlink itself
+///   is preserved rather than replaced.
+/// - Regular files and new paths are staged in a private `0o600` sibling file
+///   and published via atomic rename, preserving existing regular-file modes.
+fn write_file_atomic(target: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    // Follow symlinks to inspect the real destination.
+    if let Ok(meta) = std::fs::metadata(target) {
+        if meta.is_dir() {
+            bail!("{} is a directory", target.display());
+        }
+        if !meta.is_file() {
+            // Preserve streaming behavior for FIFOs, character devices, etc.
+            std::fs::write(target, bytes)
+                .with_context(|| format!("writing {}", target.display()))?;
+            return Ok(());
+        }
+    }
+
+    // If `target` is a symlink, stage beside and rename onto the resolved path
+    // so we update the link's target instead of replacing the symlink itself.
+    let resolved = resolve_symlink_target(target)?;
+    let parent = resolved
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let existing_perms = std::fs::symlink_metadata(&resolved)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| m.permissions());
+
+    let pid = std::process::id();
+    let mut temp_path = None;
+    let mut file = None;
+    for _ in 0..64 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".rewind-perfetto-{pid}-{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                temp_path = Some(candidate);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("creating temp file for {}", resolved.display()));
+            }
+        }
+    }
+    let Some(temp) = temp_path else {
+        bail!(
+            "could not create temporary file next to {}",
+            resolved.display()
+        );
+    };
+    let mut file = file.expect("file created alongside temp_path");
+    let write_res = (|| -> Result<()> {
+        file.write_all(bytes)
+            .with_context(|| format!("writing {}", resolved.display()))?;
+        file.flush()
+            .with_context(|| format!("flushing {}", resolved.display()))?;
+        drop(file);
+        if let Some(perms) = existing_perms {
+            std::fs::set_permissions(&temp, perms)
+                .with_context(|| format!("setting permissions on {}", temp.display()))?;
+        }
+        std::fs::rename(&temp, &resolved)
+            .with_context(|| format!("publishing {}", resolved.display()))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    write_res
+}
+
+/// Follows a chain of symlinks at `target` (even if the final target does not
+/// yet exist) so atomic rename updates the symlink destination rather than
+/// replacing the symlink itself.
+fn resolve_symlink_target(target: &std::path::Path) -> Result<std::path::PathBuf> {
+    let mut current = target.to_path_buf();
+    for _ in 0..32 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = std::fs::read_link(&current)
+                    .with_context(|| format!("reading symlink {}", current.display()))?;
+                if link.is_absolute() {
+                    current = link;
+                } else {
+                    let base = current
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new("."));
+                    current = base.join(link);
+                }
+            }
+            _ => return Ok(current),
+        }
+    }
+    bail!("too many levels of symbolic links: {}", target.display())
+}
+
 /// The arguments of `rewind time`.
 #[derive(clap::Args)]
 pub(crate) struct TimeArgs {
@@ -91,12 +206,20 @@ pub(crate) fn time(home: &Home, args: TimeArgs) -> Result<ExitCode> {
 
     if let Some(path) = &args.perfetto {
         let bytes = rewind_trace::perfetto::trace(trace, &timing);
-        std::fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
-        eprintln!(
-            "wrote {} ({} KiB); open it at https://ui.perfetto.dev",
-            path.display(),
-            bytes.len() / 1024
-        );
+        if path == std::path::Path::new("-") {
+            use std::io::Write as _;
+            let mut out = std::io::stdout().lock();
+            out.write_all(&bytes)
+                .context("writing perfetto trace to stdout")?;
+            out.flush().context("flushing perfetto trace to stdout")?;
+        } else {
+            write_file_atomic(path, &bytes)?;
+            eprintln!(
+                "wrote {} ({} KiB); open it at https://ui.perfetto.dev",
+                path.display(),
+                bytes.len() / 1024
+            );
+        }
         return Ok(ExitCode::SUCCESS);
     }
     if args.folded {
