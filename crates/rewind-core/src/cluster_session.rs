@@ -521,6 +521,7 @@ pub(crate) const SAVED_SNAP_VERSION_V4: u32 = 4;
 const SAVED_SNAP_VERSION_V7: u32 = 7;
 const SAVED_SNAP_VERSION_V8: u32 = 8;
 const SAVED_SNAP_VERSION_V9: u32 = 9;
+const SAVED_SNAP_VERSION_V10: u32 = 10;
 /// 3: pre-CoW-disk snapshot bincode. 4: CoW-disk snapshot bincode, before
 /// coverage. 7: CoW-disk snapshot bincode followed by each keyframe's nodes'
 /// coverage carried from earlier boots in the v3 coverage layout. 8: v7
@@ -529,9 +530,11 @@ const SAVED_SNAP_VERSION_V9: u32 = 9;
 /// per-keyframe [`crate::cluster::ClusterVirtioExtensionV9`] carrying 6-device
 /// VirtIO state and pending vsock barrier waiters. 10: v8 followed by
 /// per-keyframe [`crate::cluster::ClusterVirtioExtension`] adding `virtio-blk`,
-/// `virtio-console`, and `virtio-rng`. Unshipped dev versions 5 and 6 are
-/// rejected fail-closed.
-const SAVED_SNAP_VERSION: u32 = 10;
+/// `virtio-console`, and `virtio-rng`. 11: v10 followed by per-keyframe
+/// [`crate::cluster::ClusterBranchExtension`] preserving active per-node
+/// schedules, reboot base seeds, and pending delayed branch faults. Unshipped
+/// dev versions 5 and 6 are rejected fail-closed.
+const SAVED_SNAP_VERSION: u32 = 11;
 
 /// Portable on-disk cluster snapshot metadata referencing content-addressed
 /// guest RAM pages in `home.store()`. Multiple independent worker processes can
@@ -587,6 +590,12 @@ fn encode_saved_snapshot(snap: &SavedClusterSnapshot) -> Result<Vec<u8>> {
         .map(crate::cluster::extract_virtio_ext)
         .collect();
     out.extend_from_slice(&bincode::serialize(&virtio_exts)?);
+    let branch_exts: Vec<_> = snap
+        .keyframes
+        .iter()
+        .map(crate::cluster::extract_branch_ext)
+        .collect::<Result<_>>()?;
+    out.extend_from_slice(&bincode::serialize(&branch_exts)?);
     Ok(out)
 }
 
@@ -688,6 +697,13 @@ fn validate_saved_snapshot_fields(raw: RawSavedSnapshot) -> Result<ValidatedSave
         .context("validating cluster manifest from saved snapshot")?;
     let recorded_faults: Vec<ScheduledFault> = serde_json::from_str(&raw.recorded_faults_json)
         .context("decoding recorded faults from saved snapshot")?;
+    for f in &recorded_faults {
+        if let FaultKind::ApplyBranch { branch } = &f.kind {
+            branch
+                .validate_no_nested_apply_branch()
+                .map_err(|msg| anyhow::anyhow!("saved cluster snapshot recorded_faults: {msg}"))?;
+        }
+    }
     let net_events: Vec<NetEvent> = serde_json::from_str(&raw.net_events_json)
         .context("decoding network events from saved snapshot")?;
 
@@ -763,7 +779,80 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
             .expect("four bytes"),
     );
     let raw = match version {
-        SAVED_SNAP_VERSION | SAVED_SNAP_VERSION_V9 => {
+        SAVED_SNAP_VERSION => {
+            let mut rest = &bytes[hdr..];
+            let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
+            let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> =
+                bincode::deserialize_from(&mut rest)?;
+            let switch_configs_json: Vec<Option<String>> =
+                bincode::deserialize_from(&mut rest)?;
+            let virtio_exts: Vec<crate::cluster::ClusterVirtioExtension> =
+                bincode::deserialize_from(&mut rest)?;
+            let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
+                crate::cluster::bincode_deserialize_exact(rest)?;
+            if carries.len() != snap.keyframes.len() {
+                bail!(
+                    "cluster snapshot carries coverage for {} keyframes, has {}",
+                    carries.len(),
+                    snap.keyframes.len()
+                );
+            }
+            if switch_configs_json.len() != snap.keyframes.len() {
+                bail!(
+                    "cluster snapshot carries switch_config for {} keyframes, has {}",
+                    switch_configs_json.len(),
+                    snap.keyframes.len()
+                );
+            }
+            if virtio_exts.len() != snap.keyframes.len() {
+                bail!(
+                    "cluster snapshot carries VirtIO extensions for {} keyframes, has {}",
+                    virtio_exts.len(),
+                    snap.keyframes.len()
+                );
+            }
+            if branch_exts.len() != snap.keyframes.len() {
+                bail!(
+                    "cluster snapshot carries branch extensions for {} keyframes, has {}",
+                    branch_exts.len(),
+                    snap.keyframes.len()
+                );
+            }
+            for ((((kf, c), sc_json), vext), bext) in snap
+                .keyframes
+                .iter_mut()
+                .zip(carries)
+                .zip(switch_configs_json)
+                .zip(virtio_exts)
+                .zip(branch_exts)
+            {
+                crate::cluster::restore_carries(kf, c)?;
+                kf.switch_config = sc_json
+                    .map(|json| {
+                        serde_json::from_str(&json)
+                            .context("decoding switch_config from saved cluster snapshot")
+                    })
+                    .transpose()?;
+                crate::cluster::restore_virtio_ext(kf, vext)?;
+                crate::cluster::restore_branch_ext(kf, bext)?;
+            }
+            RawSavedSnapshot {
+                manifest_json: snap.manifest_json,
+                keyframes: DecodedSavedKeyframes::Current(snap.keyframes),
+                node_encoders: snap.node_encoders,
+                node_kf_parents: snap.node_kf_parents,
+                node_kf_boots: snap.node_kf_boots,
+                next_kf_ns: snap.next_kf_ns,
+                recorded_faults_json: snap.recorded_faults_json,
+                node_records: snap.node_records,
+                net_events_json: snap.net_events_json,
+                statuses: snap.statuses,
+                buffers: snap.buffers,
+                signals: snap.signals,
+                consumed_signals: snap.consumed_signals,
+            }
+        }
+        SAVED_SNAP_VERSION_V10 | SAVED_SNAP_VERSION_V9 => {
             let mut rest = &bytes[hdr..];
             let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
             let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> =
@@ -1283,10 +1372,21 @@ impl ClusterSession {
     }
 
     /// Applies a fresh [`BranchConfig`] to the live cluster in place without
-    /// rewinding, matching `WarmCluster::run`'s multi-step lineage replay.
-    pub(crate) fn branch_in_place(&mut self, branch: &BranchConfig) -> Result<()> {
+    /// rewinding, matching `WarmCluster::run`'s multi-step lineage replay, and
+    /// records a step-pinned [`FaultKind::ApplyBranch`] so standalone replay
+    /// and keyframe seeking reproduce the exact branched execution.
+    pub fn branch_in_place(&mut self, branch: &BranchConfig) -> Result<()> {
+        let fault = ScheduledFault {
+            at_ns: self.cluster.cluster_ns(),
+            at_step: Some(self.cluster.cluster_step()),
+            kind: FaultKind::ApplyBranch {
+                branch: Box::new(branch.clone()),
+            },
+        };
         self.cluster
-            .branch_in_place_observed(branch, &mut self.recorder)
+            .branch_in_place_observed(branch, &mut self.recorder)?;
+        self.recorded_faults.push(fault);
+        Ok(())
     }
 
     /// Starts a new independent interactive cluster session directly from a
@@ -1583,7 +1683,21 @@ impl ClusterSession {
 
     fn capture_keyframe_now(&mut self) -> Result<()> {
         let step = self.cluster.cluster_step();
-        if self.keyframes.last().is_some_and(|k| k.cluster_step == step) {
+        let ns = self.cluster.cluster_ns();
+        if let Some(last) = self.keyframes.last_mut()
+            && last.cluster_step == step
+        {
+            if last.cluster_ns != ns {
+                // Idle advance moved `cluster_ns` forward without bumping
+                // `cluster_step`; update the tail keyframe's virtual time and
+                // switch snapshot in place so newer snapshots and finish()
+                // preserve the current clock without creating duplicate
+                // per-step keyframe filenames (earlier snapshots hold their
+                // own cloned `self.keyframes`).
+                last.cluster_ns = ns;
+                last.switch = self.cluster.switch_snapshot();
+                last.switch_config = Some(self.cluster.switch_config().clone());
+            }
             return Ok(());
         }
         if self.store.is_none() {
@@ -1959,10 +2073,11 @@ impl ClusterSession {
 
     /// Configures deterministic disk fault injection (I/O latency/jitter,
     /// deterministic `EIO` errors, partial-flush drops on crash, and mid-sector
-    /// torn writes on crash) on `node`'s paravirtual disk (`/dev/rwd0`).
+    /// torn writes on crash) on `node`'s virtual disk, recorded in the cluster
+    /// fault timeline for bit-for-bit replay.
     pub fn set_disk_faults(&mut self, node: &str, faults: DiskFaultConfig) -> Result<()> {
         let idx = self.node_index(node)?;
-        self.cluster.set_disk_faults(idx, faults)
+        self.apply_interactive_fault(FaultKind::SetDiskFaults { node: idx, faults })
     }
 
     /// Delays (clogs) all packets on `from -> to` (and optionally `to -> from`)
@@ -2657,15 +2772,38 @@ impl ClusterSession {
             .get(name)
             .with_context(|| format!("unknown cluster checkpoint {name:?}"))?
             .clone();
+        struct BranchNetCollector(Vec<NetEvent>);
+        impl ClusterObserver for BranchNetCollector {
+            fn net_event(&mut self, event: &NetEvent) {
+                self.0.push(event.clone());
+            }
+        }
+        let mut branch_events = BranchNetCollector(Vec::new());
         let stats = match branch {
-            Some(b) => self.cluster.rewind_with_branch(cp.id, b)?,
+            Some(b) => self
+                .cluster
+                .rewind_with_branch_observed(cp.id, b, &mut branch_events)?,
             None => self.cluster.rewind(cp.id)?,
         };
         self.cluster.set_node_encoders(&cp.branch.node_encoders);
-        let ns = cp.branch.cluster_ns;
-        let step = cp.branch.cluster_step;
+        let pre_ns = cp.branch.cluster_ns;
+        let pre_step = cp.branch.cluster_step;
         self.apply_branch_state(cp.branch);
-        Ok((ns, step, stats.pages_rewritten))
+        if let Some(b) = branch {
+            self.recorder.net_events.extend(branch_events.0);
+            self.recorded_faults.push(ScheduledFault {
+                at_ns: pre_ns,
+                at_step: Some(pre_step),
+                kind: FaultKind::ApplyBranch {
+                    branch: Box::new(b.clone()),
+                },
+            });
+        }
+        Ok((
+            self.cluster.cluster_ns(),
+            self.cluster.cluster_step(),
+            stats.pages_rewritten,
+        ))
     }
 
     /// Finalizes the session on disk as a standalone, bit-for-bit replayable
@@ -2675,10 +2813,23 @@ impl ClusterSession {
         verdict_override: Option<bool>,
         failure_reason: Option<String>,
     ) -> Result<ClusterRun> {
+        self.finish_if(verdict_override, failure_reason, |_, _| true)?
+            .ok_or_else(|| anyhow::anyhow!("unconditional finish skipped publication"))
+    }
+
+    /// Evaluates the session's final verdict and stop reason in memory and
+    /// publishes the recording to disk only when `should_publish` returns
+    /// `true`. When `should_publish` returns `false`, no files are written or
+    /// removed under `home.clusters()`.
+    pub fn finish_if(
+        &mut self,
+        verdict_override: Option<bool>,
+        failure_reason: Option<String>,
+        should_publish: impl FnOnce(&ClusterVerdict, ClusterStop) -> bool,
+    ) -> Result<Option<ClusterRun>> {
         if self.finished {
             bail!("cluster session is already finished");
         }
-        self.finished = true;
 
         if self.keyframes_mode == Keyframes::Take {
             self.capture_keyframe_now()?;
@@ -2775,6 +2926,11 @@ impl ClusterSession {
             }
         };
 
+        if !should_publish(&verdict, outcome.stop) {
+            self.finished = true;
+            return Ok(None);
+        }
+
         let skip_disk = self.keyframes_mode == Keyframes::Skip
             && match std::env::var("REWIND_SKIP_RECORD_IF_PASSED").as_deref() {
                 Ok("all" | "*") => true,
@@ -2783,17 +2939,25 @@ impl ClusterSession {
                 _ => false,
             };
 
+        struct StageDirGuard(Option<PathBuf>);
+        impl Drop for StageDirGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = fs::remove_dir_all(p);
+                }
+            }
+        }
+        let mut stage_guard = StageDirGuard(None);
         let trace_hash = if skip_disk {
             None
         } else {
-            if dir.exists() {
-                fs::remove_dir_all(&dir)?;
-            }
-            fs::create_dir_all(&dir)?;
+            let stage_dir = alloc_cluster_stage_dir(&self.home, id.as_str())?;
+            stage_guard.0 = Some(stage_dir.clone());
 
-            // Write per-node trace.bin files and binary network.bin.
+            // Write per-node trace.bin files and binary network.bin into the
+            // isolated staging directory before publishing atomically.
             for (idx, name) in self.node_names.iter().enumerate() {
-                let ndir = dir.join(CLUSTER_NODES_DIR).join(name);
+                let ndir = stage_dir.join(CLUSTER_NODES_DIR).join(name);
                 fs::create_dir_all(&ndir)?;
                 let mut writer = TraceWriter::new(File::create(
                     ndir.join(rewind_trace::manifest::TRACE),
@@ -2804,7 +2968,8 @@ impl ClusterSession {
                 writer.finish()?;
             }
             {
-                let mut net_log = NetLogWriter::new(File::create(dir.join(CLUSTER_NETWORK_LOG))?);
+                let mut net_log =
+                    NetLogWriter::new(File::create(stage_dir.join(CLUSTER_NETWORK_LOG))?);
                 for ev in &self.recorder.net_events {
                     net_log.record(ev)?;
                 }
@@ -2818,27 +2983,36 @@ impl ClusterSession {
                     .collect();
                 pinned_faults.sort_by_key(|f| (f.at_step.unwrap_or(0), f.at_ns));
 
-                for ckf in &mut self.keyframes {
+                for ckf in &self.keyframes {
                     // `next_timed_fault_idx` was already tracked live on the switch.
                     // Advance `next_pinned_fault_idx` to the count of interactive
                     // faults whose `at_step < ckf.cluster_step` (each `apply_fault_now`
                     // records `at_step = S` and immediately bumps `cluster_step` to
                     // `S + 1`, so strictly `<` is exact even for snapshot -> fault ->
-                    // snapshot sequences).
-                    ckf.switch.next_pinned_fault_idx = pinned_faults
+                    // snapshot sequences). Also sync `switch_config.faults` with the
+                    // full folded fault schedule so historical keyframe restores
+                    // fire interactive faults recorded after the keyframe.
+                    let mut out_ckf = ckf.clone();
+                    out_ckf.switch.next_pinned_fault_idx = pinned_faults
                         .iter()
-                        .take_while(|f| f.at_step.is_some_and(|s| s < ckf.cluster_step))
+                        .take_while(|f| f.at_step.is_some_and(|s| s < out_ckf.cluster_step))
                         .count();
-                    save_cluster_keyframe(&dir, ckf)?;
+                    let mut sc = out_ckf
+                        .switch_config
+                        .clone()
+                        .unwrap_or_else(|| net_cfg.clone());
+                    sc.faults = net_cfg.faults.clone();
+                    out_ckf.switch_config = Some(sc);
+                    save_cluster_keyframe(&stage_dir, &out_ckf)?;
                 }
             }
 
             // Compute combined trace hash and write per-node manifests.
             let mut hasher = blake3::Hasher::new();
-            hasher.update(&fs::read(dir.join(CLUSTER_NETWORK_LOG))?);
+            hasher.update(&fs::read(stage_dir.join(CLUSTER_NETWORK_LOG))?);
 
             for (idx, nm) in self.prepared.manifest.nodes.iter().enumerate() {
-                let ndir = dir.join(CLUSTER_NODES_DIR).join(&nm.name);
+                let ndir = stage_dir.join(CLUSTER_NODES_DIR).join(&nm.name);
                 let trace_bytes = fs::read(ndir.join(rewind_trace::manifest::TRACE))?;
                 hasher.update(&trace_bytes);
                 let node_trace_hash = blake3::hash(&trace_bytes).to_hex().to_string();
@@ -2907,12 +3081,23 @@ impl ClusterSession {
         manifest.probes = self.cluster.probes()?;
         manifest.buggify_sites = self.cluster.buggify_sites()?;
 
-        if !skip_disk {
-            crate::image::write_atomic(
-                &dir.join(CLUSTER_MANIFEST),
+        if !skip_disk
+            && let Some(stage_dir) = stage_guard.0.take()
+        {
+            let write_res = crate::image::write_atomic(
+                &stage_dir.join(CLUSTER_MANIFEST),
                 &serde_json::to_vec_pretty(&manifest)?,
-            )?;
+            );
+            if let Err(e) = write_res {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(e);
+            }
+            if let Err(e) = publish_staged_cluster_dir(&self.home, id.as_str(), &stage_dir, &dir) {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(e);
+            }
         }
+        self.finished = true;
 
         // If launched by `rewind cluster check -- <script>`, report the
         // recorded run ID and verdict back to the check coordinator.
@@ -2933,7 +3118,7 @@ impl ClusterSession {
             );
         }
 
-        Ok(ClusterRun { dir, manifest })
+        Ok(Some(ClusterRun { dir, manifest }))
     }
 }
 
@@ -3087,6 +3272,196 @@ fn decode_exit_code(raw: i32) -> i32 {
     }
 }
 
+fn cluster_staging_root(home: &Home) -> PathBuf {
+    home.clusters().join(".staging")
+}
+
+fn alloc_cluster_stage_dir(home: &Home, id: &str) -> Result<PathBuf> {
+    static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let staging_root = cluster_staging_root(home);
+    fs::create_dir_all(&staging_root)?;
+    let pid = std::process::id();
+    loop {
+        let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stage = staging_root.join(format!("{id}.{pid}.{seq}"));
+        match fs::create_dir(&stage) {
+            Ok(()) => return Ok(stage),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+fn is_dir_exists_err(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
+    ) || matches!(err.raw_os_error(), Some(libc::EEXIST | libc::ENOTEMPTY))
+}
+
+fn cluster_id_lock_path(home: &Home, id: &str) -> PathBuf {
+    cluster_staging_root(home).join(format!("{id}.lock"))
+}
+
+/// Acquires a shared cross-process read lease for cluster `id` so concurrent
+/// `publish_staged_cluster_dir` replacements wait until in-flight readers
+/// (`replay`, `seek_node`, `export_pcap`) finish reading the generation they
+/// opened. Returns `Ok(None)` on read-only homes where no publisher can write.
+pub(crate) fn lock_cluster_read(home: &Home, id: &str) -> Result<Option<File>> {
+    let staging_root = cluster_staging_root(home);
+    if let Err(e) = fs::create_dir_all(&staging_root) {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        ) {
+            return Ok(None);
+        }
+        return Err(e.into());
+    }
+    let lock_path = cluster_id_lock_path(home, id);
+    let file = match fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("opening cluster read lock {}", lock_path.display()));
+        }
+    };
+    file.lock_shared()
+        .with_context(|| format!("acquiring shared cluster read lock {}", lock_path.display()))?;
+    Ok(Some(file))
+}
+
+fn keyframe_filenames(dir: &Path) -> Option<Vec<std::ffi::OsString>> {
+    let kf_dir = dir.join(rewind_trace::cluster::CLUSTER_KEYFRAMES_DIR);
+    let entries = match fs::read_dir(&kf_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|e| e == rewind_trace::cluster::CLUSTER_KEYFRAME_EXT)
+        {
+            names.push(entry.file_name());
+        }
+    }
+    names.sort();
+    Some(names)
+}
+
+/// Returns `true` when `final_dir` already holds an equivalent recording to
+/// `stage_dir` (same manifest trace hash, verdict, outcome stop/coordinates,
+/// and keyframe set), allowing identical concurrent finishes (e.g. fan-out
+/// branches that fail before diverging) to succeed without perturbing readers.
+fn existing_cluster_matches_stage(stage_dir: &Path, final_dir: &Path) -> bool {
+    let Ok(stage_bytes) = fs::read(stage_dir.join(CLUSTER_MANIFEST)) else {
+        return false;
+    };
+    let Ok(final_bytes) = fs::read(final_dir.join(CLUSTER_MANIFEST)) else {
+        return false;
+    };
+    let Ok(stage_m) =
+        serde_json::from_slice::<rewind_trace::cluster::ClusterManifest>(&stage_bytes)
+    else {
+        return false;
+    };
+    let Ok(final_m) =
+        serde_json::from_slice::<rewind_trace::cluster::ClusterManifest>(&final_bytes)
+    else {
+        return false;
+    };
+    if stage_m.id != final_m.id
+        || stage_m.trace_hash != final_m.trace_hash
+        || stage_m.verdict != final_m.verdict
+    {
+        return false;
+    }
+    let outcome_eq = match (&stage_m.outcome, &final_m.outcome) {
+        (Some(a), Some(b)) => {
+            a.stop == b.stop && a.cluster_ns == b.cluster_ns && a.cluster_step == b.cluster_step
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    if !outcome_eq {
+        return false;
+    }
+    match (keyframe_filenames(stage_dir), keyframe_filenames(final_dir)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Atomically publishes a fully written staging cluster directory into
+/// `final_dir`. Safe across threads and processes when concurrent
+/// `ClusterSession::finish` calls publish the same cluster ID:
+/// - Acquires an exclusive per-ID lock (blocking until in-flight readers
+///   holding `lock_cluster_read` finish).
+/// - Leaves an already-equivalent `final_dir` untouched.
+/// - Replaces a differing `final_dir` only via single-syscall atomic directory
+///   exchange (`RENAME_SWAP` / `RENAME_EXCHANGE`); fails closed leaving
+///   `final_dir` intact if atomic exchange is unavailable on the filesystem.
+fn publish_staged_cluster_dir(
+    home: &Home,
+    id: &str,
+    stage_dir: &Path,
+    final_dir: &Path,
+) -> Result<()> {
+    let staging_root = cluster_staging_root(home);
+    fs::create_dir_all(&staging_root)?;
+    let lock_path = cluster_id_lock_path(home, id);
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("opening cluster publish lock {}", lock_path.display()))?;
+    lock_file
+        .lock()
+        .with_context(|| format!("acquiring cluster publish lock {}", lock_path.display()))?;
+
+    match fs::rename(stage_dir, final_dir) {
+        Ok(()) => Ok(()),
+        Err(e) if is_dir_exists_err(&e) => {
+            if existing_cluster_matches_stage(stage_dir, final_dir) {
+                let _ = fs::remove_dir_all(stage_dir);
+                return Ok(());
+            }
+            rewind_vmm::exchange_dirs_atomic(stage_dir, final_dir).with_context(|| {
+                format!(
+                    "atomically replacing cluster directory {} (existing recording preserved)",
+                    final_dir.display()
+                )
+            })?;
+            // `stage_dir` now holds the previous recording; remove it while
+            // still holding the exclusive per-ID lock.
+            let _ = fs::remove_dir_all(stage_dir);
+            Ok(())
+        }
+        Err(e) => Err(e)
+            .with_context(|| format!("publishing cluster directory {}", final_dir.display())),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> rewind_trace::cluster::ClusterManifest {
     use rewind_init::{Job, Output, Root, Sandbox};
@@ -3237,6 +3612,9 @@ mod saved_snapshot_tests {
             switch: NetSwitch::new(NetSwitchConfig::default()).snapshot(),
             nodes,
             switch_config: None,
+            node_schedules: Vec::new(),
+            node_base_seeds: Vec::new(),
+            dynamic_faults: Vec::new(),
         };
         SavedClusterSnapshot {
             manifest_json: serde_json::to_string(&manifest).expect("manifest json"),
@@ -3849,6 +4227,9 @@ mod saved_snapshot_tests {
             switch: NetSwitch::new(NetSwitchConfig::default()).snapshot(),
             nodes: Vec::new(),
             switch_config: None,
+            node_schedules: Vec::new(),
+            node_base_seeds: Vec::new(),
+            dynamic_faults: Vec::new(),
         };
         let make_state = |rec: &SessionRecorder, kfs: &[ClusterKeyframe], step: u64| {
             SessionBranchState {
@@ -4007,5 +4388,247 @@ mod saved_snapshot_tests {
         assert!(decode_saved_snapshot_live_assets(&bad_bytes).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn publish_staged_cluster_dir_handles_concurrent_same_id_race() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rewind-stage-race-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = Home::at(tmp.clone()).expect("create temp home");
+        let id = "aaaaaaaaaaaaaaaa";
+        let final_dir = home.clusters().join(id);
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for i in 0..8usize {
+                let h = home.clone();
+                let f = final_dir.clone();
+                handles.push(s.spawn(move || {
+                    for round in 0..4usize {
+                        let stage = alloc_cluster_stage_dir(&h, id).expect("alloc stage");
+                        fs::create_dir_all(stage.join("nodes/n0")).expect("mkdir nodes");
+                        fs::write(stage.join("nodes/n0/trace.bin"), format!("t-{i}-{round}"))
+                            .expect("write trace");
+                        fs::write(stage.join(CLUSTER_MANIFEST), format!("{{\"id\":\"{id}\"}}"))
+                            .expect("write manifest");
+                        publish_staged_cluster_dir(&h, id, &stage, &f)
+                            .expect("concurrent publish must succeed");
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.join().expect("publisher thread panicked");
+            }
+        });
+
+        assert!(final_dir.join(CLUSTER_MANIFEST).exists());
+        assert!(final_dir.join("nodes/n0/trace.bin").exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn alloc_cluster_stage_dir_skips_preexisting_dirty_directory() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rewind-stage-excl-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = Home::at(tmp.clone()).expect("create temp home");
+        let id = "bbbbbbbbbbbbbbbb";
+
+        let first = alloc_cluster_stage_dir(&home, id).expect("alloc first stage");
+        // Parse the allocated sequence number and pre-populate the next slot
+        // with a stale file to simulate PID reuse after an interrupted daemon.
+        let name = first.file_name().unwrap().to_string_lossy();
+        let seq: u64 = name.rsplit('.').next().unwrap().parse().unwrap();
+        let next_dirty = cluster_staging_root(&home).join(format!(
+            "{id}.{}.{}",
+            std::process::id(),
+            seq + 1
+        ));
+        fs::create_dir_all(&next_dirty).expect("pre-create dirty slot");
+        fs::write(next_dirty.join("stale.kf"), b"stale").expect("write stale file");
+
+        let second = alloc_cluster_stage_dir(&home, id).expect("alloc second stage");
+        assert_ne!(second, next_dirty, "must skip pre-existing dirty stage dir");
+        assert!(
+            fs::read_dir(&second).unwrap().next().is_none(),
+            "allocated stage directory must be freshly created and empty"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn publish_staged_cluster_dir_preserves_existing_recording_on_error() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rewind-stage-err-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = Home::at(tmp.clone()).expect("create temp home");
+        let id = "cccccccccccccccc";
+        let final_dir = home.clusters().join(id);
+
+        // Publish an initial valid recording.
+        let stage1 = alloc_cluster_stage_dir(&home, id).expect("alloc stage1");
+        fs::write(stage1.join(CLUSTER_MANIFEST), b"{\"id\":\"v1\"}").expect("write v1");
+        publish_staged_cluster_dir(&home, id, &stage1, &final_dir).expect("publish v1");
+
+        // Attempting to publish a non-existent stage must propagate the error
+        // (never silently succeeding because `final_dir/cluster.json` exists)
+        // and must leave the existing valid v1 recording intact.
+        let missing_stage = cluster_staging_root(&home).join("does-not-exist");
+        assert!(
+            publish_staged_cluster_dir(&home, id, &missing_stage, &final_dir).is_err(),
+            "publish failure must not silently succeed when an older manifest exists"
+        );
+        assert_eq!(
+            fs::read(final_dir.join(CLUSTER_MANIFEST)).expect("v1 manifest preserved"),
+            b"{\"id\":\"v1\"}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn publish_waits_for_shared_cluster_read_lease() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rewind-stage-lease-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = Home::at(tmp.clone()).expect("create temp home");
+        let id = "dddddddddddddddd";
+        let final_dir = home.clusters().join(id);
+
+        // Publish v1 with a keyframe file.
+        let stage1 = alloc_cluster_stage_dir(&home, id).expect("alloc stage1");
+        fs::create_dir_all(stage1.join("keyframes")).expect("mkdir kf");
+        fs::write(stage1.join("keyframes/0000000000000001.rwckf"), b"kf-v1")
+            .expect("write kf");
+        fs::write(stage1.join(CLUSTER_MANIFEST), b"{\"id\":\"v1\"}").expect("write v1");
+        publish_staged_cluster_dir(&home, id, &stage1, &final_dir).expect("publish v1");
+
+        // Hold a shared read lease while a background thread attempts to replace
+        // v1 with v2 (without keyframes).
+        let read_lease = lock_cluster_read(&home, id).expect("acquire read lease");
+        let published = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pub_flag = published.clone();
+        let h2 = home.clone();
+        let f2 = final_dir.clone();
+        let writer = std::thread::spawn(move || {
+            let stage2 = alloc_cluster_stage_dir(&h2, id).expect("alloc stage2");
+            fs::write(stage2.join(CLUSTER_MANIFEST), b"{\"id\":\"v2\"}").expect("write v2");
+            publish_staged_cluster_dir(&h2, id, &stage2, &f2).expect("publish v2");
+            pub_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !published.load(std::sync::atomic::Ordering::SeqCst),
+            "writer must wait while reader holds shared read lease"
+        );
+        // Keyframe enumerated before writer started must remain readable.
+        assert_eq!(
+            fs::read(final_dir.join("keyframes/0000000000000001.rwckf")).expect("read v1 kf"),
+            b"kf-v1"
+        );
+
+        drop(read_lease);
+        writer.join().expect("writer finished cleanly");
+        assert!(published.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            fs::read(final_dir.join(CLUSTER_MANIFEST)).expect("v2 manifest installed"),
+            b"{\"id\":\"v2\"}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn saved_snapshot_v11_roundtrips_branch_state_and_matches_gc_rejection() {
+        let mut snap = sample_snapshot(vec![sample_node_kf(None)]);
+        let sched = rewind_trace::schedule::Schedule {
+            seed: 55,
+            window: 7..u64::MAX,
+            ..Default::default()
+        };
+        snap.keyframes[0].node_schedules = vec![sched.clone()];
+        snap.keyframes[0].node_base_seeds = vec![0xcafe_babe];
+        snap.keyframes[0].dynamic_faults = vec![(900_000, FaultKind::Heal)];
+        let recorded = vec![ScheduledFault {
+            at_ns: 250_000,
+            at_step: Some(4),
+            kind: FaultKind::ApplyBranch {
+                branch: Box::new(BranchConfig {
+                    seed: 12,
+                    schedule: 3,
+                    ..Default::default()
+                }),
+            },
+        }];
+        snap.recorded_faults_json =
+            serde_json::to_string(&recorded).expect("encode recorded_faults");
+
+        let bytes = encode_saved_snapshot(&snap).expect("encode v11 snapshot");
+        let parsed = parse_and_validate_saved_snapshot(&bytes).expect("decode v11 snapshot");
+        let DecodedSavedKeyframes::Current(kfs) = parsed.keyframes else {
+            panic!("expected current keyframes");
+        };
+        assert_eq!(kfs[0].node_schedules, vec![sched]);
+        assert_eq!(kfs[0].node_base_seeds, vec![0xcafe_babe]);
+        assert_eq!(kfs[0].dynamic_faults, vec![(900_000, FaultKind::Heal)]);
+        assert_eq!(parsed.recorded_faults, recorded);
+        decode_saved_snapshot_live_assets(&bytes).expect("gc accepts valid v11 snapshot");
+
+        // Legacy v10 snapshot without ClusterBranchExtension decodes cleanly in restore and GC.
+        let mut v10 = SAVED_SNAP_MAGIC.to_vec();
+        v10.extend_from_slice(&SAVED_SNAP_VERSION_V10.to_le_bytes());
+        v10.extend_from_slice(&bincode::serialize(&snap).expect("v10 snap"));
+        v10.extend_from_slice(
+            &bincode::serialize(&vec![crate::cluster::keyframe_carries(&snap.keyframes[0])])
+                .expect("v10 carries"),
+        );
+        v10.extend_from_slice(&bincode::serialize(&vec![None::<String>]).expect("v10 sc"));
+        v10.extend_from_slice(
+            &bincode::serialize(&vec![crate::cluster::extract_virtio_ext(
+                &snap.keyframes[0],
+            )])
+            .expect("v10 virtio"),
+        );
+        let parsed_v10 = parse_and_validate_saved_snapshot(&v10).expect("decode legacy v10");
+        let DecodedSavedKeyframes::Current(kfs_v10) = parsed_v10.keyframes else {
+            panic!("expected current keyframes");
+        };
+        assert!(kfs_v10[0].node_schedules.is_empty());
+        decode_saved_snapshot_live_assets(&v10).expect("gc accepts legacy v10");
+
+        // Nested ApplyBranch in recorded_faults_json is rejected by both restore and GC.
+        let mut nested_snap = snap.clone();
+        nested_snap.recorded_faults_json = serde_json::to_string(&vec![ScheduledFault {
+            at_ns: 100,
+            at_step: Some(1),
+            kind: FaultKind::ApplyBranch {
+                branch: Box::new(BranchConfig {
+                    faults: vec![FaultKind::ApplyBranch {
+                        branch: Box::new(BranchConfig::default()),
+                    }],
+                    ..Default::default()
+                }),
+            },
+        }])
+        .expect("encode nested");
+        let nested_bytes = encode_saved_snapshot(&nested_snap).expect("encode nested snap");
+        assert!(parse_and_validate_saved_snapshot(&nested_bytes).is_err());
+        assert!(decode_saved_snapshot_live_assets(&nested_bytes).is_err());
+
+        // Truncation and trailing garbage rejected identically by restore and GC.
+        let mut trailing = bytes.clone();
+        trailing.push(0xff);
+        assert!(parse_and_validate_saved_snapshot(&trailing).is_err());
+        assert!(decode_saved_snapshot_live_assets(&trailing).is_err());
+        assert!(parse_and_validate_saved_snapshot(&bytes[..bytes.len() - 1]).is_err());
+        assert!(decode_saved_snapshot_live_assets(&bytes[..bytes.len() - 1]).is_err());
     }
 }

@@ -51,6 +51,7 @@ pub(crate) struct StagedInPlaceRestore {
     irqchips: Vec<Vec<u8>>,
     devices: DeviceState,
     trace: Vec<(u64, Vec<u8>)>,
+    pub(crate) schedule: Option<rewind_trace::schedule::Schedule>,
     rewritten: usize,
 }
 
@@ -354,10 +355,10 @@ impl Machine {
     /// Read-only check that checkpoint `id` is live on this machine and can be
     /// rewound to without mutating state.
     pub fn can_rewind(&self, id: CheckpointId) -> Result<()> {
-        if !self.checkpoints.taken.contains_key(&id) {
+        let Some(target) = self.checkpoints.taken.get(&id) else {
             bail!("unknown, invalidated, or released checkpoint id {}", id.0);
-        }
-        Ok(())
+        };
+        self.validate_state(&target.cpu, &target.irqchips, &target.devices)
     }
 
     /// Replaces the machine's active perturbation & guest-RNG reseed schedule
@@ -920,6 +921,7 @@ impl Machine {
             irqchips: last.irqchips.clone(),
             devices: last.devices.clone(),
             trace: trace.to_vec(),
+            schedule: None,
             rewritten,
         })
     }
@@ -1071,6 +1073,9 @@ impl Machine {
         if let Err(e) = apply_res {
             self.rollback_in_place(rollback);
             return Err(e);
+        }
+        if let Some(schedule) = staged.schedule {
+            self.dev.schedule = schedule;
         }
         self.cache_restored_origin_pages();
         Ok((staged.rewritten, rollback))

@@ -49,7 +49,8 @@ use crate::cluster::{
     TracedLogLine, TracedNetEvent, append_cluster_stop_failure, format_reason,
     judge_cluster_node_with_assertions,
 };
-use crate::coverage::{Feature, Point, Virgin, cluster_features};
+pub use crate::coverage::EdgeBuckets;
+use crate::coverage::{Feature, Point, Virgin, cluster_features_with};
 use crate::home::{Guest, Home};
 use crate::run::Keyframes;
 
@@ -151,6 +152,13 @@ pub struct BranchOutcome {
     /// Milliseconds into the exploration the run ended.
     #[serde(default)]
     pub at_ms: u64,
+    /// True when the run was cut short by the search's global `time_budget`
+    /// after already observing an independent guest failure (e.g. a failed
+    /// assertion), so reproduction/minimization matches the guest failures
+    /// without requiring the artificial budget timeout stop. Every field is
+    /// always serialized because worker IPC uses positional bincode framing.
+    #[serde(default)]
+    pub budget_cutoff: bool,
     /// Why the run could not be run to its end, if Rewind itself failed
     /// (the guest neither passed nor failed); its lineage reproduces it.
     #[serde(default)]
@@ -178,6 +186,7 @@ impl BranchOutcome {
             new_features: 0,
             corpus_entry: None,
             at_ms: 0,
+            budget_cutoff: false,
             error: Some(error),
         }
     }
@@ -447,6 +456,10 @@ enum ExploreReq {
         stop_at_step: Option<u64>,
         slice_ns: u64,
         root_until_ns: u64,
+        /// How SanCov (`Point::Edge`) hit counts are bucketed inside the worker.
+        edge_buckets: EdgeBuckets,
+        /// Per-node mask enabling SanCov edge scoring (`empty` = all nodes).
+        edge_node_mask: Vec<bool>,
     },
     /// Rewinds to the root and runs `steps`, each a branch (JSON) applied at
     /// its virtual time, reading coverage every `sample_ns`.
@@ -455,6 +468,11 @@ enum ExploreReq {
         sample_ns: Option<u64>,
         sancov_seen: bool,
         wall_timeout_ms: Option<u64>,
+        /// Optional host `CLOCK_MONOTONIC` nanosecond cutoff for the search's
+        /// global `time_budget`, enforced directly inside the worker so IPC or
+        /// descheduling latency cannot extend the budget.
+        #[serde(default)]
+        budget_deadline_mono_ns: Option<u64>,
         /// When set, captures post-fork probe, edge, network, and console
         /// traces starting at this cluster virtual timestamp.
         #[serde(default)]
@@ -524,9 +542,32 @@ struct Sampler {
     live_buggify: HashMap<(usize, u64), LiveBuggifySite>,
     /// Closed live intervals from earlier boots that crashed or rebooted.
     closed_buggify: Vec<DrawnSite>,
+    edge_buckets: EdgeBuckets,
+    /// Per-node mask enabling SanCov edge scoring (`empty` = all nodes).
+    edge_node_mask: Vec<bool>,
 }
 
 impl Sampler {
+    fn new(edge_buckets: EdgeBuckets, edge_node_mask: Vec<bool>) -> Self {
+        Self {
+            first_seen: HashMap::new(),
+            live_buggify: HashMap::new(),
+            closed_buggify: Vec::new(),
+            edge_buckets,
+            edge_node_mask,
+        }
+    }
+
+    fn edge_mask(&self) -> Option<&[bool]> {
+        (!self.edge_node_mask.is_empty()).then_some(self.edge_node_mask.as_slice())
+    }
+
+    fn edge_node_enabled(&self, node: usize) -> bool {
+        self.edge_node_mask
+            .is_empty()
+            || self.edge_node_mask.get(node).copied().unwrap_or(true)
+    }
+
     fn record_live_buggify(&mut self, now: u64, vm_gens: &[u64], live: &[Option<Coverage>]) {
         let mut ended = Vec::new();
         for (&(node_idx, hash), state) in &mut self.live_buggify {
@@ -597,7 +638,7 @@ impl Sampler {
     fn sample(&mut self, cluster: &Cluster) -> Result<()> {
         let now = cluster.cluster_ns();
         let coverage = cluster.coverage()?;
-        for f in cluster_features(&coverage) {
+        for f in cluster_features_with(&coverage, self.edge_buckets, self.edge_mask()) {
             self.first_seen.entry(f).or_insert(now);
         }
         let live = cluster.live_coverage()?;
@@ -638,31 +679,32 @@ impl Sampler {
             }
         }
         let mut point_first: BTreeMap<Point, u64> = BTreeMap::new();
-        let mut features: Vec<(Feature, u64)> = cluster_features(&coverage)
-            .into_iter()
-            .map(|f| {
-                let sampled = self.first_seen.get(&f).copied().unwrap_or(now);
-                let logged = match f.point {
-                    Point::Probe(hash) => crossings
-                        .get(f.node as usize)
-                        .and_then(|c| c.get(&(hash, f.bucket)).copied()),
-                    Point::Edge { .. } => None,
-                };
-                let ft = logged.map_or(sampled, |t| t.min(sampled));
-                let mut pt_t = ft;
-                if let Some(&st) = earliest_sampled_by_point.get(&f.point) {
-                    pt_t = pt_t.min(st);
-                }
-                if let Point::Probe(hash) = f.point
-                    && let Some(&lt) = earliest_logged_probe.get(&hash)
-                {
-                    pt_t = pt_t.min(lt);
-                }
-                let e = point_first.entry(f.point).or_insert(pt_t);
-                *e = (*e).min(pt_t);
-                (f, ft)
-            })
-            .collect();
+        let mut features: Vec<(Feature, u64)> =
+            cluster_features_with(&coverage, self.edge_buckets, self.edge_mask())
+                .into_iter()
+                .map(|f| {
+                    let sampled = self.first_seen.get(&f).copied().unwrap_or(now);
+                    let logged = match f.point {
+                        Point::Probe(hash) => crossings
+                            .get(f.node as usize)
+                            .and_then(|c| c.get(&(hash, f.bucket)).copied()),
+                        Point::Edge { .. } => None,
+                    };
+                    let ft = logged.map_or(sampled, |t| t.min(sampled));
+                    let mut pt_t = ft;
+                    if let Some(&st) = earliest_sampled_by_point.get(&f.point) {
+                        pt_t = pt_t.min(st);
+                    }
+                    if let Point::Probe(hash) = f.point
+                        && let Some(&lt) = earliest_logged_probe.get(&hash)
+                    {
+                        pt_t = pt_t.min(lt);
+                    }
+                    let e = point_first.entry(f.point).or_insert(pt_t);
+                    *e = (*e).min(pt_t);
+                    (f, ft)
+                })
+                .collect();
         features.sort_unstable();
         let mut names = BTreeMap::new();
         let mut max_values = Vec::new();
@@ -681,7 +723,14 @@ impl Sampler {
                     max_values.push((node as u16, site.hash, site.hits, site.calls.min(now)));
                 }
             }
-            stats.add(&cov.stats);
+            let mut node_stats = cov.stats;
+            if !self.edge_node_enabled(node) {
+                node_stats.sancov_modules = 0;
+                node_stats.sancov_partial = 0;
+                node_stats.sancov_lost = 0;
+                node_stats.modules_full = 0;
+            }
+            stats.add(&node_stats);
         }
         let buggify_sites = self.finish_live_buggify(now, &vm_gens, &live);
         let cross_node_pairs = extract_cross_node_pairs(
@@ -798,6 +847,10 @@ struct WarmCluster {
     forks: ForkCache<ClusterCheckpointId>,
     /// Tracks whether any guest has registered sancov edge counters.
     sancov_sampling: SancovSampling,
+    /// How SanCov (`Point::Edge`) hit counts are bucketed inside this worker.
+    edge_buckets: EdgeBuckets,
+    /// Per-node mask enabling SanCov edge scoring (`empty` = all nodes).
+    edge_node_mask: Vec<bool>,
 }
 
 /// How many fork moments a worker keeps checkpoints of. Each holds only the
@@ -1064,8 +1117,52 @@ impl WarmCluster {
         sample_ns: Option<u64>,
         sancov_seen: bool,
         wall_timeout_ms: Option<u64>,
+        budget_deadline_mono_ns: Option<u64>,
         capture_trace_from_ns: Option<u64>,
     ) -> Result<RunResult> {
+        let started = Instant::now();
+        let now_mono = rewind_vmm::monotonic_now_ns();
+        let (deadline, bounded_by_budget) = match effective_worker_deadline(
+            wall_timeout_ms,
+            budget_deadline_mono_ns,
+            now_mono,
+            started,
+        ) {
+            Some(v) => v,
+            None => {
+                // Global search `time_budget` already elapsed before this
+                // worker began running the trial; return immediately without
+                // starting guest execution.
+                let (seed, schedule) = raw_steps
+                    .last()
+                    .and_then(|(_, j)| serde_json::from_str::<BranchConfig>(j).ok())
+                    .map_or((0, 0), |b| (b.seed, b.schedule));
+                return Ok(RunResult {
+                    outcome: BranchOutcome {
+                        seed,
+                        schedule,
+                        passed: false,
+                        stop: ClusterStop::TimedOut,
+                        cluster_ns: self.cluster.cluster_ns(),
+                        cluster_step: self.cluster.cluster_step(),
+                        wall_ms: 0,
+                        rewind_us: 0,
+                        pages_rewritten: 0,
+                        failure_reasons: vec![crate::cluster::CLUSTER_WALL_TIMEOUT_REASON.into()],
+                        depth: raw_steps.len().saturating_sub(1),
+                        lineage: Vec::new(),
+                        features: 0,
+                        new_features: 0,
+                        corpus_entry: None,
+                        at_ms: 0,
+                        budget_cutoff: true,
+                        error: None,
+                    },
+                    coverage: RunCoverage::default(),
+                    trace: None,
+                });
+            }
+        };
         let steps: Vec<(u64, BranchConfig)> = raw_steps
             .iter()
             .map(|(at, json)| Ok((*at, serde_json::from_str(json)?)))
@@ -1079,8 +1176,6 @@ impl WarmCluster {
                     .is_none_or(|t| self.forks.entries[i].cluster_ns <= t)
             });
 
-        let started = Instant::now();
-        let deadline = wall_timeout_ms.map(|ms| started + Duration::from_millis(ms));
         let t_rewind = Instant::now();
         let (stats, mut observer, mut sampler, start_idx) = match kept {
             Some((i, resume_idx)) => {
@@ -1093,13 +1188,18 @@ impl WarmCluster {
             None => (
                 self.cluster.rewind(self.root)?,
                 self.root_observer.clone(),
-                Sampler::default(),
+                Sampler::new(self.edge_buckets, self.edge_node_mask.clone()),
                 0,
             ),
         };
-        let effective_sample_ns = self
-            .sancov_sampling
-            .effective_sample_ns(sample_ns, sancov_seen);
+        let any_edge_enabled =
+            self.edge_node_mask.is_empty() || self.edge_node_mask.iter().any(|&on| on);
+        let effective_sample_ns = if any_edge_enabled {
+            self.sancov_sampling
+                .effective_sample_ns(sample_ns, sancov_seen)
+        } else {
+            None
+        };
         let rewind_us = t_rewind.elapsed().as_micros() as u64;
         let mut trace_enabled = false;
         let mut actual_fork_ns = capture_trace_from_ns.unwrap_or(0);
@@ -1296,6 +1396,7 @@ impl WarmCluster {
                 new_features: 0,
                 corpus_entry: None,
                 at_ms: 0,
+                budget_cutoff: bounded_by_budget && outcome.stop == ClusterStop::TimedOut,
                 error: None,
             },
             coverage,
@@ -1308,7 +1409,12 @@ impl WarmCluster {
     /// Boots a cluster up to `root_until_ns`, recording warm-up assertions and
     /// exit marks in `root_observer`, and takes the shared in-RAM root
     /// checkpoint (#1365).
-    fn boot(config: ClusterConfig, root_until_ns: u64) -> Result<(WarmCluster, u64)> {
+    fn boot(
+        config: ClusterConfig,
+        root_until_ns: u64,
+        edge_buckets: EdgeBuckets,
+        edge_node_mask: Vec<bool>,
+    ) -> Result<(WarmCluster, u64)> {
         let stop_when = config.stop_when;
         let node_meta: Vec<(String, NodeRole)> = config
             .nodes
@@ -1347,6 +1453,8 @@ impl WarmCluster {
                 stop_when,
                 forks: ForkCache::default(),
                 sancov_sampling: SancovSampling::default(),
+                edge_buckets,
+                edge_node_mask,
             },
             boot_started.elapsed().as_millis() as u64,
         ))
@@ -1412,6 +1520,8 @@ pub fn run_explore_worker_stdio() -> Result<()> {
         stop_at_step,
         slice_ns,
         root_until_ns,
+        edge_buckets,
+        edge_node_mask,
     }) = read_frame::<_, ExploreReq>(&mut stdin)?
     else {
         return Ok(());
@@ -1431,7 +1541,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
             // oversubscribe cores.
             parallel: false,
         };
-        WarmCluster::boot(config, root_until_ns)
+        WarmCluster::boot(config, root_until_ns, edge_buckets, edge_node_mask)
     })();
     let (mut warm, boot_ms) = match warm {
         Ok(w) => w,
@@ -1456,6 +1566,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                 sample_ns,
                 sancov_seen,
                 wall_timeout_ms,
+                budget_deadline_mono_ns,
                 capture_trace_from_ns,
             } => {
                 let res = warm
@@ -1464,6 +1575,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                         sample_ns,
                         sancov_seen,
                         wall_timeout_ms,
+                        budget_deadline_mono_ns,
                         capture_trace_from_ns,
                     )
                     .map_err(|e| format!("{e:#}"));
@@ -1496,6 +1608,8 @@ impl WorkerHandle {
         base_config: &ClusterConfig,
         root_until_ns: u64,
         pin_cpu: Option<usize>,
+        edge_buckets: EdgeBuckets,
+        edge_node_mask: Vec<bool>,
     ) -> Result<Self> {
         if std::env::var_os(WORKER_ACTIVE_ENV).is_some() {
             bail!(
@@ -1547,6 +1661,8 @@ impl WorkerHandle {
                 stop_at_step: base_config.stop_at_step,
                 slice_ns: base_config.slice_ns,
                 root_until_ns,
+                edge_buckets,
+                edge_node_mask,
             },
         )?;
         match read_frame::<_, ExploreResp>(&mut handle.stdout)? {
@@ -1574,7 +1690,7 @@ impl WorkerHandle {
         sancov_seen: bool,
         wall_timeout_ms: Option<u64>,
     ) -> Result<std::result::Result<RunResult, String>> {
-        self.run_with_trace(steps, sample_ns, sancov_seen, wall_timeout_ms, None)
+        self.run_with_budget(steps, sample_ns, sancov_seen, wall_timeout_ms, None, None)
     }
 
     fn run_with_trace(
@@ -1583,6 +1699,25 @@ impl WorkerHandle {
         sample_ns: Option<u64>,
         sancov_seen: bool,
         wall_timeout_ms: Option<u64>,
+        capture_trace_from_ns: Option<u64>,
+    ) -> Result<std::result::Result<RunResult, String>> {
+        self.run_with_budget(
+            steps,
+            sample_ns,
+            sancov_seen,
+            wall_timeout_ms,
+            None,
+            capture_trace_from_ns,
+        )
+    }
+
+    fn run_with_budget(
+        &mut self,
+        steps: &[(u64, BranchConfig)],
+        sample_ns: Option<u64>,
+        sancov_seen: bool,
+        wall_timeout_ms: Option<u64>,
+        budget_deadline_mono_ns: Option<u64>,
         capture_trace_from_ns: Option<u64>,
     ) -> Result<std::result::Result<RunResult, String>> {
         let steps = steps
@@ -1599,6 +1734,7 @@ impl WorkerHandle {
                 sample_ns,
                 sancov_seen,
                 wall_timeout_ms,
+                budget_deadline_mono_ns,
                 capture_trace_from_ns,
             },
         )?;
@@ -2330,7 +2466,14 @@ impl<'a> Search<'a> {
                 && mf.best_picks() < 8
                 && mf.runs_at_best * 4 <= completed.max(4)
         });
+        let has_explicit_probe = self
+            .earliest
+            .keys()
+            .any(|f| matches!(f.point, Point::Probe(_)));
         let has_rare_feature = self.earliest.keys().any(|f| {
+            if has_explicit_probe && !matches!(f.point, Point::Probe(_)) {
+                return false;
+            }
             let inherited = self
                 .inherited_point_runs
                 .get(&f.point)
@@ -2958,14 +3101,28 @@ impl<'a> Search<'a> {
                 organic_points.insert(pt);
             }
         }
-        let mut brand_new_point = false;
+        let mut brand_new_probe = false;
+        let mut brand_new_edge = false;
         for pt in organic_points {
             let count = self.organic_point_runs.entry(pt).or_insert(0);
             if *count == 0 {
-                brand_new_point = true;
+                match pt {
+                    Point::Probe(_) => brand_new_probe = true,
+                    Point::Edge { .. } => brand_new_edge = true,
+                }
             }
             *count += 1;
         }
+        // When explicit `probe!` or `probe_max!` sites are present, do not let
+        // stray SanCov `Point::Edge` discoveries preempt active fork bursts or
+        // reset plateau tracking; pure-SanCov clusters without explicit probes
+        // keep full edge-driven burst preemption.
+        let has_explicit_probes = self
+            .organic_point_runs
+            .keys()
+            .any(|p| matches!(p, Point::Probe(_)))
+            || !self.max_frontier.is_empty();
+        let mut brand_new_point = brand_new_probe || (!has_explicit_probes && brand_new_edge);
         // Collapse continuous max-probes across nodes to each probe's peak
         // value and earliest timestamp in this run.
         let mut run_max: BTreeMap<u64, (u64, u64, u16)> = BTreeMap::new();
@@ -3362,11 +3519,31 @@ impl std::fmt::Debug for ExplorePool {
 impl ExplorePool {
     /// Spawns `worker_count` isolated worker processes (pinned to distinct
     /// allowed host CPUs on Linux) and boots each to `root_until_ns` in
-    /// parallel.
+    /// parallel using default coverage settings (presence-only SanCov edges on
+    /// all nodes).
     pub fn spawn(
         base_config: &ClusterConfig,
         root_until_ns: u64,
         worker_count: usize,
+    ) -> Result<Self> {
+        Self::spawn_with_coverage(
+            base_config,
+            root_until_ns,
+            worker_count,
+            EdgeBuckets::default(),
+            Vec::new(),
+        )
+    }
+
+    /// Spawns `worker_count` isolated worker processes with explicit SanCov
+    /// edge bucketing (`edge_buckets`) and per-node edge mask
+    /// (`edge_node_mask`, empty = all nodes enabled).
+    pub fn spawn_with_coverage(
+        base_config: &ClusterConfig,
+        root_until_ns: u64,
+        worker_count: usize,
+        edge_buckets: EdgeBuckets,
+        edge_node_mask: Vec<bool>,
     ) -> Result<Self> {
         let count = worker_count.max(1);
         let exe = match std::env::var_os("REWIND_EXPLORE_WORKER_BIN") {
@@ -3384,9 +3561,17 @@ impl ExplorePool {
                 .map(|wid| {
                     let exe_ref = &exe;
                     let cpus_ref = &pin_cpus;
+                    let mask = edge_node_mask.clone();
                     s.spawn(move || {
                         let pin = (!cpus_ref.is_empty()).then(|| cpus_ref[wid % cpus_ref.len()]);
-                        WorkerHandle::spawn_and_init(exe_ref, base_config, root_until_ns, pin)
+                        WorkerHandle::spawn_and_init(
+                            exe_ref,
+                            base_config,
+                            root_until_ns,
+                            pin,
+                            edge_buckets,
+                            mask,
+                        )
                     })
                 })
                 .collect();
@@ -3503,13 +3688,13 @@ impl ExplorePool {
         mut on_outcome: impl FnMut(&BranchOutcome),
     ) -> Result<SearchResult> {
         let first_wave = self.workers.len();
-        let search = Mutex::new(Search::new(
-            cfg,
-            self.root_ns(),
-            first_wave,
-            self.node_count,
-        ));
-        let timeout_ms = cfg.wall_timeout.map(|d| d.as_millis() as u64);
+        let search_state = Search::new(cfg, self.root_ns(), first_wave, self.node_count);
+        let budget_deadline_mono_ns = cfg.time_budget.map(|b| {
+            rewind_vmm::monotonic_now_ns()
+                .saturating_add(b.as_nanos().min(u128::from(u64::MAX)) as u64)
+        });
+        let wall_timeout_ms = cfg.wall_timeout.map(|d| (d.as_millis() as u64).max(1));
+        let search = Mutex::new(search_state);
         let sample_ns = match cfg.mode {
             ExploreMode::Guided => cfg.sample_ns,
             ExploreMode::Flat => None,
@@ -3525,6 +3710,11 @@ impl ExplorePool {
                     loop {
                         let (job, steps, sancov_seen) = {
                             let mut st = search.lock().expect("explore search lock");
+                            if budget_deadline_mono_ns
+                                .is_some_and(|dl| rewind_vmm::monotonic_now_ns() >= dl)
+                            {
+                                break;
+                            }
                             let Some(job) = st.next_job_in_burst(wid, &mut burst, FORK_BURST)
                             else {
                                 break;
@@ -3533,9 +3723,34 @@ impl ExplorePool {
                             let sancov_seen = st.sancov.sancov_modules > 0;
                             (job, steps, sancov_seen)
                         };
-                        let res = worker
-                            .run(&steps, sample_ns, sancov_seen, timeout_ms)
-                            .map(|r| {
+                        if budget_deadline_mono_ns
+                            .is_some_and(|dl| rewind_vmm::monotonic_now_ns() >= dl)
+                        {
+                            break;
+                        }
+                        let mut run_out = worker.run_with_budget(
+                            &steps,
+                            sample_ns,
+                            sancov_seen,
+                            wall_timeout_ms,
+                            budget_deadline_mono_ns,
+                            None,
+                        );
+                        // A trial interrupted because the overall `time_budget`
+                        // elapsed (not the per-branch `wall_timeout`) should
+                        // not record a synthetic `TimedOut` failure, but must
+                        // still preserve any independent guest failure (failed
+                        // assertion or nonzero exit) observed before the cutoff.
+                        let mut stop_after_budget = false;
+                        if let Ok(Ok(ref mut r)) = run_out
+                            && r.outcome.budget_cutoff
+                        {
+                            stop_after_budget = true;
+                            if discard_budget_only_timeout(&mut r.outcome) {
+                                break;
+                            }
+                        }
+                        let res = run_out.map(|r| {
                             let mut st = search.lock().expect("explore search lock");
                             match r {
                                 Ok(r) => st.take(job, r),
@@ -3543,7 +3758,7 @@ impl ExplorePool {
                             }
                         });
                         let failed = res.is_err();
-                        if tx.send(res).is_err() || failed {
+                        if tx.send(res).is_err() || failed || stop_after_budget {
                             break;
                         }
                     }
@@ -4102,7 +4317,8 @@ pub fn replay_minimized_reproducer(
     }
     let root_until_ns = repro.warm_ms.saturating_mul(1_000_000);
     let base_cfg = template.materialize_config(repro.seed, 0, 0..u64::MAX, false, false, false);
-    let (mut warm, _root_step) = WarmCluster::boot(base_cfg, root_until_ns)?;
+    let (mut warm, _root_step) =
+        WarmCluster::boot(base_cfg, root_until_ns, EdgeBuckets::default(), Vec::new())?;
     let raw_steps: Vec<(u64, String)> = repro
         .lineage
         .iter()
@@ -4112,7 +4328,7 @@ pub fn replay_minimized_reproducer(
         })
         .collect::<Result<_>>()?;
     let timeout_ms = effective_timeout.map(|d| d.as_millis() as u64);
-    let mut run = warm.run(&raw_steps, None, false, timeout_ms, None)?;
+    let mut run = warm.run(&raw_steps, None, false, timeout_ms, None, None)?;
     run.outcome.lineage = repro.lineage.clone();
     run.outcome.depth = repro.lineage.len().saturating_sub(1);
     Ok(run.outcome)
@@ -4138,11 +4354,28 @@ struct MinimizeSummary {
 
 /// Single authority for exact failure equivalence during minimization and
 /// divergence diffing.
+///
+/// When `target.budget_cutoff` is set, the original trial observed real guest
+/// failures (e.g. failed assertions) before the global search `time_budget`
+/// interrupted it; an unconstrained rerun matches if it reproduces all of those
+/// independent guest failures (ignoring any synthetic host wall-timeout reason
+/// and regardless of whether the rerun completes or times out later).
 fn outcome_matches_failure(candidate: &BranchOutcome, target: &BranchOutcome) -> bool {
-    candidate.failed()
-        && candidate.stop == target.stop
-        && !candidate.failure_reasons.is_empty()
-        && candidate.failure_reasons == target.failure_reasons
+    if !candidate.failed() || target.failure_reasons.is_empty() || candidate.failure_reasons.is_empty() {
+        return false;
+    }
+    if target.budget_cutoff {
+        return reasons_match_budget_cutoff(&candidate.failure_reasons, &target.failure_reasons);
+    }
+    candidate.stop == target.stop && candidate.failure_reasons == target.failure_reasons
+}
+
+fn reasons_match_budget_cutoff(candidate_reasons: &[String], target_reasons: &[String]) -> bool {
+    let cand_guest: Vec<&String> = candidate_reasons
+        .iter()
+        .filter(|r| r.as_str() != crate::cluster::CLUSTER_WALL_TIMEOUT_REASON)
+        .collect();
+    !cand_guest.is_empty() && target_reasons.iter().all(|t| cand_guest.contains(&t))
 }
 
 fn lineage_mutation_count(lineage: &[LineageStep]) -> usize {
@@ -4946,6 +5179,95 @@ fn write_reproducer_atomic(path: &Path, repro: &MinimizedReproducer) -> Result<(
     Ok(())
 }
 
+/// Which nodes contribute sanitizer-coverage (`Point::Edge`) features during
+/// exploration. Explicit `probe!`, `probe_max!`, and `BUGGIFY` sites are
+/// always collected on every node regardless of this filter.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SancovFilter {
+    /// Collect SanCov edges from all nodes (default).
+    #[default]
+    All,
+    /// Collect SanCov edges only from `service` nodes (excluding `driver` noise).
+    Services,
+    /// Disable SanCov edge scoring on all nodes (explicit probes and BUGGIFY only).
+    None,
+    /// Collect SanCov edges only from the named nodes.
+    Nodes(Vec<String>),
+}
+
+impl SancovFilter {
+    /// Parses a named scope (`"all"`, `"services"`, `"none"`) and optional
+    /// explicit node list into a single validated [`SancovFilter`].
+    pub fn from_scope_and_nodes(
+        scope: Option<&str>,
+        nodes: Option<Vec<String>>,
+    ) -> Result<Self> {
+        let scope_str = scope.unwrap_or("all");
+        if let Some(names) = nodes {
+            if scope_str != "all" {
+                bail!(
+                    "cannot combine sancov scope {scope_str:?} with explicit sancov_nodes"
+                );
+            }
+            if names.is_empty() {
+                bail!("sancov_nodes must not be empty (use sancov=\"none\" to disable SanCov edges)");
+            }
+            return Ok(SancovFilter::Nodes(names));
+        }
+        match scope_str {
+            "all" => Ok(SancovFilter::All),
+            "services" | "service" => Ok(SancovFilter::Services),
+            "none" => Ok(SancovFilter::None),
+            other => bail!(
+                "unknown sancov filter {other:?} (expected `all`, `services`, or `none`)"
+            ),
+        }
+    }
+
+    /// Resolves this filter into a per-node boolean mask for `nodes`, failing
+    /// closed if any explicitly named node does not exist in the cluster.
+    pub fn resolve_node_mask(&self, nodes: &[ClusterNodeConfig]) -> Result<Vec<bool>> {
+        let meta: Vec<(&str, NodeRole)> = nodes
+            .iter()
+            .map(|n| (n.name.as_str(), n.role))
+            .collect();
+        self.resolve_node_mask_meta(&meta)
+    }
+
+    fn resolve_node_mask_meta(&self, nodes: &[(&str, NodeRole)]) -> Result<Vec<bool>> {
+        match self {
+            SancovFilter::All => Ok(vec![true; nodes.len()]),
+            SancovFilter::Services => {
+                Ok(nodes.iter().map(|(_, role)| *role == NodeRole::Service).collect())
+            }
+            SancovFilter::None => Ok(vec![false; nodes.len()]),
+            SancovFilter::Nodes(names) => {
+                if names.is_empty() {
+                    bail!(
+                        "sancov_nodes must not be empty (use sancov=\"none\" to disable SanCov edges)"
+                    );
+                }
+                let mut mask = vec![false; nodes.len()];
+                for name in names {
+                    let idx = nodes
+                        .iter()
+                        .position(|(n, _)| *n == name.as_str())
+                        .with_context(|| {
+                            let known: Vec<&str> = nodes.iter().map(|(n, _)| *n).collect();
+                            format!(
+                                "unknown sancov node {name:?} (cluster nodes: {})",
+                                known.join(", ")
+                            )
+                        })?;
+                    mask[idx] = true;
+                }
+                Ok(mask)
+            }
+        }
+    }
+}
+
 /// High-level options for [`explore_cluster_spec`] (shared by CLI
 /// `rewind cluster explore` and gRPC `ClusterService.Explore`).
 #[derive(Clone, Debug)]
@@ -4957,6 +5279,11 @@ pub struct ExploreSpecOptions {
     pub time_budget: Option<Duration>,
     /// Coverage sample interval in cluster virtual time (guided mode).
     pub sample_ms: u64,
+    /// How SanCov (`Point::Edge`) hit counts are bucketed (defaults to 1-bit
+    /// presence; explicit `probe!` sites always keep full 8-bit AFL buckets).
+    pub edge_buckets: EdgeBuckets,
+    /// Which nodes contribute SanCov (`Point::Edge`) features.
+    pub sancov_filter: SancovFilter,
     pub seed: u64,
     pub jobs: usize,
     pub epoch: Option<u64>,
@@ -5063,7 +5390,19 @@ fn recorded_matches_failure(recorded: &ClusterVerdict, explored: &BranchOutcome)
     if !explored.failed() || reasons.is_empty() || explored.failure_reasons.is_empty() {
         return false;
     }
+    if explored.budget_cutoff {
+        return reasons_match_budget_cutoff(reasons, &explored.failure_reasons);
+    }
     reasons == &explored.failure_reasons
+}
+
+fn recorded_matches_failure_with_stop(
+    recorded: &ClusterVerdict,
+    stop: ClusterStop,
+    explored: &BranchOutcome,
+) -> bool {
+    let stop_matches = explored.budget_cutoff || stop == explored.stop;
+    stop_matches && recorded_matches_failure(recorded, explored)
 }
 
 /// Replays a failing exploration lineage from the exact baseline warm prefix
@@ -5118,18 +5457,12 @@ fn record_failing_lineage(
     if !stopped {
         session.advance(None, None, remaining(deadline))?;
     }
-    let run = session.finish(None, None)?;
-    let stop_matches = run
-        .manifest
-        .outcome
-        .as_ref()
-        .is_some_and(|o| o.stop == format!("{:?}", fail.stop));
-    if recorded_matches_failure(&run.manifest.verdict, fail) && stop_matches {
-        Ok(Some(run.manifest.id.as_str().to_string()))
-    } else {
-        let _ = std::fs::remove_dir_all(&run.dir);
-        Ok(None)
-    }
+    // Validate verdict & stop before publishing so a mismatch never writes or
+    // deletes another publisher's recording under `home.clusters()`.
+    let run = session.finish_if(None, None, |verdict, stop| {
+        recorded_matches_failure_with_stop(verdict, stop, fail)
+    })?;
+    Ok(run.map(|r| r.manifest.id.as_str().to_string()))
 }
 
 /// Warm multi-process exploration of a [`ClusterSpecFile`], flat or
@@ -5223,8 +5556,15 @@ pub fn explore_cluster_spec(
         );
     }
 
+    let edge_node_mask = opts.sancov_filter.resolve_node_mask(&base_cfg.nodes)?;
     let workers = opts.jobs.max(1).min(opts.branches.max(1));
-    let mut pool = ExplorePool::spawn(&base_cfg, root_until_ns, workers)?;
+    let mut pool = ExplorePool::spawn_with_coverage(
+        &base_cfg,
+        root_until_ns,
+        workers,
+        opts.edge_buckets,
+        edge_node_mask,
+    )?;
     let boot_ms = pool.avg_boot_ms();
 
     let cfg = SearchConfig {
@@ -5407,6 +5747,55 @@ pub fn explore_cluster_spec(
     })
 }
 
+/// Computes the worker-side execution deadline from the per-branch
+/// `wall_timeout_ms` and the search-wide `CLOCK_MONOTONIC` nanosecond cutoff
+/// `budget_deadline_mono_ns`.
+///
+/// Enforcing the monotonic cutoff directly in the worker process ensures IPC
+/// serialization, pipe buffering, and worker descheduling cannot extend the
+/// global `time_budget`. Returns `None` once `now_mono_ns >= budget_deadline_mono_ns`,
+/// `Some((deadline, true))` when `budget_deadline_mono_ns` caps the branch
+/// sooner than `wall_timeout_ms`, and `Some((deadline, false))` when
+/// `wall_timeout_ms` (or unbounded execution) governs the branch.
+fn effective_worker_deadline(
+    wall_timeout_ms: Option<u64>,
+    budget_deadline_mono_ns: Option<u64>,
+    now_mono_ns: u64,
+    started: Instant,
+) -> Option<(Option<Instant>, bool)> {
+    let wall_dur = wall_timeout_ms.map(Duration::from_millis);
+    let Some(dl_mono) = budget_deadline_mono_ns else {
+        return Some((wall_dur.map(|d| started + d), false));
+    };
+    let rem_ns = dl_mono.saturating_sub(now_mono_ns);
+    if rem_ns == 0 {
+        return None;
+    }
+    let rem_dur = Duration::from_nanos(rem_ns);
+    match wall_dur {
+        Some(w) if w <= rem_dur => Some((Some(started + w), false)),
+        _ => Some((Some(started + rem_dur), true)),
+    }
+}
+
+/// Strips the synthetic host wall-timeout reason from a branch interrupted by
+/// the global `time_budget`. Returns `true` if no independent guest failures
+/// remain (so the incomplete trial should be discarded), or `false` if a real
+/// assertion/exit failure was already observed and must be kept (with
+/// `budget_cutoff = true` so reproduction and minimization match it cleanly).
+fn discard_budget_only_timeout(outcome: &mut BranchOutcome) -> bool {
+    outcome
+        .failure_reasons
+        .retain(|reason| reason != crate::cluster::CLUSTER_WALL_TIMEOUT_REASON);
+    if outcome.failure_reasons.is_empty() {
+        true
+    } else {
+        outcome.passed = false;
+        outcome.budget_cutoff = true;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5520,6 +5909,10 @@ mod tests {
             net_truncated: false,
             log_truncated: false,
         });
+        let mut budget_cut = forced.clone();
+        budget_cut.outcome.passed = false;
+        budget_cut.outcome.budget_cutoff = true;
+        budget_cut.outcome.failure_reasons = vec!["node n0: failed assertion x".into()];
         for run in [
             RunResult {
                 outcome: errored,
@@ -5527,6 +5920,7 @@ mod tests {
                 trace: None,
             },
             forced,
+            budget_cut,
         ] {
             let mut buf = Vec::new();
             write_frame(&mut buf, &ExploreResp::Run(Box::new(Ok(run.clone()))))
@@ -5538,6 +5932,7 @@ mod tests {
             };
             let back = (*back).expect("a run");
             assert_eq!(back.outcome.lineage, run.outcome.lineage);
+            assert_eq!(back.outcome.budget_cutoff, run.outcome.budget_cutoff);
             assert_eq!(back.outcome.error, run.outcome.error);
             assert_eq!(back.coverage.features, run.coverage.features);
             assert_eq!(back.coverage.max_values, run.coverage.max_values);
@@ -5545,6 +5940,62 @@ mod tests {
                 back.trace.as_ref().map(|t| &t.net_events),
                 run.trace.as_ref().map(|t| &t.net_events)
             );
+        }
+        for deadline in [None, Some(123_456_789)] {
+            let mut buf = Vec::new();
+            write_frame(
+                &mut buf,
+                &ExploreReq::Run {
+                    steps: vec![(0, "{}".into())],
+                    sample_ns: Some(1_000_000),
+                    sancov_seen: true,
+                    wall_timeout_ms: Some(5_000),
+                    budget_deadline_mono_ns: deadline,
+                    capture_trace_from_ns: Some(500),
+                },
+            )
+            .expect("writing req frame");
+            let Some(ExploreReq::Run {
+                budget_deadline_mono_ns,
+                capture_trace_from_ns,
+                ..
+            }) = read_frame::<_, ExploreReq>(&mut buf.as_slice()).expect("reading req frame")
+            else {
+                panic!("not a run req frame");
+            };
+            assert_eq!(budget_deadline_mono_ns, deadline);
+            assert_eq!(capture_trace_from_ns, Some(500));
+        }
+        for (eb, mask) in [
+            (EdgeBuckets::Presence, vec![true, false]),
+            (EdgeBuckets::Afl, Vec::new()),
+        ] {
+            let mut buf = Vec::new();
+            write_frame(
+                &mut buf,
+                &ExploreReq::Init {
+                    nodes: Vec::new(),
+                    network_json: "{}".into(),
+                    stop_when: StopWhen::All,
+                    max_virtual_ns: Some(10_000),
+                    stop_at_step: None,
+                    slice_ns: 1_000,
+                    root_until_ns: 500,
+                    edge_buckets: eb,
+                    edge_node_mask: mask.clone(),
+                },
+            )
+            .expect("writing init frame");
+            let Some(ExploreReq::Init {
+                edge_buckets,
+                edge_node_mask,
+                ..
+            }) = read_frame::<_, ExploreReq>(&mut buf.as_slice()).expect("reading init frame")
+            else {
+                panic!("not an init req frame");
+            };
+            assert_eq!(edge_buckets, eb);
+            assert_eq!(edge_node_mask, mask);
         }
     }
 
@@ -5583,6 +6034,7 @@ mod tests {
                 new_features: 0,
                 corpus_entry: None,
                 at_ms: 0,
+                budget_cutoff: false,
                 error: None,
             },
             coverage: RunCoverage {
@@ -6655,7 +7107,14 @@ mod tests {
             slice_ns: 1_000_000,
             parallel: false,
         };
-        let err = WorkerHandle::spawn_and_init(&true_bin, &base_cfg, 0, None)
+        let err = WorkerHandle::spawn_and_init(
+            &true_bin,
+            &base_cfg,
+            0,
+            None,
+            EdgeBuckets::default(),
+            Vec::new(),
+        )
             .err()
             .expect("EOF worker must fail startup");
         assert!(
@@ -6883,7 +7342,13 @@ mod tests {
         // Warm up past the assertion (emitted immediately) while the guest is
         // still inside its 120ms sleep.
         let (mut warm, _) =
-            WarmCluster::boot(prep.cluster_config, 50_000_000).expect("warm boot");
+            WarmCluster::boot(
+                prep.cluster_config,
+                50_000_000,
+                EdgeBuckets::default(),
+                Vec::new(),
+            )
+            .expect("warm boot");
         assert!(
             !warm.root_observer.failed_assertions[0].is_empty(),
             "root_observer must capture pre-root failed assertion"
@@ -6897,7 +7362,7 @@ mod tests {
             };
             let raw = vec![(warm.root_ns, serde_json::to_string(&b).unwrap())];
             let res = warm
-                .run(&raw, None, false, Some(30_000), None)
+                .run(&raw, None, false, Some(30_000), None, None)
                 .expect("branch run");
             assert!(
                 !res.outcome.passed,
@@ -7297,6 +7762,7 @@ mod tests {
             new_features: 0,
             corpus_entry: None,
             at_ms: 0,
+            budget_cutoff: false,
             error: None,
         };
 
@@ -7453,6 +7919,7 @@ mod tests {
             new_features: 0,
             corpus_entry: None,
             at_ms: 0,
+            budget_cutoff: false,
             error: None,
         };
 
@@ -7528,6 +7995,7 @@ mod tests {
             new_features: 0,
             corpus_entry: None,
             at_ms: 0,
+            budget_cutoff: false,
             error: None,
         };
 
@@ -7934,6 +8402,7 @@ mod tests {
             new_features: 0,
             corpus_entry: None,
             at_ms: 0,
+            budget_cutoff: false,
             error: None,
         };
         let cands = select_passing_sibling_candidates(
@@ -8044,5 +8513,241 @@ mod tests {
             "reproducer without base_cluster_id must fail closed on load (#1584)"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_worker_deadline_enforces_monotonic_budget_across_ipc() {
+        let started = Instant::now();
+        let now_mono = 10_000_000_000u64;
+        // Neither wall_timeout nor budget: unbounded.
+        assert_eq!(
+            effective_worker_deadline(None, None, now_mono, started),
+            Some((None, false))
+        );
+        // Only wall_timeout: governed by wall_timeout.
+        assert_eq!(
+            effective_worker_deadline(Some(500), None, now_mono, started),
+            Some((Some(started + Duration::from_millis(500)), false))
+        );
+        // Only monotonic budget: bounded by remaining budget.
+        assert_eq!(
+            effective_worker_deadline(None, Some(now_mono + 1_200_000_000), now_mono, started),
+            Some((Some(started + Duration::from_millis(1200)), true))
+        );
+        // wall_timeout shorter than remaining budget: wall_timeout wins.
+        assert_eq!(
+            effective_worker_deadline(Some(500), Some(now_mono + 1_200_000_000), now_mono, started),
+            Some((Some(started + Duration::from_millis(500)), false))
+        );
+        // Remaining budget shorter than wall_timeout (e.g. after IPC delay): budget wins.
+        assert_eq!(
+            effective_worker_deadline(Some(2000), Some(now_mono + 300_000_000), now_mono, started),
+            Some((Some(started + Duration::from_millis(300)), true))
+        );
+        // Expired monotonic cutoff (e.g. worker descheduled past cutoff) returns None.
+        assert_eq!(
+            effective_worker_deadline(Some(2000), Some(now_mono), now_mono, started),
+            None
+        );
+        assert_eq!(
+            effective_worker_deadline(None, Some(now_mono - 10_000_000), now_mono, started),
+            None
+        );
+    }
+
+    #[test]
+    fn budget_timeout_preserves_independent_observed_failures_and_matches_reruns() {
+        let mut pure_timeout = BranchOutcome {
+            seed: 1,
+            schedule: 1,
+            passed: false,
+            stop: ClusterStop::TimedOut,
+            cluster_ns: 10_000,
+            cluster_step: 5,
+            wall_ms: 100,
+            rewind_us: 10,
+            pages_rewritten: 0,
+            failure_reasons: vec![crate::cluster::CLUSTER_WALL_TIMEOUT_REASON.into()],
+            depth: 0,
+            lineage: Vec::new(),
+            features: 0,
+            new_features: 0,
+            corpus_entry: None,
+            at_ms: 0,
+            budget_cutoff: true,
+            error: None,
+        };
+        assert!(
+            discard_budget_only_timeout(&mut pure_timeout),
+            "budget-only timeout without guest failures must be discarded"
+        );
+
+        let mut with_assertion = BranchOutcome {
+            failure_reasons: vec![
+                "node n0: failed assertion invariant_x".into(),
+                crate::cluster::CLUSTER_WALL_TIMEOUT_REASON.into(),
+            ],
+            ..pure_timeout
+        };
+        assert!(
+            !discard_budget_only_timeout(&mut with_assertion),
+            "budget timeout must preserve already observed guest failures"
+        );
+        assert!(!with_assertion.passed);
+        assert!(with_assertion.budget_cutoff);
+        assert_eq!(
+            with_assertion.failure_reasons,
+            vec!["node n0: failed assertion invariant_x".to_string()]
+        );
+
+        // Unconstrained rerun that finishes cleanly with the same assertion must match.
+        let completed_rerun = BranchOutcome {
+            stop: ClusterStop::Completed,
+            budget_cutoff: false,
+            failure_reasons: vec!["node n0: failed assertion invariant_x".into()],
+            ..with_assertion.clone()
+        };
+        assert!(outcome_matches_failure(&completed_rerun, &with_assertion));
+        assert!(recorded_matches_failure_with_stop(
+            &ClusterVerdict::Failed {
+                reasons: completed_rerun.failure_reasons.clone(),
+            },
+            ClusterStop::Completed,
+            &with_assertion,
+        ));
+
+        // Unconstrained rerun that hits wall_timeout after emitting the same assertion must also match.
+        let timed_out_rerun = BranchOutcome {
+            stop: ClusterStop::TimedOut,
+            budget_cutoff: false,
+            failure_reasons: vec![
+                "node n0: failed assertion invariant_x".into(),
+                crate::cluster::CLUSTER_WALL_TIMEOUT_REASON.into(),
+            ],
+            ..with_assertion.clone()
+        };
+        assert!(outcome_matches_failure(&timed_out_rerun, &with_assertion));
+        assert!(recorded_matches_failure_with_stop(
+            &ClusterVerdict::Failed {
+                reasons: timed_out_rerun.failure_reasons.clone(),
+            },
+            ClusterStop::TimedOut,
+            &with_assertion,
+        ));
+
+        // Timeout-only rerun without the guest assertion must NOT match.
+        let timeout_only_rerun = BranchOutcome {
+            stop: ClusterStop::TimedOut,
+            budget_cutoff: false,
+            failure_reasons: vec![crate::cluster::CLUSTER_WALL_TIMEOUT_REASON.into()],
+            ..with_assertion.clone()
+        };
+        assert!(!outcome_matches_failure(&timeout_only_rerun, &with_assertion));
+        assert!(!recorded_matches_failure_with_stop(
+            &ClusterVerdict::Failed {
+                reasons: timeout_only_rerun.failure_reasons.clone(),
+            },
+            ClusterStop::TimedOut,
+            &with_assertion,
+        ));
+    }
+
+    #[test]
+    fn sancov_filter_resolves_roles_and_rejects_invalid_inputs() {
+        let nodes = [
+            ("host-a", NodeRole::Service),
+            ("host-b", NodeRole::Service),
+            ("driver", NodeRole::Driver),
+        ];
+
+        assert_eq!(
+            SancovFilter::from_scope_and_nodes(None, None)
+                .unwrap()
+                .resolve_node_mask_meta(&nodes)
+                .unwrap(),
+            vec![true, true, true]
+        );
+        assert_eq!(
+            SancovFilter::from_scope_and_nodes(Some("services"), None)
+                .unwrap()
+                .resolve_node_mask_meta(&nodes)
+                .unwrap(),
+            vec![true, true, false]
+        );
+        assert_eq!(
+            SancovFilter::from_scope_and_nodes(Some("none"), None)
+                .unwrap()
+                .resolve_node_mask_meta(&nodes)
+                .unwrap(),
+            vec![false, false, false]
+        );
+        assert_eq!(
+            SancovFilter::from_scope_and_nodes(None, Some(vec!["host-b".into()]))
+                .unwrap()
+                .resolve_node_mask_meta(&nodes)
+                .unwrap(),
+            vec![false, true, false]
+        );
+
+        assert!(SancovFilter::from_scope_and_nodes(Some("bogus"), None).is_err());
+        assert!(
+            SancovFilter::from_scope_and_nodes(Some("services"), Some(vec!["host-a".into()]))
+                .is_err()
+        );
+        assert!(SancovFilter::from_scope_and_nodes(None, Some(Vec::new())).is_err());
+        assert!(
+            SancovFilter::Nodes(vec!["missing".into()])
+                .resolve_node_mask_meta(&nodes)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn sancov_edge_noise_does_not_preempt_probe_burst_or_starve_max_frontier() {
+        // 1. When explicit probes exist, a brand-new SanCov Point::Edge joins
+        //    the corpus without bumping `novel_point_epoch` (preserving active
+        //    fork bursts), while a brand-new Point::Probe DOES preempt.
+        let cfg = config(ExploreMode::Guided);
+        let mut s = Search::new(&cfg, 1, 1, 1);
+        let j0 = s.next_job().expect("j0");
+        s.take(j0, result(&[(feature(10), 10)], 100));
+        let epoch_after_probe = s.novel_point_epoch;
+
+        let edge_feat = |idx: u32| Feature {
+            node: 0,
+            point: Point::Edge {
+                module: 1,
+                index: idx,
+            },
+            bucket: 1,
+        };
+        let j1 = s.next_job().expect("j1");
+        s.take(j1, result(&[(feature(10), 10), (edge_feat(1), 20)], 100));
+        assert_eq!(
+            s.novel_point_epoch, epoch_after_probe,
+            "new SanCov edge must not preempt active bursts when explicit probes exist"
+        );
+
+        let j2 = s.next_job().expect("j2");
+        s.take(j2, result(&[(feature(10), 10), (feature(20), 30)], 100));
+        assert_eq!(
+            s.novel_point_epoch,
+            epoch_after_probe + 1,
+            "brand-new explicit probe must still preempt active bursts"
+        );
+
+        // 2. Pure-SanCov cluster (zero explicit probes or max_frontier) keeps
+        //    full edge-driven burst preemption.
+        let mut pure_edge = Search::new(&cfg, 1, 1, 1);
+        let pe0 = pure_edge.next_job().expect("pe0");
+        pure_edge.take(pe0, result(&[(edge_feat(1), 10)], 100));
+        let pe_epoch = pure_edge.novel_point_epoch;
+        let pe1 = pure_edge.next_job().expect("pe1");
+        pure_edge.take(pe1, result(&[(edge_feat(1), 10), (edge_feat(2), 20)], 100));
+        assert_eq!(
+            pure_edge.novel_point_epoch,
+            pe_epoch + 1,
+            "pure-SanCov search without explicit probes must still preempt on new edges"
+        );
     }
 }

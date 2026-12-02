@@ -133,6 +133,11 @@ pub enum FaultKind {
     SetNemesis { enabled: bool },
     /// Turns BUGGIFY on or off in every node's coverage region.
     SetBuggify { enabled: bool },
+    /// Configures deterministic disk fault injection on `node`'s virtual disk.
+    SetDiskFaults {
+        node: usize,
+        faults: crate::disk::DiskFaultConfig,
+    },
     /// Injects deterministic console input bytes into `node`'s
     /// `/dev/rewind-console` device.
     SendInput { node: usize, data: Vec<u8> },
@@ -151,6 +156,102 @@ pub enum FaultKind {
         #[serde(default)]
         body: Vec<u8>,
     },
+    /// Applies a full [`BranchConfig`] mutation in place (per-node schedule,
+    /// RNG reseed, disk faults, switch reconfiguration, BUGGIFY, and
+    /// immediate/delayed branch faults) for exact replay of explored lineages.
+    ApplyBranch { branch: Box<BranchConfig> },
+}
+
+fn default_branch_fault_window() -> std::ops::Range<u64> {
+    0..u64::MAX
+}
+
+/// Branch perturbation applied when rewinding a warm cluster via
+/// `Cluster::rewind_with_branch` or mutating in place via
+/// `Cluster::branch_in_place`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchConfig {
+    /// New cluster base seed (derives switch RNG seed, buggify seed, and
+    /// per-node guest kernel RNG reseeds at the branch step).
+    #[serde(default)]
+    pub seed: u64,
+    /// Schedule seed (`0` = unperturbed, `> 0` = per-node schedule + switch
+    /// jitter/nemesis).
+    #[serde(default)]
+    pub schedule: u64,
+    /// Active fault window (cluster virtual nanoseconds).
+    #[serde(default = "default_branch_fault_window")]
+    pub fault_window: std::ops::Range<u64>,
+    /// Optional switch jitter override (ns). When `None` and `schedule != 0`
+    /// with base jitter `0`, defaults to 25% of base latency.
+    #[serde(default)]
+    pub jitter_ns: Option<u64>,
+    /// Effective nemesis configuration for this branch (`None` disables nemesis).
+    #[serde(default)]
+    pub nemesis: Option<NemesisConfig>,
+    /// Whether BUGGIFY is on for this branch.
+    #[serde(default)]
+    pub buggify_enabled: bool,
+    /// Optional directed link mutations (latency, jitter, drop, duplication).
+    #[serde(default)]
+    pub link_overrides: Vec<LinkOverride>,
+    /// Optional deterministic disk fault injection applied to all nodes with
+    /// virtual disks (each node derives a distinct deterministic seed from
+    /// `(disk_faults.seed ^ branch.seed, node_idx)`).
+    #[serde(default)]
+    pub disk_faults: Option<crate::disk::DiskFaultConfig>,
+    /// BUGGIFY sites, by name hash, forced on (`true`) or off where the
+    /// guests have already drawn them, after the branch's seed applies.
+    #[serde(default)]
+    pub force_buggify: Vec<(u64, bool)>,
+    /// Immediate cluster faults applied at the branch moment (partition, heal,
+    /// pause, clog, crash, clock step) after the switch is reconfigured.
+    #[serde(default)]
+    pub faults: Vec<FaultKind>,
+    /// Delayed cluster faults scheduled relative to the branch moment as
+    /// `(delay_ns, kind)` and fired at `cluster_ns + delay_ns`.
+    #[serde(default)]
+    pub delayed_faults: Vec<(u64, FaultKind)>,
+}
+
+impl Default for BranchConfig {
+    fn default() -> Self {
+        Self {
+            seed: 0,
+            schedule: 0,
+            fault_window: default_branch_fault_window(),
+            jitter_ns: None,
+            nemesis: None,
+            buggify_enabled: false,
+            link_overrides: Vec::new(),
+            disk_faults: None,
+            force_buggify: Vec::new(),
+            faults: Vec::new(),
+            delayed_faults: Vec::new(),
+        }
+    }
+}
+
+impl BranchConfig {
+    /// Rejects recursive `FaultKind::ApplyBranch` nested inside a branch's
+    /// immediate or delayed fault lists.
+    pub fn validate_no_nested_apply_branch(&self) -> Result<(), &'static str> {
+        if self
+            .faults
+            .iter()
+            .any(|k| matches!(k, FaultKind::ApplyBranch { .. }))
+        {
+            return Err("nested ApplyBranch inside BranchConfig::faults is not allowed");
+        }
+        if self
+            .delayed_faults
+            .iter()
+            .any(|(_, k)| matches!(k, FaultKind::ApplyBranch { .. }))
+        {
+            return Err("nested ApplyBranch inside BranchConfig::delayed_faults is not allowed");
+        }
+        Ok(())
+    }
 }
 
 fn default_http_ok() -> u16 {
@@ -289,7 +390,7 @@ pub enum FaultAction {
 }
 
 /// Inline node lifecycle hooks invoked by [`NetSwitch`] before committing a
-/// crash or restart to switch state.
+/// crash, restart, or disk-fault update to switch state.
 pub trait FaultHooks {
     type Error;
 
@@ -304,6 +405,17 @@ pub trait FaultHooks {
         node: usize,
         buggify: crate::coverage::BuggifyConfig,
     ) -> Result<u32, Self::Error>;
+
+    /// Applies `faults` to `node`'s virtual disk in timeline order before
+    /// advancing past the scheduled fault (and before any later crash at the
+    /// same timestamp).
+    fn on_set_disk_faults(
+        &mut self,
+        _node: usize,
+        _faults: crate::disk::DiskFaultConfig,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 struct NoopFaultHooks;
@@ -1518,11 +1630,28 @@ impl NetSwitch {
     /// Whether the next step-pinned interactive fault is due at
     /// `(cluster_ns, cluster_step)`.
     pub fn has_due_pinned_fault(&self, cluster_ns: u64, cluster_step: u64) -> bool {
+        self.peek_next_due_pinned_fault(cluster_ns, cluster_step)
+            .is_some()
+    }
+
+    /// Returns the next due step-pinned interactive fault without consuming it,
+    /// so cluster-wide faults like [`FaultKind::ApplyBranch`] can execute
+    /// transactionally before advancing `next_pinned_fault_idx`.
+    pub fn peek_next_due_pinned_fault(
+        &self,
+        cluster_ns: u64,
+        cluster_step: u64,
+    ) -> Option<&ScheduledFault> {
         self.pinned_faults
             .get(self.next_pinned_fault_idx)
-            .is_some_and(|f| {
-                f.at_step.is_some_and(|s| cluster_step >= s) && cluster_ns >= f.at_ns
-            })
+            .filter(|f| f.at_step.is_some_and(|s| cluster_step >= s) && cluster_ns >= f.at_ns)
+    }
+
+    /// Marks the currently peeked step-pinned interactive fault as consumed.
+    pub fn consume_next_pinned_fault(&mut self) {
+        if self.next_pinned_fault_idx < self.pinned_faults.len() {
+            self.next_pinned_fault_idx += 1;
+        }
     }
 
     /// Fires at most one due step-pinned interactive fault at
@@ -1563,21 +1692,49 @@ impl NetSwitch {
         res
     }
 
+    /// Returns the next due scripted timed fault if it is a
+    /// [`FaultKind::ApplyBranch`], without consuming it, so the cluster can
+    /// execute the branch inline before advancing `next_timed_fault_idx` or
+    /// running later faults at `<= up_to_ns`.
+    pub fn peek_next_due_timed_apply_branch(&self, up_to_ns: u64) -> Option<Box<BranchConfig>> {
+        self.timed_faults
+            .get(self.next_timed_fault_idx)
+            .filter(|f| f.at_ns <= up_to_ns)
+            .and_then(|f| match &f.kind {
+                FaultKind::ApplyBranch { branch } => Some(branch.clone()),
+                _ => None,
+            })
+    }
+
+    /// Marks the currently peeked scripted timed fault as consumed.
+    pub fn consume_next_timed_fault(&mut self) {
+        if self.next_timed_fault_idx < self.timed_faults.len() {
+            self.next_timed_fault_idx += 1;
+        }
+    }
+
     /// Fires all time-scheduled faults and nemesis ticks due at or before
-    /// `up_to_ns`, running `hooks` inline before committing any
-    /// `FaultKind::Crash` or `FaultKind::Restart` to switch state.
+    /// `up_to_ns`, running `hooks` inline before committing each fault to
+    /// switch state and appending committed `(at_ns, FaultAction)` pairs into
+    /// `actions` so an error on a later fault preserves the completed prefix.
+    /// Stops immediately (without advancing `next_timed_fault_idx` or running
+    /// dynamic faults/nemesis) upon encountering a due
+    /// [`FaultKind::ApplyBranch`], so the cluster executes the branch in exact
+    /// timeline order before any subsequent fault at `<= up_to_ns`.
     pub fn fire_due_timed_faults_with<H: FaultHooks>(
         &mut self,
         up_to_ns: u64,
         events: &mut Vec<NetEvent>,
+        actions: &mut Vec<(u64, FaultAction)>,
         hooks: &mut H,
-    ) -> Result<Vec<(u64, FaultAction)>, H::Error> {
-        let mut actions = Vec::new();
-
+    ) -> Result<(), H::Error> {
         // 1. Time-scheduled scripted faults
         while let Some(fault) = self.timed_faults.get(self.next_timed_fault_idx).cloned() {
             if fault.at_ns > up_to_ns {
                 break;
+            }
+            if matches!(fault.kind, FaultKind::ApplyBranch { .. }) {
+                return Ok(());
             }
             let mut fault_actions = Vec::new();
             self.apply_fault(fault.at_ns, &fault.kind, events, &mut fault_actions, hooks)?;
@@ -1634,7 +1791,7 @@ impl NetSwitch {
             }
         }
 
-        Ok(actions)
+        Ok(())
     }
 
     /// Fires all time-scheduled faults and nemesis ticks due at or before
@@ -1644,8 +1801,10 @@ impl NetSwitch {
         up_to_ns: u64,
         events: &mut Vec<NetEvent>,
     ) -> Vec<(u64, FaultAction)> {
-        let Ok(res) = self.fire_due_timed_faults_with(up_to_ns, events, &mut NoopFaultHooks);
-        res
+        let mut actions = Vec::new();
+        let Ok(()) =
+            self.fire_due_timed_faults_with(up_to_ns, events, &mut actions, &mut NoopFaultHooks);
+        actions
     }
 
     /// Immediately applies an interactive fault at virtual time `at_ns`,
@@ -1969,6 +2128,11 @@ impl NetSwitch {
                     actions.push(FaultAction::Buggify);
                 }
             }
+            FaultKind::SetDiskFaults { node, faults } => {
+                if *node < self.config.node_count {
+                    hooks.on_set_disk_faults(*node, *faults)?;
+                }
+            }
             FaultKind::SendInput { node, data } => {
                 if *node < self.config.node_count
                     && !self.crashed.contains(node)
@@ -2003,6 +2167,9 @@ impl NetSwitch {
                 for (target, conn_id, resp) in out.vsock_responses {
                     actions.push(FaultAction::VsockResponse(target, conn_id, resp));
                 }
+            }
+            FaultKind::ApplyBranch { .. } => {
+                // Handled inline by `Cluster` before invoking `NetSwitch::apply_fault`.
             }
         }
         Ok(())
@@ -2648,15 +2815,16 @@ mod tests {
         };
         let mut ev = Vec::new();
 
-        sw.fire_due_timed_faults_with(1_000_000, &mut ev, &mut vm)
+        let mut actions = Vec::new();
+        sw.fire_due_timed_faults_with(1_000_000, &mut ev, &mut actions, &mut vm)
             .expect("initial crash");
         assert!(!vm.alive);
         assert!(sw.is_crashed(0));
         ev.clear();
         vm.log.clear();
+        actions.clear();
 
-        let actions = sw
-            .fire_due_timed_faults_with(10_000_000, &mut ev, &mut vm)
+        sw.fire_due_timed_faults_with(10_000_000, &mut ev, &mut actions, &mut vm)
             .expect("same-timestamp set_buggify + restart + crash");
         assert_eq!(actions, vec![(10_000_000, FaultAction::Buggify)]);
         assert!(!vm.alive, "VM must end dead after [Restart, Crash]");
@@ -2739,8 +2907,9 @@ mod tests {
         assert!(sw.is_crashed(0));
         ev.clear();
 
+        let mut actions = Vec::new();
         assert!(
-            sw.fire_due_timed_faults_with(5_000_000, &mut ev, &mut vm)
+            sw.fire_due_timed_faults_with(5_000_000, &mut ev, &mut actions, &mut vm)
                 .is_err()
         );
         assert!(sw.is_crashed(0), "failed restart must keep node crashed");
@@ -2748,7 +2917,7 @@ mod tests {
         assert!(ev.is_empty(), "failed restart must emit no NodeRestart");
         assert!(!vm.alive);
 
-        sw.fire_due_timed_faults_with(5_000_000, &mut ev, &mut vm)
+        sw.fire_due_timed_faults_with(5_000_000, &mut ev, &mut actions, &mut vm)
             .expect("retry restart succeeds");
         assert!(!sw.is_crashed(0));
         assert!(vm.alive);
@@ -3004,5 +3173,127 @@ mod tests {
         );
         // Querying back at t=100 (expiry boundary) must return unclogged again.
         assert_eq!(sw.topology_signature(100), 0);
+    }
+
+    #[test]
+    fn set_disk_faults_runs_inline_before_same_timestamp_crash_and_fails_atomically() {
+        struct RecordingHooks {
+            log: Vec<String>,
+            fail_disk_faults: bool,
+        }
+        impl FaultHooks for RecordingHooks {
+            type Error = &'static str;
+            fn on_crash(&mut self, node: usize) -> Result<(), Self::Error> {
+                self.log.push(format!("crash:{node}"));
+                Ok(())
+            }
+            fn on_restart(
+                &mut self,
+                _at_ns: u64,
+                _node: usize,
+                _buggify: crate::coverage::BuggifyConfig,
+            ) -> Result<u32, Self::Error> {
+                Ok(1)
+            }
+            fn on_set_disk_faults(
+                &mut self,
+                node: usize,
+                faults: crate::disk::DiskFaultConfig,
+            ) -> Result<(), Self::Error> {
+                if self.fail_disk_faults {
+                    return Err("no disk");
+                }
+                self.log.push(format!("disk:{node}:{}", faults.io_error_ppm));
+                Ok(())
+            }
+        }
+
+        let cfg = NetSwitchConfig {
+            node_count: 2,
+            faults: vec![
+                ScheduledFault {
+                    at_ns: 500,
+                    at_step: None,
+                    kind: FaultKind::SetDiskFaults {
+                        node: 0,
+                        faults: crate::disk::DiskFaultConfig {
+                            io_error_ppm: 500_000,
+                            ..Default::default()
+                        },
+                    },
+                },
+                ScheduledFault {
+                    at_ns: 500,
+                    at_step: None,
+                    kind: FaultKind::Crash { node: 0 },
+                },
+            ],
+            ..NetSwitchConfig::default()
+        };
+
+        // Failure on on_set_disk_faults must not consume the fault or crash the node.
+        let mut sw = NetSwitch::new(cfg.clone());
+        let mut evs = Vec::new();
+        let mut actions = Vec::new();
+        let mut fail_hooks = RecordingHooks {
+            log: Vec::new(),
+            fail_disk_faults: true,
+        };
+        assert_eq!(
+            sw.fire_due_timed_faults_with(500, &mut evs, &mut actions, &mut fail_hooks),
+            Err("no disk")
+        );
+        assert!(fail_hooks.log.is_empty());
+        assert_eq!(sw.next_timed_fault_ns(), Some(500));
+
+        // When disk faults succeed, they run strictly before Crash at the same timestamp.
+        let mut ok_hooks = RecordingHooks {
+            log: Vec::new(),
+            fail_disk_faults: false,
+        };
+        sw.fire_due_timed_faults_with(500, &mut evs, &mut actions, &mut ok_hooks)
+            .expect("apply timed faults");
+        assert!(actions.is_empty());
+        assert_eq!(ok_hooks.log, vec!["disk:0:500000", "crash:0"]);
+
+        // An error on a later disk hook must preserve earlier committed VM
+        // actions (like Pause) in `actions` instead of discarding them.
+        let prefix_cfg = NetSwitchConfig {
+            node_count: 2,
+            faults: vec![
+                ScheduledFault {
+                    at_ns: 500,
+                    at_step: None,
+                    kind: FaultKind::Pause { node: 0 },
+                },
+                ScheduledFault {
+                    at_ns: 500,
+                    at_step: None,
+                    kind: FaultKind::SetDiskFaults {
+                        node: 1,
+                        faults: crate::disk::DiskFaultConfig {
+                            io_error_ppm: 1_000_000,
+                            ..Default::default()
+                        },
+                    },
+                },
+            ],
+            ..NetSwitchConfig::default()
+        };
+        let mut sw_prefix = NetSwitch::new(prefix_cfg);
+        let mut prefix_evs = Vec::new();
+        let mut prefix_actions = Vec::new();
+        assert_eq!(
+            sw_prefix.fire_due_timed_faults_with(
+                500,
+                &mut prefix_evs,
+                &mut prefix_actions,
+                &mut fail_hooks
+            ),
+            Err("no disk")
+        );
+        assert_eq!(prefix_actions, vec![(500, FaultAction::Pause(0))]);
+        assert!(sw_prefix.is_paused(0));
+        assert_eq!(sw_prefix.next_timed_fault_ns(), Some(500));
     }
 }

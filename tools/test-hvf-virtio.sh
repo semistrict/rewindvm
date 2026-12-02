@@ -10,6 +10,7 @@
 #   REWIND_INITRD=/path/to/initrd
 #   REWIND_LINUX_BIN=/path/to/rewind-linux-aarch64
 #   REWIND_TEST_EROFS=/path/to/busybox.erofs
+#   REWIND_DETERMINISM_PROBE_EROFS=/path/to/determinism_probe.erofs
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -32,13 +33,14 @@ REWIND_KERNEL="${REWIND_KERNEL:-$ARTIFACT_DIR/Image}"
 REWIND_INITRD="${REWIND_INITRD:-$ARTIFACT_DIR/initrd}"
 REWIND_LINUX_BIN="${REWIND_LINUX_BIN:-$ARTIFACT_DIR/rewind-linux-aarch64}"
 REWIND_TEST_EROFS="${REWIND_TEST_EROFS:-$ARTIFACT_DIR/busybox.erofs}"
+REWIND_DETERMINISM_PROBE_EROFS="${REWIND_DETERMINISM_PROBE_EROFS:-$ARTIFACT_DIR/determinism_probe.erofs}"
 
-if [ ! -f "$REWIND_KERNEL" ] || [ ! -f "$REWIND_INITRD" ] || [ ! -f "$REWIND_LINUX_BIN" ] || [ ! -f "$REWIND_TEST_EROFS" ]; then
+if [ ! -f "$REWIND_KERNEL" ] || [ ! -f "$REWIND_INITRD" ] || [ ! -f "$REWIND_LINUX_BIN" ] || [ ! -f "$REWIND_TEST_EROFS" ] || [ ! -f "$REWIND_DETERMINISM_PROBE_EROFS" ]; then
   if ! command -v hotbed >/dev/null 2>&1; then
     echo "error: missing ARM64 guest artifacts in $ARTIFACT_DIR and hotbed is not on PATH" >&2
     exit 1
   fi
-  echo "=== Building ARM64 guest artifacts (Image, initrd, static Linux rewind, busybox.erofs) via hotbed ==="
+  echo "=== Building ARM64 guest artifacts (Image, initrd, static Linux rewind, busybox.erofs, determinism_probe.erofs) via hotbed ==="
   hotbed run --arch arm64 -- bash -c '
     set -euo pipefail
     nix build .#kernel -o /work/hvf-arm64-kernel
@@ -59,10 +61,15 @@ if [ ! -f "$REWIND_KERNEL" ] || [ ! -f "$REWIND_INITRD" ] || [ ! -f "$REWIND_LIN
     TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
     cp "$TARGET_DIR/aarch64-unknown-linux-musl/release/rewind" /work/rewind-linux-aarch64
     strip /work/rewind-linux-aarch64 2>/dev/null || true
+    rm -rf /work/hvf-det-root /work/determinism_probe.erofs
+    mkdir -p /work/hvf-det-root/{dev,proc,sys,tmp}
+    cc -O2 -static crates/rewind-core/tests/guest/determinism_probe.c -o /work/hvf-det-root/determinism_probe
+    chmod 0755 /work/hvf-det-root/determinism_probe
+    mkfs.erofs /work/determinism_probe.erofs /work/hvf-det-root >/dev/null 2>&1
     tar -chzf /work/hvf-artifacts.tar.gz \
       -C /work/hvf-arm64-kernel Image \
       -C /work/hvf-arm64-initrd initrd \
-      -C /work rewind-linux-aarch64 hvf-busybox.erofs
+      -C /work rewind-linux-aarch64 hvf-busybox.erofs determinism_probe.erofs
   '
   hotbed run --arch arm64 -- cat /work/hvf-artifacts.tar.gz > "$ARTIFACT_DIR/hvf-artifacts.tar.gz"
   tar -xzf "$ARTIFACT_DIR/hvf-artifacts.tar.gz" -C "$ARTIFACT_DIR"
@@ -70,6 +77,6 @@ if [ ! -f "$REWIND_KERNEL" ] || [ ! -f "$REWIND_INITRD" ] || [ ! -f "$REWIND_LIN
   rm -f "$ARTIFACT_DIR/hvf-artifacts.tar.gz"
 fi
 
-export REWIND_BIN REWIND_KERNEL REWIND_INITRD REWIND_LINUX_BIN REWIND_TEST_EROFS
+export REWIND_BIN REWIND_KERNEL REWIND_INITRD REWIND_LINUX_BIN REWIND_TEST_EROFS REWIND_DETERMINISM_PROBE_EROFS
 echo "=== Running Apple Silicon HVF + Nested L2 VirtIO suites ==="
 uv run --directory "$REPO_ROOT/sdk/python" python "$REPO_ROOT/tools/hvf_virtio_test.py"

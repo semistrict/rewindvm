@@ -763,8 +763,9 @@ impl Machine {
         loop {
             if expired
                 .as_ref()
-                .is_some_and(|e| e.load(Ordering::Relaxed))
+                .is_some_and(|e| e.load(Ordering::Acquire))
             {
+                let _ = self.interrupt.take();
                 let stop = Stop::TimedOut(self.stall()?);
                 self.dev.stop = Some(stop);
                 self.dev.end_trace(stop, obs)?;
@@ -774,6 +775,19 @@ impl Machine {
                 return Ok(Outcome::Stopped(stop));
             }
             if self.interrupt.take() {
+                // Classify after consuming the flag: the watchdog stores
+                // `expired` with Release before setting `asked`, so an
+                // Acquire load here never misclassifies a deadline expiry
+                // as an external interrupt.
+                if expired
+                    .as_ref()
+                    .is_some_and(|e| e.load(Ordering::Acquire))
+                {
+                    let stop = Stop::TimedOut(self.stall()?);
+                    self.dev.stop = Some(stop);
+                    self.dev.end_trace(stop, obs)?;
+                    return Ok(Outcome::Stopped(stop));
+                }
                 return Ok(Outcome::Interrupted);
             }
 
@@ -804,6 +818,15 @@ impl Machine {
                 ExitAction::Debug(stop) => return Ok(Outcome::Debug(stop)),
                 ExitAction::Continue => {
                     if self.interrupt.take() {
+                        if expired
+                            .as_ref()
+                            .is_some_and(|e| e.load(Ordering::Acquire))
+                        {
+                            let stop = Stop::TimedOut(self.stall()?);
+                            self.dev.stop = Some(stop);
+                            self.dev.end_trace(stop, obs)?;
+                            return Ok(Outcome::Stopped(stop));
+                        }
                         return Ok(Outcome::Interrupted);
                     }
                     continue;
@@ -2494,5 +2517,144 @@ mod tests {
         );
         // Live VM remains usable after rejected restore.
         let _ = restored.vcpu.get_sys_reg(sys::HV_SYS_REG_MPIDR_EL1).unwrap();
+    }
+
+    #[test]
+    fn hvf_determinism_masks_id_regs_and_keeps_cntkctl_zero_after_exec() {
+        if crate::hvf::kvm::open().is_err() {
+            eprintln!("skipped: Hypervisor.framework entitlement not present on test binary");
+            return;
+        }
+        let mut cfg = test_config();
+        cfg.virtio_devices = true;
+        {
+            let m = Machine::create(&cfg, DirtyLog::Off).unwrap();
+            crate::hvf::cpu::setup_boot_vcpu(&m.vcpu, RAM_BASE + 0x20000, 0).unwrap();
+            let dfr0 = m.vcpu.get_sys_reg(sys::HV_SYS_REG_ID_AA64DFR0_EL1).unwrap();
+            let isar0 = m.vcpu.get_sys_reg(sys::HV_SYS_REG_ID_AA64ISAR0_EL1).unwrap();
+            assert_eq!((dfr0 >> 8) & 0xf, 0, "ID_AA64DFR0_EL1.PMUVer must be masked");
+            assert_eq!((isar0 >> 60) & 0xf, 0, "ID_AA64ISAR0_EL1.RNDR must be masked");
+            if let Ok(isar2) = m.vcpu.get_sys_reg(sys::HV_SYS_REG_ID_AA64ISAR2_EL1) {
+                assert_eq!(isar2 & 0xf, 0, "ID_AA64ISAR2_EL1.WFxT must be masked");
+            }
+        }
+
+        // Verify that booting Linux and exec'ing /init never re-enables
+        // CNTKCTL_EL1.EL0VCTEN (0x2), so EL0 CNTVCT_EL0 / CNTVCTSS_EL0 reads
+        // always trap into EL1 and return Rewind's deterministic virtual clock.
+        let kernel = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/hvf-test-artifacts/Image");
+        let initrd = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/hvf-test-artifacts/initrd");
+        if kernel.exists() && initrd.exists() {
+            struct InitExecObs {
+                saw_init_exec: bool,
+                saw_user_mark: bool,
+            }
+            impl Observer for InitExecObs {
+                fn record(&mut self, step: u64, record: &[u8]) {
+                    if let Ok(ev) = rewind_trace::Event::decode(step, record) {
+                        match ev.kind {
+                            rewind_trace::EventKind::Exec { filename, .. }
+                                if filename == "/init" =>
+                            {
+                                self.saw_init_exec = true;
+                            }
+                            rewind_trace::EventKind::Mark { .. } => {
+                                self.saw_user_mark = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let mut kcfg = test_config();
+            kcfg.mem_bytes = 256 << 20;
+            kcfg.virtio_devices = true;
+            kcfg.kernel = kernel;
+            kcfg.initrd = std::fs::read(&initrd).unwrap();
+            kcfg.cmdline = "nolapic_timer lpj=1000000 panic=-1 rdinit=/init loglevel=3 mitigations=off rewind.cpus=1".into();
+            let mut m = Machine::boot(&kcfg, DirtyLog::Off).unwrap();
+            let mut obs = InitExecObs {
+                saw_init_exec: false,
+                saw_user_mark: false,
+            };
+            let outcome = m.run(Some(2000), &mut obs).unwrap();
+            assert!(
+                obs.saw_init_exec || obs.saw_user_mark,
+                "expected Linux guest to emit an /init exec or userspace mark before checking CNTKCTL_EL1 (step={}, outcome={outcome:?})",
+                m.dev.step
+            );
+            let cntkctl = m.vcpu.get_sys_reg(sys::HV_SYS_REG_CNTKCTL_EL1).unwrap();
+            assert_eq!(
+                cntkctl, 0,
+                "CNTKCTL_EL1 must remain 0 after Linux execve(/init) so EL0 CNTVCT_EL0 traps (got {cntkctl:#x})"
+            );
+        }
+    }
+
+    #[test]
+    fn hvf_interrupter_and_deadline_break_exit_free_guest_loop() {
+        if crate::hvf::kvm::open().is_err() {
+            eprintln!("skipped: Hypervisor.framework entitlement not present on test binary");
+            return;
+        }
+        struct NullObs;
+        impl Observer for NullObs {}
+
+        let mut cfg = test_config();
+        cfg.virtio_devices = true;
+        // Raw AArch64 tight infinite loop: `b .` (0x1400_0000), zero VM exits.
+        let loop_gpa = RAM_BASE + 0x2_0000;
+        let loop_insn = 0x1400_0000u32.to_le_bytes();
+
+        // 1. Deadline watchdog breaks out of hv_vcpu_run with Stop::TimedOut.
+        {
+            let mut m = Machine::create(&cfg, DirtyLog::Off).unwrap();
+            m.dev.ram.write(loop_gpa - RAM_BASE, &loop_insn).unwrap();
+            crate::hvf::cpu::setup_boot_vcpu(&m.vcpu, loop_gpa, 0).unwrap();
+            let started = std::time::Instant::now();
+            m.set_deadline(Some(started + std::time::Duration::from_millis(60)));
+            let mut obs = NullObs;
+            let outcome = m.run(None, &mut obs).unwrap();
+            let elapsed = started.elapsed();
+            assert!(
+                matches!(outcome, Outcome::Stopped(Stop::TimedOut(_))),
+                "expected deadline to break exit-free HVF loop with Stop::TimedOut, got {outcome:?}"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "deadline took too long to exit HVF loop: {elapsed:?}"
+            );
+        }
+
+        // 2. External Interrupter::interrupt() breaks out of hv_vcpu_run with Outcome::Interrupted.
+        {
+            let mut m = Machine::create(&cfg, DirtyLog::Off).unwrap();
+            m.dev.ram.write(loop_gpa - RAM_BASE, &loop_insn).unwrap();
+            crate::hvf::cpu::setup_boot_vcpu(&m.vcpu, loop_gpa, 0).unwrap();
+            let intr = m.interrupter();
+            let started = std::time::Instant::now();
+            let kicker = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                for _ in 0..20 {
+                    intr.interrupt();
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            });
+            let mut obs = NullObs;
+            let outcome = m.run(None, &mut obs).unwrap();
+            let elapsed = started.elapsed();
+            let _ = kicker.join();
+            assert_eq!(
+                outcome,
+                Outcome::Interrupted,
+                "expected Interrupter to break exit-free HVF loop with Outcome::Interrupted"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "Interrupter took too long to exit HVF loop: {elapsed:?}"
+            );
+        }
     }
 }

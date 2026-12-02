@@ -28,6 +28,7 @@
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/namei.h>
+#include <linux/poll.h>
 #include <linux/random.h>
 #include <linux/reboot.h>
 #include <linux/sched.h>
@@ -335,6 +336,8 @@ static void rewind_stall_current(void)
  * Shared pending-interrupt dispatcher called by both the x86 IDT callback
  * and the ARM64 IRQ / GICv3 SPI handler after acknowledging the arch IRQ.
  */
+static void rewind_sysgenid_bump(void);
+
 void rewind_common_dispatch_pending(u32 pending)
 {
 	struct clock_event_device *evt = rewind_arch_clockevent();
@@ -350,9 +353,11 @@ void rewind_common_dispatch_pending(u32 pending)
 	if (pending & REWIND_PENDING_STALL)
 		rewind_stall_current();
 
-	if (pending & REWIND_PENDING_RESEED)
+	if (pending & REWIND_PENDING_RESEED) {
 		rewind_rng_reseed(rewind_shared.reseed,
 				  sizeof(rewind_shared.reseed));
+		rewind_sysgenid_bump();
+	}
 
 	if (pending & REWIND_PENDING_INSPECT) {
 		WRITE_ONCE(rewind_inspecting, true);
@@ -1008,6 +1013,135 @@ static ssize_t rewind_mark_write(struct file *file, const char __user *buf,
 	return rewind_write(file, buf, len, REWIND_EV_MARK, 0);
 }
 
+/*
+ * /dev/sysgenid: read-only 4-byte VM generation counter page (Linux SysGenID /
+ * UBE interface). Exposing this lets crypto libraries such as AWS-LC opt out of
+ * CPU-jitter timing loops (which reject deterministic virtual clocks) in favor
+ * of getrandom(), and detect hypervisor RNG reseeds immediately.
+ *
+ * Contract: the generation increments on REWIND_PENDING_RESEED (seeded forks
+ * and branches that reseed the guest CRNG), and stays unchanged on exact replay
+ * and same-seed schedule exploration so identical-seed schedules keep identical
+ * RNG state. Read-only mmap() returns the live u32 counter page; open()/read()/
+ * poll() implement a per-open change watcher (blocks or returns -EAGAIN until
+ * the counter advances past the descriptor's last-seen value, never EOF).
+ */
+static u32 rewind_sysgenid_page[PAGE_SIZE / sizeof(u32)] __aligned(PAGE_SIZE);
+static DECLARE_WAIT_QUEUE_HEAD(rewind_sysgenid_waitq);
+
+struct rewind_sysgenid_watcher {
+	struct mutex lock;
+	u32 seen_gen;
+};
+
+static void rewind_sysgenid_bump(void)
+{
+	u32 next = READ_ONCE(rewind_sysgenid_page[0]) + 1;
+
+	WRITE_ONCE(rewind_sysgenid_page[0], next);
+	smp_wmb();
+	wake_up_interruptible_all(&rewind_sysgenid_waitq);
+}
+
+static int rewind_sysgenid_open(struct inode *inode, struct file *file)
+{
+	struct rewind_sysgenid_watcher *w;
+
+	w = kmalloc(sizeof(*w), GFP_KERNEL);
+	if (!w)
+		return -ENOMEM;
+	mutex_init(&w->lock);
+	WRITE_ONCE(w->seen_gen, READ_ONCE(rewind_sysgenid_page[0]));
+	file->private_data = w;
+	return 0;
+}
+
+static int rewind_sysgenid_release(struct inode *inode, struct file *file)
+{
+	struct rewind_sysgenid_watcher *w = file->private_data;
+
+	if (w) {
+		mutex_destroy(&w->lock);
+		kfree(w);
+	}
+	return 0;
+}
+
+static ssize_t rewind_sysgenid_read(struct file *file, char __user *buf,
+				    size_t len, loff_t *off)
+{
+	struct rewind_sysgenid_watcher *w = file->private_data;
+	u32 cur;
+	int ret;
+
+	if (len < sizeof(cur))
+		return -EINVAL;
+
+	ret = mutex_lock_interruptible(&w->lock);
+	if (ret)
+		return ret;
+
+	for (;;) {
+		cur = READ_ONCE(rewind_sysgenid_page[0]);
+		if (cur != w->seen_gen)
+			break;
+		if (file->f_flags & O_NONBLOCK) {
+			mutex_unlock(&w->lock);
+			return -EAGAIN;
+		}
+		mutex_unlock(&w->lock);
+		ret = wait_event_interruptible(
+			rewind_sysgenid_waitq,
+			READ_ONCE(rewind_sysgenid_page[0]) != READ_ONCE(w->seen_gen));
+		if (ret)
+			return ret;
+		ret = mutex_lock_interruptible(&w->lock);
+		if (ret)
+			return ret;
+	}
+
+	if (copy_to_user(buf, &cur, sizeof(cur))) {
+		mutex_unlock(&w->lock);
+		return -EFAULT;
+	}
+	WRITE_ONCE(w->seen_gen, cur);
+	mutex_unlock(&w->lock);
+	return sizeof(cur);
+}
+
+static __poll_t rewind_sysgenid_poll(struct file *file, poll_table *wait)
+{
+	struct rewind_sysgenid_watcher *w = file->private_data;
+
+	poll_wait(file, &rewind_sysgenid_waitq, wait);
+	if (READ_ONCE(rewind_sysgenid_page[0]) != READ_ONCE(w->seen_gen))
+		return EPOLLIN | EPOLLRDNORM;
+	return 0;
+}
+
+static int rewind_sysgenid_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	if (vma->vm_flags & VM_WRITE)
+		return -EACCES;
+	if (vma->vm_pgoff != 0 || (vma->vm_end - vma->vm_start) > PAGE_SIZE)
+		return -EINVAL;
+	vm_flags_clear(vma, VM_MAYWRITE);
+	return remap_pfn_range(vma, vma->vm_start,
+			       PFN_DOWN(__pa_symbol(rewind_sysgenid_page)),
+			       vma->vm_end - vma->vm_start,
+			       vma->vm_page_prot);
+}
+
+static const struct file_operations rewind_sysgenid_fops = {
+	.owner		= THIS_MODULE,
+	.open		= rewind_sysgenid_open,
+	.release	= rewind_sysgenid_release,
+	.read		= rewind_sysgenid_read,
+	.poll		= rewind_sysgenid_poll,
+	.mmap		= rewind_sysgenid_mmap,
+	.llseek		= noop_llseek,
+};
+
 static const struct file_operations rewind_stdout_fops = {
 	.owner	= THIS_MODULE,
 	.write	= rewind_stdout_write,
@@ -1029,6 +1163,7 @@ static struct miscdevice rewind_devices[] = {
 	{ MISC_DYNAMIC_MINOR, "rewind-stderr", &rewind_stderr_fops,
 	  .mode = 0666 },
 	{ MISC_DYNAMIC_MINOR, "rewind", &rewind_mark_fops, .mode = 0666 },
+	{ MISC_DYNAMIC_MINOR, "sysgenid", &rewind_sysgenid_fops, .mode = 0444 },
 };
 
 /*

@@ -967,6 +967,10 @@ struct ExploreParams {
     time_budget_ms: Option<u64>,
     #[serde(default = "default_explore_sample_ms")]
     sample_ms: u64,
+    #[serde(default)]
+    edge_buckets: crate::explore::EdgeBuckets,
+    sancov: Option<String>,
+    sancov_nodes: Option<Vec<String>>,
     #[serde(default = "default_explore_warm_ms")]
     warm_ms: u64,
     #[serde(default)]
@@ -2092,12 +2096,18 @@ fn handle_worker_op(
                 .jitter_us
                 .map(|u| u.saturating_mul(1_000))
                 .or_else(|| params.jitter_ms.map(|m| m.saturating_mul(1_000_000)));
+            let sancov_filter = crate::explore::SancovFilter::from_scope_and_nodes(
+                params.sancov.as_deref(),
+                params.sancov_nodes,
+            )?;
             let opts = ExploreSpecOptions {
                 mode: params.mode,
                 warm_ms: params.warm_ms,
                 branches: params.branches.max(1),
                 time_budget: params.time_budget_ms.map(Duration::from_millis),
                 sample_ms: params.sample_ms,
+                edge_buckets: params.edge_buckets,
+                sancov_filter,
                 seed: params.seed,
                 jobs,
                 epoch: params.epoch,

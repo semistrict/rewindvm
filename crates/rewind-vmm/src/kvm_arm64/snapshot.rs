@@ -542,6 +542,28 @@ fn capture_gic_v3(gic: &DeviceFd, vcpu: &VcpuFd) -> Result<Vec<u8>> {
     bincode::serialize(&snap).context("serializing ARM64 KVM GICv3 snapshot")
 }
 
+fn validate_gic_v3(gic: &DeviceFd, blob: &[u8]) -> Result<()> {
+    let snap: GicV3Snapshot =
+        bincode::deserialize(blob).context("deserializing ARM64 KVM GICv3 snapshot")?;
+    let mpidr_hi = u64::from(snap.mpidr_aff) << 32;
+
+    // Linux KVM resets `GICR_PROPBASER` to 0 at vGIC creation, but any
+    // userspace write with InnerCache (bits 9:7) == 0 is canonicalized to
+    // RaWaWb (0x180). If the live register already differs from such a saved
+    // value, an in-place restore cannot reproduce it faithfully; reject during
+    // preflight before touching RAM or CPU registers.
+    for &(off, val) in &snap.redist_u64 {
+        let live = gic_get_u64(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, mpidr_hi | off)?;
+        if live != val && off == GICR_PROPBASER && (val & (0b111 << 7)) == 0 {
+            bail!(
+                "cannot restore GICR_PROPBASER in place from {live:#x} to {val:#x}: \
+                 Linux KVM canonicalizes InnerCache=0 to RaWaWb (0x180)"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn restore_gic_v3(gic: &DeviceFd, blob: &[u8]) -> Result<()> {
     let snap: GicV3Snapshot =
         bincode::deserialize(blob).context("deserializing ARM64 KVM GICv3 snapshot")?;
@@ -583,7 +605,13 @@ fn restore_gic_v3(gic: &DeviceFd, blob: &[u8]) -> Result<()> {
 
     // 2. Restore redistributor registers and SGI/PPI state.
     for &(off, val) in &snap.redist_u64 {
-        gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, mpidr_hi | off, val)?;
+        // Writing 0 to an untouched GICR_PROPBASER causes Linux KVM to
+        // canonicalize InnerCache (bits 9:7) from 0 to RaWaWb (0x180),
+        // diverging from a fresh-boot replay. Skip redundant writes when the
+        // live register already matches `val`.
+        if gic_get_u64(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, mpidr_hi | off)? != val {
+            gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, mpidr_hi | off, val)?;
+        }
     }
     for &(off, val) in &snap.redist_u32 {
         gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, mpidr_hi | off, val)?;
@@ -946,11 +974,17 @@ impl Machine {
     pub(crate) fn validate_state(
         &self,
         cpu: &CpuState,
-        _irqchips: &[Vec<u8>],
+        irqchips: &[Vec<u8>],
         devices: &DeviceState,
     ) -> Result<()> {
         if cpu.regs.is_empty() {
             bail!("ARM64 KVM keyframe holds no CPU registers");
+        }
+        if let Some(gic) = self.gic.as_ref()
+            && let Some(blob) = irqchips.first()
+            && !blob.is_empty()
+        {
+            validate_gic_v3(gic, blob)?;
         }
         devices.virtio.validate()?;
         if let Some(saved) = devices.virtio.fs.as_ref() {

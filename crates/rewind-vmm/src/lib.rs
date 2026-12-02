@@ -99,6 +99,78 @@ pub fn process_alive(pid: u32) -> bool {
     }
 }
 
+/// Atomically exchanges two directories on the same filesystem so concurrent
+/// readers never observe a missing destination directory during replacement.
+pub fn exchange_dirs_atomic(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let ca = CString::new(a.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let cb = CString::new(b.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+
+    #[cfg(target_os = "macos")]
+    {
+        const RENAME_SWAP: libc::c_uint = 0x0000_0002;
+        // SAFETY: `ca` and `cb` are NUL-terminated paths valid for the call.
+        let rc = unsafe {
+            libc::renameatx_np(
+                libc::AT_FDCWD,
+                ca.as_ptr(),
+                libc::AT_FDCWD,
+                cb.as_ptr(),
+                RENAME_SWAP,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const RENAME_EXCHANGE: libc::c_uint = 2;
+        // SAFETY: `ca` and `cb` are NUL-terminated paths valid for the call.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                ca.as_ptr(),
+                libc::AT_FDCWD,
+                cb.as_ptr(),
+                RENAME_EXCHANGE,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (ca, cb);
+        Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
+    }
+}
+
+/// Returns the host's `CLOCK_MONOTONIC` reading in nanoseconds so parent and
+/// child processes can share one absolute wall-clock deadline across IPC.
+pub fn monotonic_now_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid writable `libc::timespec`.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    debug_assert_eq!(rc, 0, "clock_gettime(CLOCK_MONOTONIC) failed");
+    (ts.tv_sec.max(0) as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec.max(0) as u64)
+}
+
 /// Number of guest RAM pages for a machine configured with `mem_bytes` of RAM,
 /// matching [`Machine::create`] and [`Machine::restore`].
 pub fn ram_pages_for_mem_bytes(mem_bytes: u64) -> Result<usize> {

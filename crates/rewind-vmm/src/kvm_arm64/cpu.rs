@@ -136,6 +136,11 @@ pub fn setup_boot_vcpu(vcpu: &VcpuFd, kernel_entry: u64, dtb_gpa: u64) -> Result
     let _ = set_u64(vcpu, SYS_CNTVCT_EL0, 0);
     let _ = set_u64(vcpu, SYS_CNTV_CTL_EL0, 0);
     let _ = set_u64(vcpu, SYS_CNTV_CVAL_EL0, 0);
+    // Keep host-exposed ID registers untouched so legacy ARM64 KVM recordings
+    // replay with identical keyframe state; the Rewind guest kernel masks
+    // RNDR, PMUVer, and WFxT from AT_HWCAP2 and emulated EL0 MRS reads in
+    // arch/arm64/kernel/cpufeature.c (matching x86 KVM's CPUID-only hiding of
+    // untrap-able RDRAND/RDSEED).
     Ok(())
 }
 

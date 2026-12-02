@@ -1869,6 +1869,9 @@ class Cluster:
         branches: int = 32,
         time_budget_ms: Optional[int] = None,
         sample_ms: int = 20,
+        edge_buckets: str = "presence",
+        sancov: str = "all",
+        sancov_nodes: Optional[Sequence[str]] = None,
         warm_ms: int = 50,
         seed: Optional[int] = None,
         jobs: Optional[int] = None,
@@ -1905,10 +1908,36 @@ class Cluster:
         """
         if mode not in ("guided", "flat"):
             raise ClusterError(f"unknown explore mode {mode!r} (expected 'guided' or 'flat')")
+        if edge_buckets not in ("presence", "afl"):
+            raise ClusterError(
+                f"unknown edge_buckets mode {edge_buckets!r} (expected 'presence' or 'afl')"
+            )
+        if sancov not in ("all", "services", "service", "none"):
+            raise ClusterError(
+                f"unknown sancov filter {sancov!r} (expected 'all', 'services', or 'none')"
+            )
+        if sancov_nodes is not None:
+            if isinstance(sancov_nodes, str):
+                raise ClusterError(
+                    "sancov_nodes must be a sequence of node names, not a single string"
+                )
+            nodes_list = [str(n) for n in sancov_nodes]
+            if sancov != "all":
+                raise ClusterError(
+                    f"cannot combine sancov={sancov!r} with explicit sancov_nodes"
+                )
+            if not nodes_list:
+                raise ClusterError(
+                    "sancov_nodes must not be empty (use sancov='none' to disable SanCov edges)"
+                )
+        else:
+            nodes_list = None
         params: Dict[str, Any] = {
             "mode": mode,
             "branches": int(branches),
             "sample_ms": int(sample_ms),
+            "edge_buckets": edge_buckets,
+            "sancov": sancov,
             "warm_ms": int(warm_ms),
             "seed": int(seed if seed is not None else (self._seed or 0)),
             "nemesis_enabled": bool(nemesis),
@@ -1972,6 +2001,8 @@ class Cluster:
             params["wall_timeout_ms"] = int(wall_timeout_ms)
         if sites_from:
             params["sites_from"] = [self._host_path(p) for p in sites_from]
+        if nodes_list is not None:
+            params["sancov_nodes"] = nodes_list
         resp = await self._grpc.invoke(
             lambda s: s.Explore(
                 cluster_pb2.ExploreRequest(params_json=json.dumps(params))
@@ -2010,10 +2041,13 @@ class Cluster:
         try:
             if self._started and not self._finished:
                 if exc is not None:
-                    await self.finish(
-                        verdict="failed",
-                        reason=f"{exc_type.__name__}: {exc}",
-                    )
+                    try:
+                        await self.finish(
+                            verdict="failed",
+                            reason=f"{exc_type.__name__}: {exc}",
+                        )
+                    except Exception:
+                        pass
                 else:
                     await self.finish()
         finally:

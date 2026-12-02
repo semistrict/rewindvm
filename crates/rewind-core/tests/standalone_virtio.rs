@@ -311,3 +311,230 @@ fn standalone_virtio_console_rng_replay_and_inspect_end_to_end() {
         .expect("gc dry-run on standalone virtio home");
     assert_eq!(garbage.unreadable_keyframes, 0);
 }
+
+fn encode_b64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Determinism regression test: verifies EL0/ring-3 counter traps
+/// (`CNTVCT_EL0`/`CNTVCTSS_EL0` on ARM64, `RDTSC` on x86_64) stay enforced even
+/// after `prctl(PR_SET_TSC, PR_TSC_ENABLE)`, `/dev/sysgenid` is present and
+/// maps read-only (with writable mmap rejected), `AT_HWCAP2` hides `RNG`/`WFxT`,
+/// and `getrandom(2)` + counters are bit-for-bit identical across runs and
+/// replays.
+#[test]
+fn determinism_counter_traps_sysgenid_and_getrandom() {
+    let Some((guest, cpu)) = kvm_and_guest() else {
+        return;
+    };
+    let probe_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/guest/determinism_probe.c");
+    let build_dir = TempHome::new("det-probe-build");
+    let probe_bin = build_dir.dir.join("determinism_probe");
+    let compile = std::process::Command::new("cc")
+        .args(["-O2", "-Wall", "-Wextra", "-Werror", "-static", "-o"])
+        .arg(&probe_bin)
+        .arg(&probe_src)
+        .output();
+    let probe_b64 = match compile {
+        Ok(out) if out.status.success() => {
+            encode_b64(&std::fs::read(&probe_bin).expect("read compiled determinism_probe"))
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            panic!("cc -static failed for determinism_probe.c: {stderr}");
+        }
+        Err(e) => {
+            panic!("cc unavailable for determinism_probe.c: {e}");
+        }
+    };
+
+    let run_probe = |tag: &str, seed: u64| -> (TempHome, Run, String) {
+        let tmp = TempHome::new(tag);
+        let mut spec = standalone_spec(&guest, cpu, seed);
+        spec.job.program = Some("/bin/sh".into());
+        spec.job.argv = vec![
+            "sh".into(),
+            "-c".into(),
+            "base64 -d /tmp/probe.b64 > /tmp/determinism_probe && chmod +x /tmp/determinism_probe && exec /tmp/determinism_probe".into(),
+        ];
+        spec.job.files = vec![JobFile {
+            path: "/tmp/probe.b64".into(),
+            contents: probe_b64.clone(),
+        }];
+        let run = Run::execute(
+            &tmp.home,
+            tag.to_string(),
+            Source::Image {
+                root: "initramfs".into(),
+            },
+            spec,
+            Start::Boot,
+            Execution {
+                echo: Echo::Quiet,
+                keyframes: Keyframes::Take,
+                limit: TimeLimit::Wall(Duration::from_secs(60)),
+                store: RestoreStore::Own,
+                handoff: None,
+                created: None,
+            },
+        )
+        .expect("execute determinism_probe");
+        let trace = run.trace().expect("read trace");
+        let mut out = Vec::new();
+        for ev in &trace.events {
+            if let rewind_trace::EventKind::Output { fd: 1 | 2, bytes } = &ev.kind {
+                out.extend_from_slice(bytes);
+            }
+        }
+        let text = String::from_utf8_lossy(&out).into_owned();
+        assert!(
+            text.contains("DETERMINISM_PROBE_OK"),
+            "probe failed:\n{text}"
+        );
+        (tmp, run, text)
+    };
+
+    let (tmp_a, run_a, out_a) = run_probe("det-a", 42);
+    let (_tmp_b, _run_b, out_b) = run_probe("det-b", 42);
+    let (_tmp_c, _run_c, out_c) = run_probe("det-c", 99);
+
+    assert_eq!(
+        out_a, out_b,
+        "counters, /dev/sysgenid, and getrandom() must be identical across runs with the same seed"
+    );
+    let rnd_a = out_a
+        .lines()
+        .find_map(|l| l.strip_prefix("GETRANDOM="))
+        .expect("GETRANDOM line");
+    let rnd_c = out_c
+        .lines()
+        .find_map(|l| l.strip_prefix("GETRANDOM="))
+        .expect("GETRANDOM line");
+    assert_ne!(rnd_a, rnd_c, "getrandom() must diverge across different seeds");
+
+    let replayed = run_a
+        .replay_machine(&tmp_a.home, None, CompareMachine::Every)
+        .expect("whole-machine replay of determinism_probe");
+    assert!(
+        replayed.divergence.is_none() && replayed.machine.first.is_none(),
+        "determinism_probe replay diverged: divergence={:?} machine={:?}",
+        replayed.divergence,
+        replayed.machine
+    );
+    assert!(
+        !replayed.machine.compared.is_empty(),
+        "expected whole-machine replay to compare at least one keyframe"
+    );
+
+    // Fork run_a mid-flight (between PRE_FORK_GEN=0 and POST_FORK_GEN=) with a
+    // new seed and verify /dev/sysgenid transitions 0 -> 1 in the live mapping
+    // AND wakes the watcher (poll POLLIN, 4-byte read == 1, follow-up read
+    // returns EAGAIN rather than EOF), while post-fork getrandom() diverges
+    // and whole-machine replay of the fork stays bit-for-bit identical.
+    let trace_a = run_a.trace().expect("read run_a trace");
+    let fork_step = trace_a
+        .events
+        .iter()
+        .find_map(|ev| match &ev.kind {
+            rewind_trace::EventKind::Output { fd: 1, bytes }
+                if String::from_utf8_lossy(bytes).contains("PRE_FORK_GEN=0") =>
+            {
+                Some(ev.step + 5)
+            }
+            _ => None,
+        })
+        .expect("PRE_FORK_GEN=0 event step in run_a");
+    let fork_spec = run_a
+        .manifest
+        .spec
+        .fork(fork_step, 0)
+        .reseeded(fork_step, 0xbeef_cafe);
+    let fork_run = Run::execute(
+        &tmp_a.home,
+        "det-fork-reseed".to_string(),
+        Source::Image {
+            root: "initramfs".into(),
+        },
+        fork_spec,
+        Start::Fork {
+            parent: run_a.manifest.id.clone(),
+            step: fork_step,
+        },
+        Execution {
+            echo: Echo::Quiet,
+            keyframes: Keyframes::Take,
+            limit: TimeLimit::Wall(Duration::from_secs(60)),
+            store: RestoreStore::Own,
+            handoff: None,
+            created: None,
+        },
+    )
+    .expect("execute reseeded fork of determinism_probe");
+    let fork_trace = fork_run.trace().expect("read fork trace");
+    let mut fork_bytes = Vec::new();
+    for ev in &fork_trace.events {
+        if let rewind_trace::EventKind::Output { fd: 1 | 2, bytes } = &ev.kind {
+            fork_bytes.extend_from_slice(bytes);
+        }
+    }
+    let fork_out = String::from_utf8_lossy(&fork_bytes);
+    assert!(
+        fork_out.contains("DETERMINISM_PROBE_OK"),
+        "reseeded fork probe failed:\n{fork_out}"
+    );
+    assert!(
+        fork_out.contains("POST_FORK_GEN=1"),
+        "expected mapped /dev/sysgenid to transition 0 -> 1 on reseed:\n{fork_out}"
+    );
+    // pr=1, revents=POLLIN(1), rd_n=4, post_rd=1, rd_errno=0, again_n=-1, again_errno=EAGAIN(11)
+    assert!(
+        fork_out.contains("POST_FORK_WATCH=1,1,4,1,0,-1,11"),
+        "expected /dev/sysgenid watcher to signal POLLIN, read gen 1, then return EAGAIN:\n{fork_out}"
+    );
+    let post_rnd_a = out_a
+        .lines()
+        .find_map(|l| l.strip_prefix("POST_GETRANDOM="))
+        .expect("POST_GETRANDOM in parent");
+    let post_rnd_fork = fork_out
+        .lines()
+        .find_map(|l| l.strip_prefix("POST_GETRANDOM="))
+        .expect("POST_GETRANDOM in fork");
+    assert_ne!(
+        post_rnd_a, post_rnd_fork,
+        "post-fork getrandom() must diverge after reseed"
+    );
+    let fork_replayed = fork_run
+        .replay_machine(&tmp_a.home, None, CompareMachine::Every)
+        .expect("whole-machine replay of reseeded fork");
+    assert!(
+        fork_replayed.divergence.is_none() && fork_replayed.machine.first.is_none(),
+        "reseeded fork replay diverged: divergence={:?} machine={:?}",
+        fork_replayed.divergence,
+        fork_replayed.machine
+    );
+    assert!(
+        !fork_replayed.machine.compared.is_empty(),
+        "expected reseeded fork replay to compare at least one keyframe"
+    );
+}

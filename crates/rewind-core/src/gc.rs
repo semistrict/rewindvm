@@ -746,6 +746,9 @@ fn cluster_dirs(home: &Home) -> Result<Vec<PathBuf>> {
     };
     for entry in entries {
         let entry = entry?;
+        if entry.file_name() == ".staging" {
+            continue;
+        }
         if entry.file_type()?.is_dir() {
             dirs.push(entry.path());
         }
@@ -1419,6 +1422,9 @@ mod tests {
                 coverage_carry: None,
             }],
             switch_config: None,
+            node_schedules: Vec::new(),
+            node_base_seeds: Vec::new(),
+            dynamic_faults: Vec::new(),
         };
         let exported_manifest = crate::cluster_session::test_cluster_manifest(&["db"]);
         let exported = crate::cluster_session::SavedClusterSnapshot {
@@ -1653,6 +1659,9 @@ mod tests {
                     coverage_carry: None,
                 }],
                 switch_config: None,
+                node_schedules: Vec::new(),
+                node_base_seeds: Vec::new(),
+                dynamic_faults: Vec::new(),
             };
             crate::cluster::save_cluster_keyframe(&cdir, &ckf).unwrap();
             h

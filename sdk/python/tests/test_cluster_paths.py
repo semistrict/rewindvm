@@ -77,6 +77,9 @@ class ExploreSitesFromPathTest(unittest.TestCase):
         *,
         minimize: bool = False,
         minimize_out=None,
+        edge_buckets: str = "presence",
+        sancov: str = "all",
+        sancov_nodes=None,
     ):
         captured = {}
 
@@ -102,6 +105,9 @@ class ExploreSitesFromPathTest(unittest.TestCase):
                 sites_from=sites_from,
                 minimize=minimize,
                 minimize_out=minimize_out,
+                edge_buckets=edge_buckets,
+                sancov=sancov,
+                sancov_nodes=sancov_nodes,
             )
         )
         return captured["params"]
@@ -138,6 +144,35 @@ class ExploreSitesFromPathTest(unittest.TestCase):
         )
         self.assertTrue(params["minimize"])
         self.assertEqual(params["minimize_out"], "out/repro.json")
+
+    def test_explore_sancov_and_edge_bucket_params_and_validation(self) -> None:
+        params = self._run_explore_capture(True, None)
+        self.assertEqual(params["edge_buckets"], "presence")
+        self.assertEqual(params["sancov"], "all")
+        self.assertNotIn("sancov_nodes", params)
+
+        params_svc = self._run_explore_capture(
+            True, None, edge_buckets="afl", sancov="services"
+        )
+        self.assertEqual(params_svc["edge_buckets"], "afl")
+        self.assertEqual(params_svc["sancov"], "services")
+
+        params_nodes = self._run_explore_capture(
+            True, None, sancov_nodes=["host-a", "host-b"]
+        )
+        self.assertEqual(params_nodes["sancov_nodes"], ["host-a", "host-b"])
+
+        ClusterError = self.cluster_mod.ClusterError
+        with self.assertRaises(ClusterError):
+            self._run_explore_capture(True, None, edge_buckets="bogus")
+        with self.assertRaises(ClusterError):
+            self._run_explore_capture(True, None, sancov="bogus")
+        with self.assertRaises(ClusterError):
+            self._run_explore_capture(True, None, sancov="services", sancov_nodes=["host-a"])
+        with self.assertRaises(ClusterError):
+            self._run_explore_capture(True, None, sancov_nodes=[])
+        with self.assertRaises(ClusterError):
+            self._run_explore_capture(True, None, sancov_nodes="host-a")
 
 
 if __name__ == "__main__":

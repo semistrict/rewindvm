@@ -62,6 +62,7 @@ const CKF_VERSION_V4: u32 = 4;
 const CKF_VERSION_V7: u32 = 7;
 const CKF_VERSION_V8: u32 = 8;
 const CKF_VERSION_V9: u32 = 9;
+const CKF_VERSION_V10: u32 = 10;
 /// The layout after the header. 3: pre-CoW-disk keyframe bincode. 4: CoW-disk
 /// keyframe bincode, before coverage. 7: CoW-disk keyframe bincode followed by
 /// each node's coverage carried from earlier boots in the v3 coverage layout
@@ -71,9 +72,11 @@ const CKF_VERSION_V9: u32 = 9;
 /// followed by [`ClusterVirtioExtensionV9`] carrying 6-device VirtIO-MMIO
 /// snapshots and pending vsock barrier waiters. 10: v8 followed by
 /// [`ClusterVirtioExtension`] adding `virtio-blk`, `virtio-console`, and
-/// `virtio-rng` snapshots.
+/// `virtio-rng` snapshots. 11: v10 followed by [`ClusterBranchExtension`]
+/// preserving active per-node schedules, per-node reboot base seeds, and
+/// pending delayed branch faults across keyframe and snapshot restores.
 /// Unshipped dev versions 5 and 6 are rejected fail-closed.
-const CKF_VERSION: u32 = 10;
+const CKF_VERSION: u32 = 11;
 
 /// Historical `.ckf` v9 / saved snapshot v9 extension carrying the 6-device
 /// [`rewind_vmm::virtio_mmio::VirtioDevicesSnapshotV1`] layout.
@@ -174,6 +177,60 @@ pub(crate) fn restore_virtio_ext(
     Ok(())
 }
 
+/// Out-of-band branch execution state appended in `.ckf` v11 and saved cluster
+/// snapshot v11 so `branch_in_place` schedules, reboot base seeds, and pending
+/// delayed dynamic faults survive keyframe and snapshot restores without
+/// altering v3..v10 bincode layouts.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ClusterBranchExtension {
+    pub(crate) node_schedules: Vec<rewind_trace::schedule::Schedule>,
+    pub(crate) node_base_seeds: Vec<u64>,
+    /// JSON-encoded `Vec<(u64, FaultKind)>` (`FaultKind` uses tagged serde).
+    pub(crate) dynamic_faults_json: String,
+}
+
+pub(crate) fn extract_branch_ext(ckf: &ClusterKeyframe) -> Result<ClusterBranchExtension> {
+    let dynamic_faults_json = serde_json::to_string(&ckf.dynamic_faults)
+        .context("encoding dynamic_faults for cluster keyframe")?;
+    Ok(ClusterBranchExtension {
+        node_schedules: ckf.node_schedules.clone(),
+        node_base_seeds: ckf.node_base_seeds.clone(),
+        dynamic_faults_json,
+    })
+}
+
+pub(crate) fn restore_branch_ext(
+    ckf: &mut ClusterKeyframe,
+    ext: ClusterBranchExtension,
+) -> Result<()> {
+    if !ext.node_schedules.is_empty() && ext.node_schedules.len() != ckf.nodes.len() {
+        bail!(
+            "cluster keyframe branch extension has {} node_schedules, expected {}",
+            ext.node_schedules.len(),
+            ckf.nodes.len()
+        );
+    }
+    if !ext.node_base_seeds.is_empty() && ext.node_base_seeds.len() != ckf.nodes.len() {
+        bail!(
+            "cluster keyframe branch extension has {} node_base_seeds, expected {}",
+            ext.node_base_seeds.len(),
+            ckf.nodes.len()
+        );
+    }
+    let dynamic_faults: Vec<(u64, FaultKind)> =
+        serde_json::from_str(&ext.dynamic_faults_json)
+            .context("decoding dynamic_faults from cluster keyframe")?;
+    for (_, kind) in &dynamic_faults {
+        if matches!(kind, FaultKind::ApplyBranch { .. }) {
+            bail!("cluster keyframe dynamic_faults may not contain nested ApplyBranch");
+        }
+    }
+    ckf.node_schedules = ext.node_schedules;
+    ckf.node_base_seeds = ext.node_base_seeds;
+    ckf.dynamic_faults = dynamic_faults;
+    Ok(())
+}
+
 /// Whether multi-node parallel execution across host threads is enabled
 /// (defaults to `true`; set `REWIND_CLUSTER_PARALLEL=0` to run the exact same
 /// deterministic lookahead schedule sequentially on one thread).
@@ -256,6 +313,7 @@ pub fn encode_keyframe(ckf: &ClusterKeyframe) -> Result<Vec<u8>> {
         .transpose()?;
     out.extend_from_slice(&bincode::serialize(&switch_cfg_json)?);
     out.extend_from_slice(&bincode::serialize(&extract_virtio_ext(ckf))?);
+    out.extend_from_slice(&bincode::serialize(&extract_branch_ext(ckf)?)?);
     Ok(out)
 }
 
@@ -313,8 +371,8 @@ pub(crate) fn bincode_deserialize_exact<T: serde::de::DeserializeOwned>(slice: &
 }
 
 enum DecodedKeyframeFile {
-    Current(ClusterKeyframe),
-    LegacyV3(LegacyClusterKeyframeV3),
+    Current(Box<ClusterKeyframe>),
+    LegacyV3(Box<LegacyClusterKeyframeV3>),
 }
 
 /// Single authoritative decoder/validator shared by both keyframe restore and
@@ -330,7 +388,26 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             .expect("four bytes"),
     );
     match version {
-        CKF_VERSION | CKF_VERSION_V9 => {
+        CKF_VERSION => {
+            let mut rest = &bytes[header_len..];
+            let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
+            let carries: Vec<Option<Box<Coverage>>> = bincode::deserialize_from(&mut rest)?;
+            let switch_cfg_json: Option<String> = bincode::deserialize_from(&mut rest)?;
+            let virtio_ext: ClusterVirtioExtension = bincode::deserialize_from(&mut rest)?;
+            let branch_ext: ClusterBranchExtension = bincode_deserialize_exact(rest)?;
+            ckf.switch_config = switch_cfg_json
+                .map(|json| {
+                    serde_json::from_str(&json)
+                        .context("decoding switch_config from cluster keyframe")
+                })
+                .transpose()?;
+            restore_carries(&mut ckf, carries)?;
+            restore_virtio_ext(&mut ckf, virtio_ext)?;
+            restore_branch_ext(&mut ckf, branch_ext)?;
+            validate_keyframe(&ckf)?;
+            Ok(DecodedKeyframeFile::Current(Box::new(ckf)))
+        }
+        CKF_VERSION_V10 | CKF_VERSION_V9 => {
             let mut rest = &bytes[header_len..];
             let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
             let carries: Vec<Option<Box<Coverage>>> = bincode::deserialize_from(&mut rest)?;
@@ -350,7 +427,7 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             restore_carries(&mut ckf, carries)?;
             restore_virtio_ext(&mut ckf, virtio_ext)?;
             validate_keyframe(&ckf)?;
-            Ok(DecodedKeyframeFile::Current(ckf))
+            Ok(DecodedKeyframeFile::Current(Box::new(ckf)))
         }
         CKF_VERSION_V8 => {
             let mut rest = &bytes[header_len..];
@@ -365,7 +442,7 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
                 .transpose()?;
             restore_carries(&mut ckf, carries)?;
             validate_keyframe(&ckf)?;
-            Ok(DecodedKeyframeFile::Current(ckf))
+            Ok(DecodedKeyframeFile::Current(Box::new(ckf)))
         }
         CKF_VERSION_V7 => {
             let mut rest = &bytes[header_len..];
@@ -373,17 +450,17 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             let carries: Vec<Option<Box<Coverage>>> = bincode_deserialize_exact(rest)?;
             restore_carries(&mut ckf, carries)?;
             validate_keyframe(&ckf)?;
-            Ok(DecodedKeyframeFile::Current(ckf))
+            Ok(DecodedKeyframeFile::Current(Box::new(ckf)))
         }
         CKF_VERSION_V4 => {
             let ckf: ClusterKeyframe = bincode_deserialize_exact(&bytes[header_len..])?;
             validate_keyframe(&ckf)?;
-            Ok(DecodedKeyframeFile::Current(ckf))
+            Ok(DecodedKeyframeFile::Current(Box::new(ckf)))
         }
         CKF_VERSION_V3 => {
             let ckf: LegacyClusterKeyframeV3 = bincode_deserialize_exact(&bytes[header_len..])?;
             validate_v3_keyframe(&ckf)?;
-            Ok(DecodedKeyframeFile::LegacyV3(ckf))
+            Ok(DecodedKeyframeFile::LegacyV3(Box::new(ckf)))
         }
         _ => bail!("cluster keyframe version {version} is not supported (expected {CKF_VERSION})"),
     }
@@ -394,8 +471,8 @@ fn decode_keyframe_inner(
     store: Option<&mut Store>,
 ) -> Result<ClusterKeyframe> {
     match parse_keyframe_file(bytes)? {
-        DecodedKeyframeFile::Current(ckf) => Ok(ckf),
-        DecodedKeyframeFile::LegacyV3(legacy) => convert_v3_keyframe(legacy, store),
+        DecodedKeyframeFile::Current(ckf) => Ok(*ckf),
+        DecodedKeyframeFile::LegacyV3(legacy) => convert_v3_keyframe(*legacy, store),
     }
 }
 
@@ -492,6 +569,32 @@ pub(crate) fn validate_keyframe(ckf: &ClusterKeyframe) -> Result<()> {
                     );
                 }
             }
+        }
+        for f in &sc.faults {
+            if let FaultKind::ApplyBranch { branch } = &f.kind {
+                branch
+                    .validate_no_nested_apply_branch()
+                    .map_err(|msg| anyhow::anyhow!("cluster keyframe switch_config: {msg}"))?;
+            }
+        }
+    }
+    if !ckf.node_schedules.is_empty() && ckf.node_schedules.len() != ckf.nodes.len() {
+        bail!(
+            "cluster keyframe has {} node_schedules, expected {}",
+            ckf.node_schedules.len(),
+            ckf.nodes.len()
+        );
+    }
+    if !ckf.node_base_seeds.is_empty() && ckf.node_base_seeds.len() != ckf.nodes.len() {
+        bail!(
+            "cluster keyframe has {} node_base_seeds, expected {}",
+            ckf.node_base_seeds.len(),
+            ckf.nodes.len()
+        );
+    }
+    for (_, kind) in &ckf.dynamic_faults {
+        if matches!(kind, FaultKind::ApplyBranch { .. }) {
+            bail!("cluster keyframe dynamic_faults may not contain nested ApplyBranch");
         }
     }
     for node in &ckf.nodes {
@@ -671,6 +774,9 @@ pub(crate) fn convert_v3_keyframe(
         switch: legacy.switch,
         nodes,
         switch_config: None,
+        node_schedules: Vec::new(),
+        node_base_seeds: Vec::new(),
+        dynamic_faults: Vec::new(),
     })
 }
 
@@ -2445,6 +2551,7 @@ impl ClusterRun {
         to_ms: Option<u64>,
         node_filter: Option<&str>,
     ) -> Result<PcapStats> {
+        let _read_lease = crate::cluster_session::lock_cluster_read(home, self.manifest.id.as_str())?;
         let from_ns = from_ms.map_or(0, |ms| ms.saturating_mul(1_000_000));
         let to_ns = to_ms.map(|ms| ms.saturating_mul(1_000_000));
         let filter = match node_filter {
@@ -3089,6 +3196,7 @@ impl ClusterRun {
     /// Replays this cluster run from boot and verifies every node's trace
     /// records and every network/fault event match byte-for-byte.
     pub fn replay(&self, home: &Home, compare: CompareMachine) -> Result<ClusterReplayed> {
+        let _read_lease = crate::cluster_session::lock_cluster_read(home, self.manifest.id.as_str())?;
         let cfg = config_from_manifest(home, &self.manifest)?;
         let node_count = self.manifest.nodes.len();
 
@@ -3196,6 +3304,7 @@ impl ClusterRun {
     /// `target_step`, returning that node's live [`Machine`] ready for
     /// inspection (`cat`, `files`, `shell`, `gdb`).
     pub fn seek_node(&self, home: &Home, node_name: &str, target_step: u64) -> Result<(Machine, u64)> {
+        let _read_lease = crate::cluster_session::lock_cluster_read(home, self.manifest.id.as_str())?;
         let node_idx = self
             .manifest
             .nodes
@@ -3511,6 +3620,8 @@ pub(crate) fn judge_cluster_node_with_assertions(
     }
 }
 
+pub(crate) const CLUSTER_WALL_TIMEOUT_REASON: &str = "cluster timed out on host wall clock";
+
 pub(crate) fn append_cluster_stop_failure(
     stop: ClusterStop,
     stop_when: StopWhen,
@@ -3521,7 +3632,7 @@ pub(crate) fn append_cluster_stop_failure(
             "cluster stalled (deadlock: all nodes idle with no timers or packets)".into(),
         );
     } else if stop == ClusterStop::TimedOut {
-        failure_reasons.push("cluster timed out on host wall clock".into());
+        failure_reasons.push(CLUSTER_WALL_TIMEOUT_REASON.into());
     } else if stop == ClusterStop::MaxVirtualTime && stop_when != StopWhen::All {
         failure_reasons.push("cluster reached max_virtual_ms before driver completed".into());
     }
@@ -5338,6 +5449,9 @@ mod keyframe_file_tests {
                 coverage_carry: carry,
             }],
             switch_config: None,
+            node_schedules: Vec::new(),
+            node_base_seeds: Vec::new(),
+            dynamic_faults: Vec::new(),
         }
     }
 
@@ -5487,7 +5601,7 @@ mod keyframe_file_tests {
 
         // Corrupt v10 VirtIO console rx_queue (> MAX_RX_QUEUE_BYTES) is rejected by both restore and GC.
         let mut bad_v10 = CKF_MAGIC.to_vec();
-        bad_v10.extend_from_slice(&CKF_VERSION.to_le_bytes());
+        bad_v10.extend_from_slice(&CKF_VERSION_V10.to_le_bytes());
         bad_v10.extend_from_slice(&bincode::serialize(&v10_kf).expect("bad v10 body"));
         bad_v10.extend_from_slice(
             &bincode::serialize(&vec![None::<Box<Coverage>>]).expect("bad v10 carries"),
@@ -5504,6 +5618,96 @@ mod keyframe_file_tests {
         bad_v10.extend_from_slice(&bincode::serialize(&bad_ext).expect("bad ext"));
         assert!(decode_keyframe(&bad_v10).is_err());
         assert!(decode_keyframe_live_assets(&bad_v10).is_err());
+
+        // Legacy v10 file (without ClusterBranchExtension) decodes cleanly in restore and GC.
+        let mut v10_legacy = CKF_MAGIC.to_vec();
+        v10_legacy.extend_from_slice(&CKF_VERSION_V10.to_le_bytes());
+        v10_legacy.extend_from_slice(&bincode::serialize(&v10_kf).expect("v10 body"));
+        v10_legacy.extend_from_slice(
+            &bincode::serialize(&vec![None::<Box<Coverage>>]).expect("v10 carries"),
+        );
+        v10_legacy.extend_from_slice(&bincode::serialize(&None::<String>).expect("v10 switch"));
+        v10_legacy.extend_from_slice(
+            &bincode::serialize(&extract_virtio_ext(&v10_kf)).expect("v10 virtio"),
+        );
+        let back_v10_legacy = decode_keyframe(&v10_legacy).expect("decode legacy v10");
+        assert!(back_v10_legacy.node_schedules.is_empty());
+        assert!(back_v10_legacy.node_base_seeds.is_empty());
+        assert!(back_v10_legacy.dynamic_faults.is_empty());
+        decode_keyframe_live_assets(&v10_legacy).expect("gc accepts valid legacy v10");
+
+        // v11 preserves node_schedules, node_base_seeds, dynamic_faults, and ApplyBranch faults.
+        let mut v11_kf = v10_kf.clone();
+        let sched = rewind_trace::schedule::Schedule {
+            seed: 99,
+            window: 10..u64::MAX,
+            ..Default::default()
+        };
+        v11_kf.node_schedules = vec![sched.clone()];
+        v11_kf.node_base_seeds = vec![0xdead_beef];
+        v11_kf.dynamic_faults = vec![(500_000, FaultKind::Heal)];
+        let mut sc = NetSwitchConfig {
+            node_count: 1,
+            ..NetSwitchConfig::default()
+        };
+        sc.faults.push(ScheduledFault {
+            at_ns: 100_000,
+            at_step: Some(3),
+            kind: FaultKind::ApplyBranch {
+                branch: Box::new(rewind_vmm::net::BranchConfig {
+                    seed: 42,
+                    schedule: 7,
+                    ..Default::default()
+                }),
+            },
+        });
+        v11_kf.switch_config = Some(sc);
+        let v11_bytes = encode_keyframe(&v11_kf).expect("encode v11");
+        let back_v11 = decode_keyframe(&v11_bytes).expect("decode v11");
+        assert_eq!(back_v11.node_schedules, vec![sched]);
+        assert_eq!(back_v11.node_base_seeds, vec![0xdead_beef]);
+        assert_eq!(back_v11.dynamic_faults, vec![(500_000, FaultKind::Heal)]);
+        decode_keyframe_live_assets(&v11_bytes).expect("gc accepts valid v11");
+
+        // Restore-vs-GC rejection parity on malformed v11 branch extension and nested ApplyBranch.
+        let mut trailing = v11_bytes.clone();
+        trailing.push(0);
+        assert!(decode_keyframe(&trailing).is_err());
+        assert!(decode_keyframe_live_assets(&trailing).is_err());
+
+        let truncated = &v11_bytes[..v11_bytes.len() - 1];
+        assert!(decode_keyframe(truncated).is_err());
+        assert!(decode_keyframe_live_assets(truncated).is_err());
+
+        let mut bad_branch_v11 = CKF_MAGIC.to_vec();
+        bad_branch_v11.extend_from_slice(&CKF_VERSION.to_le_bytes());
+        bad_branch_v11.extend_from_slice(&bincode::serialize(&v11_kf).expect("body"));
+        bad_branch_v11.extend_from_slice(
+            &bincode::serialize(&vec![None::<Box<Coverage>>]).expect("carries"),
+        );
+        bad_branch_v11.extend_from_slice(&bincode::serialize(&None::<String>).expect("sc"));
+        bad_branch_v11.extend_from_slice(
+            &bincode::serialize(&extract_virtio_ext(&v11_kf)).expect("virtio"),
+        );
+        let mismatched = ClusterBranchExtension {
+            node_schedules: vec![rewind_trace::schedule::Schedule::default(); 2],
+            node_base_seeds: vec![1],
+            dynamic_faults_json: "[]".into(),
+        };
+        bad_branch_v11.extend_from_slice(&bincode::serialize(&mismatched).expect("mismatched"));
+        assert!(decode_keyframe(&bad_branch_v11).is_err());
+        assert!(decode_keyframe_live_assets(&bad_branch_v11).is_err());
+
+        let mut nested_v11 = v11_kf.clone();
+        nested_v11.dynamic_faults = vec![(
+            100,
+            FaultKind::ApplyBranch {
+                branch: Box::new(rewind_vmm::net::BranchConfig::default()),
+            },
+        )];
+        let nested_bytes = encode_keyframe(&nested_v11).expect("encode nested");
+        assert!(decode_keyframe(&nested_bytes).is_err());
+        assert!(decode_keyframe_live_assets(&nested_bytes).is_err());
 
         // v9_kf/v9_bytes alias kept for existing assertions below.
         let v9_kf = v10_kf;
