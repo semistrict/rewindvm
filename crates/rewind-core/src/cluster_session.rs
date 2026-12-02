@@ -2679,10 +2679,17 @@ impl ClusterSession {
         if self.finished {
             bail!("cluster session is already finished");
         }
-        self.finished = true;
 
         if self.keyframes_mode == Keyframes::Take {
-            self.capture_keyframe_now()?;
+            let cur_step = self.cluster.cluster_step();
+            let cur_ns = self.cluster.cluster_ns();
+            let already_captured = self
+                .keyframes
+                .last()
+                .is_some_and(|kf| kf.cluster_step == cur_step && kf.cluster_ns == cur_ns);
+            if !already_captured {
+                self.capture_keyframe_now()?;
+            }
         }
         if let Some(store) = self.store.as_ref() {
             store.sync()?;
@@ -2828,18 +2835,27 @@ impl ClusterSession {
                     .collect();
                 pinned_faults.sort_by_key(|f| (f.at_step.unwrap_or(0), f.at_ns));
 
-                for ckf in &mut self.keyframes {
+                for ckf in &self.keyframes {
                     // `next_timed_fault_idx` was already tracked live on the switch.
                     // Advance `next_pinned_fault_idx` to the count of interactive
                     // faults whose `at_step < ckf.cluster_step` (each `apply_fault_now`
                     // records `at_step = S` and immediately bumps `cluster_step` to
                     // `S + 1`, so strictly `<` is exact even for snapshot -> fault ->
-                    // snapshot sequences).
-                    ckf.switch.next_pinned_fault_idx = pinned_faults
+                    // snapshot sequences). Also sync `switch_config.faults` with the
+                    // full folded fault schedule so historical keyframe restores
+                    // fire interactive faults recorded after the keyframe.
+                    let mut out_ckf = ckf.clone();
+                    out_ckf.switch.next_pinned_fault_idx = pinned_faults
                         .iter()
-                        .take_while(|f| f.at_step.is_some_and(|s| s < ckf.cluster_step))
+                        .take_while(|f| f.at_step.is_some_and(|s| s < out_ckf.cluster_step))
                         .count();
-                    save_cluster_keyframe(&stage_dir, ckf)?;
+                    let mut sc = out_ckf
+                        .switch_config
+                        .clone()
+                        .unwrap_or_else(|| net_cfg.clone());
+                    sc.faults = net_cfg.faults.clone();
+                    out_ckf.switch_config = Some(sc);
+                    save_cluster_keyframe(&stage_dir, &out_ckf)?;
                 }
             }
 
@@ -2933,6 +2949,7 @@ impl ClusterSession {
                 return Err(e);
             }
         }
+        self.finished = true;
 
         // If launched by `rewind cluster check -- <script>`, report the
         // recorded run ID and verdict back to the check coordinator.
@@ -3107,20 +3124,44 @@ fn decode_exit_code(raw: i32) -> i32 {
     }
 }
 
+fn cluster_staging_root(home: &Home) -> PathBuf {
+    home.clusters().join(".staging")
+}
+
 fn alloc_cluster_stage_dir(home: &Home, id: &str) -> Result<PathBuf> {
     static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let staging_root = home.root().join("tmp").join("clusters-staging");
+    let staging_root = cluster_staging_root(home);
     fs::create_dir_all(&staging_root)?;
-    let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let stage = staging_root.join(format!("{id}.{}.{seq}", std::process::id()));
-    fs::create_dir_all(&stage)?;
-    Ok(stage)
+    let pid = std::process::id();
+    loop {
+        let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stage = staging_root.join(format!("{id}.{pid}.{seq}"));
+        match fs::create_dir(&stage) {
+            Ok(()) => return Ok(stage),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+fn is_dir_exists_err(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
+    ) || matches!(err.raw_os_error(), Some(libc::EEXIST | libc::ENOTEMPTY))
+}
+
+fn is_exchange_unsupported_err(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+    )
 }
 
 /// Atomically publishes a fully written staging cluster directory into
-/// `final_dir`. Safe when multiple concurrent `ClusterSession::finish` calls
-/// race to publish the exact same content-addressed cluster ID (e.g. fan-out
-/// branches that fail before diverging).
+/// `final_dir`. Safe across threads and processes when concurrent
+/// `ClusterSession::finish` calls publish the same cluster ID, never leaving
+/// readers with a missing directory or deleting the last valid copy on error.
 fn publish_staged_cluster_dir(
     home: &Home,
     id: &str,
@@ -3129,38 +3170,68 @@ fn publish_staged_cluster_dir(
 ) -> Result<()> {
     static PUBLISH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static REPLACE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let _guard = PUBLISH_LOCK
+    let _in_proc_guard = PUBLISH_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    fs::create_dir_all(home.clusters())?;
-    let staging_root = home.root().join("tmp").join("clusters-staging");
-    let mut last_err = None;
-    for _ in 0..8 {
-        match fs::rename(stage_dir, final_dir) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last_err = Some(e);
-                let seq = REPLACE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let replaced =
-                    staging_root.join(format!("{id}.{}.{seq}.old", std::process::id()));
-                if fs::rename(final_dir, &replaced).is_ok() {
-                    let res = fs::rename(stage_dir, final_dir);
-                    let _ = fs::remove_dir_all(&replaced);
-                    match res {
-                        Ok(()) => return Ok(()),
-                        Err(e2) => last_err = Some(e2),
+    let staging_root = cluster_staging_root(home);
+    fs::create_dir_all(&staging_root)?;
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(staging_root.join(".publish.lock"))
+        .context("opening cluster publish lock")?;
+    lock_file
+        .lock()
+        .context("acquiring cluster publish lock")?;
+
+    match fs::rename(stage_dir, final_dir) {
+        Ok(()) => Ok(()),
+        Err(e) if is_dir_exists_err(&e) => {
+            match rewind_vmm::exchange_dirs_atomic(stage_dir, final_dir) {
+            Ok(()) => {
+                // `stage_dir` now holds the previous recording; remove it.
+                let _ = fs::remove_dir_all(stage_dir);
+                Ok(())
+            }
+            Err(ex_err) if is_exchange_unsupported_err(&ex_err) => {
+                let pid = std::process::id();
+                let replaced = loop {
+                    let seq = REPLACE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let cand = staging_root.join(format!("{id}.{pid}.{seq}.old"));
+                    if !cand.exists() {
+                        break cand;
+                    }
+                };
+                fs::rename(final_dir, &replaced).with_context(|| {
+                    format!(
+                        "moving existing cluster directory {} aside before publish",
+                        final_dir.display()
+                    )
+                })?;
+                match fs::rename(stage_dir, final_dir) {
+                    Ok(()) => {
+                        let _ = fs::remove_dir_all(&replaced);
+                        Ok(())
+                    }
+                    Err(e2) => {
+                        // Restore the last valid recording before propagating error.
+                        let _ = fs::rename(&replaced, final_dir);
+                        Err(e2).with_context(|| {
+                            format!("publishing cluster directory {}", final_dir.display())
+                        })
                     }
                 }
             }
+            Err(ex_err) => Err(ex_err).with_context(|| {
+                format!("exchanging cluster directory {}", final_dir.display())
+            }),
+            }
         }
+        Err(e) => Err(e)
+            .with_context(|| format!("publishing cluster directory {}", final_dir.display())),
     }
-    if final_dir.join(CLUSTER_MANIFEST).exists() {
-        let _ = fs::remove_dir_all(stage_dir);
-        return Ok(());
-    }
-    Err(last_err
-        .map(anyhow::Error::from)
-        .unwrap_or_else(|| anyhow::anyhow!("failed to publish cluster directory {}", final_dir.display())))
 }
 
 #[cfg(test)]
@@ -4121,6 +4192,69 @@ mod saved_snapshot_tests {
 
         assert!(final_dir.join(CLUSTER_MANIFEST).exists());
         assert!(final_dir.join("nodes/n0/trace.bin").exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn alloc_cluster_stage_dir_skips_preexisting_dirty_directory() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rewind-stage-excl-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = Home::at(tmp.clone()).expect("create temp home");
+        let id = "bbbbbbbbbbbbbbbb";
+
+        let first = alloc_cluster_stage_dir(&home, id).expect("alloc first stage");
+        // Parse the allocated sequence number and pre-populate the next slot
+        // with a stale file to simulate PID reuse after an interrupted daemon.
+        let name = first.file_name().unwrap().to_string_lossy();
+        let seq: u64 = name.rsplit('.').next().unwrap().parse().unwrap();
+        let next_dirty = cluster_staging_root(&home).join(format!(
+            "{id}.{}.{}",
+            std::process::id(),
+            seq + 1
+        ));
+        fs::create_dir_all(&next_dirty).expect("pre-create dirty slot");
+        fs::write(next_dirty.join("stale.kf"), b"stale").expect("write stale file");
+
+        let second = alloc_cluster_stage_dir(&home, id).expect("alloc second stage");
+        assert_ne!(second, next_dirty, "must skip pre-existing dirty stage dir");
+        assert!(
+            fs::read_dir(&second).unwrap().next().is_none(),
+            "allocated stage directory must be freshly created and empty"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn publish_staged_cluster_dir_preserves_existing_recording_on_error() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rewind-stage-err-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = Home::at(tmp.clone()).expect("create temp home");
+        let id = "cccccccccccccccc";
+        let final_dir = home.clusters().join(id);
+
+        // Publish an initial valid recording.
+        let stage1 = alloc_cluster_stage_dir(&home, id).expect("alloc stage1");
+        fs::write(stage1.join(CLUSTER_MANIFEST), b"{\"id\":\"v1\"}").expect("write v1");
+        publish_staged_cluster_dir(&home, id, &stage1, &final_dir).expect("publish v1");
+
+        // Attempting to publish a non-existent stage must propagate the error
+        // (never silently succeeding because `final_dir/cluster.json` exists)
+        // and must leave the existing valid v1 recording intact.
+        let missing_stage = cluster_staging_root(&home).join("does-not-exist");
+        assert!(
+            publish_staged_cluster_dir(&home, id, &missing_stage, &final_dir).is_err(),
+            "publish failure must not silently succeed when an older manifest exists"
+        );
+        assert_eq!(
+            fs::read(final_dir.join(CLUSTER_MANIFEST)).expect("v1 manifest preserved"),
+            b"{\"id\":\"v1\"}"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

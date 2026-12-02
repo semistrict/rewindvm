@@ -1842,6 +1842,12 @@ fn interactive_set_disk_faults_records_and_replays_deterministically() {
         .expect("release EIO phase");
     let _ = wait_for_output(&mut session, "EIO_OBSERVED");
 
+    // Capture a mid-run keyframe while EIO is still enabled so we also verify
+    // historical keyframe restore fires the subsequent interactive EIO clear.
+    let (_snap_label, _mid_ns, _mid_cluster_step) = session
+        .snapshot(Some("during-eio".into()))
+        .expect("capture keyframe during EIO");
+
     session
         .set_disk_faults(
             "n0",
@@ -1855,6 +1861,22 @@ fn interactive_set_disk_faults_records_and_replays_deterministically() {
     session
         .send_input("n0", b"GO_CLEAR\n".to_vec())
         .expect("release clear phase");
+
+    // Advance until the post-clear readback file exists and record n0's step
+    // while n0 is still alive waiting on /dev/hvc0 (strictly between the
+    // `during-eio` keyframe and the final post-exit keyframe).
+    let _ = wait_for_output(&mut session, "CLEAR_READBACK=disk-fault-baseline");
+    let post_clear_step = session
+        .status()
+        .expect("query cluster status after clear")
+        .nodes
+        .iter()
+        .find(|n| n.name == "n0")
+        .expect("n0 in status")
+        .step;
+    session
+        .send_input("n0", b"GO_EXIT\n".to_vec())
+        .expect("release exit phase");
 
     let exited = session
         .wait_exit(Some("n0"), Some(15_000_000_000), None)
@@ -1894,6 +1916,32 @@ fn interactive_set_disk_faults_records_and_replays_deterministically() {
         replayed.keyframes_compared >= 1,
         "expected replay to compare at least one keyframe: {replayed:?}"
     );
+
+    // Seek n0 from the `during-eio` keyframe to `post_clear_step` and inspect
+    // `/tmp/readback`: this fails if the keyframe lost the later interactive
+    // `SetDiskFaults(io_error_ppm=0)` fault.
+    let (mut sought, actual_step) = run
+        .seek_node(&tmp.home, "n0", post_clear_step)
+        .expect("seek n0 past interactive EIO clear using mid-EIO keyframe");
+    let readback = rewind_core::inspect::cat_on_machine(
+        &mut sought,
+        actual_step,
+        None,
+        "/tmp/readback",
+    )
+    .expect("cat /tmp/readback on sought n0");
+    match readback {
+        rewind_core::inspect::Inspection::Contents(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                text.starts_with("disk-fault-baseline"),
+                "unexpected /tmp/readback after keyframe seek past EIO clear: {text:?}"
+            );
+        }
+        other => panic!(
+            "expected /tmp/readback after keyframe seek past EIO clear, got {other:?}"
+        ),
+    }
 }
 
 #[test]

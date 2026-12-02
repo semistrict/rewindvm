@@ -1066,6 +1066,8 @@ impl WarmCluster {
         wall_timeout_ms: Option<u64>,
         capture_trace_from_ns: Option<u64>,
     ) -> Result<RunResult> {
+        let started = Instant::now();
+        let deadline = wall_timeout_ms.map(|ms| started + Duration::from_millis(ms));
         let steps: Vec<(u64, BranchConfig)> = raw_steps
             .iter()
             .map(|(at, json)| Ok((*at, serde_json::from_str(json)?)))
@@ -1079,8 +1081,6 @@ impl WarmCluster {
                     .is_none_or(|t| self.forks.entries[i].cluster_ns <= t)
             });
 
-        let started = Instant::now();
-        let deadline = wall_timeout_ms.map(|ms| started + Duration::from_millis(ms));
         let t_rewind = Instant::now();
         let (stats, mut observer, mut sampler, start_idx) = match kept {
             Some((i, resume_idx)) => {
@@ -3518,15 +3518,18 @@ impl ExplorePool {
                 let search = &search;
                 s.spawn(move || {
                     let mut burst: Option<Burst> = None;
-                    while let Some((effective_timeout_ms, bounded_by_budget)) =
-                        effective_branch_timeout(
-                            cfg.wall_timeout,
-                            budget_deadline,
-                            Instant::now(),
-                        )
-                    {
+                    loop {
                         let (job, steps, sancov_seen) = {
                             let mut st = search.lock().expect("explore search lock");
+                            if effective_branch_timeout(
+                                cfg.wall_timeout,
+                                budget_deadline,
+                                Instant::now(),
+                            )
+                            .is_none()
+                            {
+                                break;
+                            }
                             let Some(job) = st.next_job_in_burst(wid, &mut burst, FORK_BURST)
                             else {
                                 break;
@@ -3535,22 +3538,35 @@ impl ExplorePool {
                             let sancov_seen = st.sancov.sancov_modules > 0;
                             (job, steps, sancov_seen)
                         };
-                        let run_out = worker.run(
+                        let (effective_timeout_ms, bounded_by_budget) =
+                            match effective_branch_timeout(
+                                cfg.wall_timeout,
+                                budget_deadline,
+                                Instant::now(),
+                            ) {
+                                Some(v) => v,
+                                None => break,
+                            };
+                        let mut run_out = worker.run(
                             &steps,
                             sample_ns,
                             sancov_seen,
                             effective_timeout_ms,
                         );
-                        // A trial interrupted only because the overall
-                        // `time_budget` elapsed (not the per-branch
-                        // `wall_timeout`) is incomplete, not a guest bug: stop
-                        // this worker cleanly without recording a spurious
-                        // `TimedOut` failure so completed branches are kept.
+                        // A trial interrupted because the overall `time_budget`
+                        // elapsed (not the per-branch `wall_timeout`) should
+                        // not record a synthetic `TimedOut` failure, but must
+                        // still preserve any independent guest failure (failed
+                        // assertion or nonzero exit) observed before the cutoff.
+                        let mut stop_after_budget = false;
                         if bounded_by_budget
-                            && let Ok(Ok(ref r)) = run_out
+                            && let Ok(Ok(ref mut r)) = run_out
                             && r.outcome.stop == ClusterStop::TimedOut
                         {
-                            break;
+                            stop_after_budget = true;
+                            if discard_budget_only_timeout(&mut r.outcome) {
+                                break;
+                            }
                         }
                         let res = run_out.map(|r| {
                             let mut st = search.lock().expect("explore search lock");
@@ -3560,7 +3576,7 @@ impl ExplorePool {
                             }
                         });
                         let failed = res.is_err();
-                        if tx.send(res).is_err() || failed {
+                        if tx.send(res).is_err() || failed || stop_after_budget {
                             break;
                         }
                     }
@@ -5448,6 +5464,22 @@ fn effective_branch_timeout(
     match wall_ms {
         Some(w) if w <= rem_ms => Some((Some(w), false)),
         _ => Some((Some(rem_ms), true)),
+    }
+}
+
+/// Strips the synthetic host wall-timeout reason from a branch interrupted by
+/// the global `time_budget`. Returns `true` if no independent guest failures
+/// remain (so the incomplete trial should be discarded), or `false` if a real
+/// assertion/exit failure was already observed and must be kept.
+fn discard_budget_only_timeout(outcome: &mut BranchOutcome) -> bool {
+    outcome
+        .failure_reasons
+        .retain(|reason| reason != crate::cluster::CLUSTER_WALL_TIMEOUT_REASON);
+    if outcome.failure_reasons.is_empty() {
+        true
+    } else {
+        outcome.passed = false;
+        false
     }
 }
 
@@ -8132,6 +8164,50 @@ mod tests {
         assert_eq!(
             effective_branch_timeout(None, Some(now - Duration::from_millis(10)), now),
             None
+        );
+    }
+
+    #[test]
+    fn budget_timeout_preserves_independent_observed_failures() {
+        let mut pure_timeout = BranchOutcome {
+            seed: 1,
+            schedule: 1,
+            passed: false,
+            stop: ClusterStop::TimedOut,
+            cluster_ns: 10_000,
+            cluster_step: 5,
+            wall_ms: 100,
+            rewind_us: 10,
+            pages_rewritten: 0,
+            failure_reasons: vec![crate::cluster::CLUSTER_WALL_TIMEOUT_REASON.into()],
+            depth: 0,
+            lineage: Vec::new(),
+            features: 0,
+            new_features: 0,
+            corpus_entry: None,
+            at_ms: 0,
+            error: None,
+        };
+        assert!(
+            discard_budget_only_timeout(&mut pure_timeout),
+            "budget-only timeout without guest failures must be discarded"
+        );
+
+        let mut with_assertion = BranchOutcome {
+            failure_reasons: vec![
+                "node n0: failed assertion invariant_x".into(),
+                crate::cluster::CLUSTER_WALL_TIMEOUT_REASON.into(),
+            ],
+            ..pure_timeout
+        };
+        assert!(
+            !discard_budget_only_timeout(&mut with_assertion),
+            "budget timeout must preserve already observed guest failures"
+        );
+        assert!(!with_assertion.passed);
+        assert_eq!(
+            with_assertion.failure_reasons,
+            vec!["node n0: failed assertion invariant_x".to_string()]
         );
     }
 }

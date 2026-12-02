@@ -763,7 +763,7 @@ impl Machine {
         loop {
             if expired
                 .as_ref()
-                .is_some_and(|e| e.load(Ordering::Relaxed))
+                .is_some_and(|e| e.load(Ordering::Acquire))
             {
                 let _ = self.interrupt.take();
                 let stop = Stop::TimedOut(self.stall()?);
@@ -775,6 +775,19 @@ impl Machine {
                 return Ok(Outcome::Stopped(stop));
             }
             if self.interrupt.take() {
+                // Classify after consuming the flag: the watchdog stores
+                // `expired` with Release before setting `asked`, so an
+                // Acquire load here never misclassifies a deadline expiry
+                // as an external interrupt.
+                if expired
+                    .as_ref()
+                    .is_some_and(|e| e.load(Ordering::Acquire))
+                {
+                    let stop = Stop::TimedOut(self.stall()?);
+                    self.dev.stop = Some(stop);
+                    self.dev.end_trace(stop, obs)?;
+                    return Ok(Outcome::Stopped(stop));
+                }
                 return Ok(Outcome::Interrupted);
             }
 
@@ -804,11 +817,16 @@ impl Machine {
             let port = match action {
                 ExitAction::Debug(stop) => return Ok(Outcome::Debug(stop)),
                 ExitAction::Continue => {
-                    if !expired
-                        .as_ref()
-                        .is_some_and(|e| e.load(Ordering::Relaxed))
-                        && self.interrupt.take()
-                    {
+                    if self.interrupt.take() {
+                        if expired
+                            .as_ref()
+                            .is_some_and(|e| e.load(Ordering::Acquire))
+                        {
+                            let stop = Stop::TimedOut(self.stall()?);
+                            self.dev.stop = Some(stop);
+                            self.dev.end_trace(stop, obs)?;
+                            return Ok(Outcome::Stopped(stop));
+                        }
                         return Ok(Outcome::Interrupted);
                     }
                     continue;

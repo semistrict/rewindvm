@@ -1030,6 +1030,7 @@ static u32 rewind_sysgenid_page[PAGE_SIZE / sizeof(u32)] __aligned(PAGE_SIZE);
 static DECLARE_WAIT_QUEUE_HEAD(rewind_sysgenid_waitq);
 
 struct rewind_sysgenid_watcher {
+	struct mutex lock;
 	u32 seen_gen;
 };
 
@@ -1049,14 +1050,20 @@ static int rewind_sysgenid_open(struct inode *inode, struct file *file)
 	w = kmalloc(sizeof(*w), GFP_KERNEL);
 	if (!w)
 		return -ENOMEM;
-	w->seen_gen = READ_ONCE(rewind_sysgenid_page[0]);
+	mutex_init(&w->lock);
+	WRITE_ONCE(w->seen_gen, READ_ONCE(rewind_sysgenid_page[0]));
 	file->private_data = w;
 	return 0;
 }
 
 static int rewind_sysgenid_release(struct inode *inode, struct file *file)
 {
-	kfree(file->private_data);
+	struct rewind_sysgenid_watcher *w = file->private_data;
+
+	if (w) {
+		mutex_destroy(&w->lock);
+		kfree(w);
+	}
 	return 0;
 }
 
@@ -1070,21 +1077,35 @@ static ssize_t rewind_sysgenid_read(struct file *file, char __user *buf,
 	if (len < sizeof(cur))
 		return -EINVAL;
 
-	cur = READ_ONCE(rewind_sysgenid_page[0]);
-	if (cur == w->seen_gen) {
-		if (file->f_flags & O_NONBLOCK)
+	ret = mutex_lock_interruptible(&w->lock);
+	if (ret)
+		return ret;
+
+	for (;;) {
+		cur = READ_ONCE(rewind_sysgenid_page[0]);
+		if (cur != w->seen_gen)
+			break;
+		if (file->f_flags & O_NONBLOCK) {
+			mutex_unlock(&w->lock);
 			return -EAGAIN;
+		}
+		mutex_unlock(&w->lock);
 		ret = wait_event_interruptible(
 			rewind_sysgenid_waitq,
-			READ_ONCE(rewind_sysgenid_page[0]) != w->seen_gen);
+			READ_ONCE(rewind_sysgenid_page[0]) != READ_ONCE(w->seen_gen));
 		if (ret)
 			return ret;
-		cur = READ_ONCE(rewind_sysgenid_page[0]);
+		ret = mutex_lock_interruptible(&w->lock);
+		if (ret)
+			return ret;
 	}
 
-	if (copy_to_user(buf, &cur, sizeof(cur)))
+	if (copy_to_user(buf, &cur, sizeof(cur))) {
+		mutex_unlock(&w->lock);
 		return -EFAULT;
-	w->seen_gen = cur;
+	}
+	WRITE_ONCE(w->seen_gen, cur);
+	mutex_unlock(&w->lock);
 	return sizeof(cur);
 }
 
@@ -1093,7 +1114,7 @@ static __poll_t rewind_sysgenid_poll(struct file *file, poll_table *wait)
 	struct rewind_sysgenid_watcher *w = file->private_data;
 
 	poll_wait(file, &rewind_sysgenid_waitq, wait);
-	if (READ_ONCE(rewind_sysgenid_page[0]) != w->seen_gen)
+	if (READ_ONCE(rewind_sysgenid_page[0]) != READ_ONCE(w->seen_gen))
 		return EPOLLIN | EPOLLRDNORM;
 	return 0;
 }

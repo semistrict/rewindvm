@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "macos"))]
 use std::sync::mpsc::SyncSender;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -679,12 +679,64 @@ fn worker_commit_staged_disk(
     }
 }
 
+/// Per-worker interrupt coordinator scoping deadline kicks to their exact
+/// `RunSlice` sequence number so a late interrupt for a finished slice cannot
+/// latch `asked = true` on the worker's [`Interrupter`] and pause the next run.
+#[derive(Default)]
+struct SliceInterruptState {
+    interrupter: Option<Interrupter>,
+    active_slice: Option<u64>,
+    completed_up_to: u64,
+    cancelled_up_to: u64,
+}
+
+impl SliceInterruptState {
+    fn set_interrupter(&mut self, intr: Option<Interrupter>) {
+        self.interrupter = intr;
+    }
+
+    fn request_interrupt(&mut self, slice_id: u64) {
+        if slice_id <= self.completed_up_to {
+            return;
+        }
+        self.cancelled_up_to = self.cancelled_up_to.max(slice_id);
+        if let Some(active) = self.active_slice
+            && active <= slice_id
+            && let Some(intr) = self.interrupter.as_ref()
+        {
+            intr.interrupt();
+        }
+    }
+
+    /// Marks `slice_id` active unless an interrupt for it already arrived;
+    /// returns `false` when the slice was already cancelled before entry.
+    fn enter_slice(&mut self, slice_id: u64) -> bool {
+        if let Some(intr) = self.interrupter.as_ref() {
+            intr.clear();
+        }
+        if self.cancelled_up_to >= slice_id {
+            self.completed_up_to = self.completed_up_to.max(slice_id);
+            return false;
+        }
+        self.active_slice = Some(slice_id);
+        true
+    }
+
+    fn leave_slice(&mut self, slice_id: u64) {
+        self.active_slice = None;
+        self.completed_up_to = self.completed_up_to.max(slice_id);
+        if let Some(intr) = self.interrupter.as_ref() {
+            intr.clear();
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments, reason = "worker restore helper")]
 fn worker_restore_full(
     machine: &mut Option<Machine>,
     vm_live: &mut bool,
-    shared_intr: &Arc<Mutex<Option<Interrupter>>>,
+    shared_intr: &Arc<Mutex<SliceInterruptState>>,
     store_cache: &mut WorkerStoreCache,
     config: &Config,
     chain: &[Keyframe],
@@ -695,7 +747,7 @@ fn worker_restore_full(
     net_rx_pending: bool,
 ) -> Result<NodeMeta> {
     if let Ok(mut g) = shared_intr.lock() {
-        *g = None;
+        g.set_interrupter(None);
     }
     drop(machine.take());
     *vm_live = false;
@@ -713,7 +765,7 @@ fn worker_restore_full(
     m.set_idle(idle, net_rx_pending);
     let meta = NodeMeta::from_machine(&m);
     if let Ok(mut g) = shared_intr.lock() {
-        *g = Some(m.interrupter());
+        g.set_interrupter(Some(m.interrupter()));
     }
     *machine = Some(m);
     *vm_live = true;
@@ -816,6 +868,7 @@ enum WorkerReq {
     RollbackInPlace,
     ClearInPlaceRollback,
     RunSlice {
+        slice_id: u64,
         horizon_local: u64,
         horizon_cluster_ns: u64,
         max_steps: u64,
@@ -963,7 +1016,8 @@ struct NodeWorker {
     name: String,
     req_tx: SyncSender<WorkerReq>,
     resp_rx: Receiver<WorkerResp>,
-    interrupter: Arc<Mutex<Option<Interrupter>>>,
+    interrupter: Arc<Mutex<SliceInterruptState>>,
+    next_slice_id: std::sync::atomic::AtomicU64,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -972,7 +1026,7 @@ impl NodeWorker {
     fn spawn(idx: usize, name: String) -> Result<NodeWorker> {
         let (req_tx, req_rx) = mpsc::sync_channel::<WorkerReq>(1);
         let (resp_tx, resp_rx) = mpsc::sync_channel::<WorkerResp>(1);
-        let interrupter = Arc::new(Mutex::new(None));
+        let interrupter = Arc::new(Mutex::new(SliceInterruptState::default()));
         let intr_worker = interrupter.clone();
         let thread_name = format!("rewind-node-{idx}");
         let handle = std::thread::Builder::new()
@@ -984,8 +1038,14 @@ impl NodeWorker {
             req_tx,
             resp_rx,
             interrupter,
+            next_slice_id: std::sync::atomic::AtomicU64::new(1),
             handle: Some(handle),
         })
+    }
+
+    fn next_slice_id(&self) -> u64 {
+        self.next_slice_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     fn send(&self, req: WorkerReq) -> Result<()> {
@@ -1000,15 +1060,17 @@ impl NodeWorker {
             .map_err(|_| anyhow!("cluster worker for node {} panicked or disconnected", self.name))
     }
 
+    fn try_recv(&self) -> std::result::Result<WorkerResp, TryRecvError> {
+        self.resp_rx.try_recv()
+    }
+
     fn recv_timeout(&self, timeout: Duration) -> std::result::Result<WorkerResp, RecvTimeoutError> {
         self.resp_rx.recv_timeout(timeout)
     }
 
-    fn interrupt(&self) {
-        if let Ok(guard) = self.interrupter.lock()
-            && let Some(intr) = guard.as_ref()
-        {
-            intr.interrupt();
+    fn interrupt(&self, slice_id: u64) {
+        if let Ok(mut guard) = self.interrupter.lock() {
+            guard.request_interrupt(slice_id);
         }
     }
 }
@@ -1049,7 +1111,8 @@ impl NodeWorker {
             name: name.to_string(),
             req_tx,
             resp_rx,
-            interrupter: Arc::new(Mutex::new(None)),
+            interrupter: Arc::new(Mutex::new(SliceInterruptState::default())),
+            next_slice_id: std::sync::atomic::AtomicU64::new(1),
             handle: Some(handle),
         }
     }
@@ -1059,7 +1122,7 @@ impl NodeWorker {
 fn worker_loop(
     req_rx: Receiver<WorkerReq>,
     resp_tx: SyncSender<WorkerResp>,
-    shared_intr: Arc<Mutex<Option<Interrupter>>>,
+    shared_intr: Arc<Mutex<SliceInterruptState>>,
 ) {
     let mut machine: Option<Machine> = None;
     let mut current_vm_gen: u64 = 0;
@@ -1107,7 +1170,7 @@ fn worker_loop(
                     }
                     let meta = NodeMeta::from_machine(&m);
                     if let Ok(mut g) = shared_intr.lock() {
-                        *g = Some(m.interrupter());
+                        g.set_interrupter(Some(m.interrupter()));
                     }
                     if let Some(prev) = machine.take()
                         && prev.has_checkpoints()
@@ -1126,7 +1189,7 @@ fn worker_loop(
             } => {
                 let meta = NodeMeta::from_machine(&m);
                 if let Ok(mut g) = shared_intr.lock() {
-                    *g = Some(m.interrupter());
+                    g.set_interrupter(Some(m.interrupter()));
                 }
                 machine = Some(*m);
                 current_vm_gen = vm_gen;
@@ -1172,7 +1235,7 @@ fn worker_loop(
                 let res = match staged_full.take() {
                     Some((m, _, _, vm_gen)) => {
                         if let Ok(mut g) = shared_intr.lock() {
-                            *g = Some(m.interrupter());
+                            g.set_interrupter(Some(m.interrupter()));
                         }
                         let meta = NodeMeta::from_machine(&m);
                         parked_machines.clear();
@@ -1253,6 +1316,7 @@ fn worker_loop(
                 WorkerResp::Unit
             }
             WorkerReq::RunSlice {
+                slice_id,
                 horizon_local,
                 horizon_cluster_ns,
                 max_steps,
@@ -1265,30 +1329,41 @@ fn worker_loop(
                             step_base,
                             events: SliceEvents::default(),
                         };
-                        m.set_coverage_now(horizon_cluster_ns)
-                            .and_then(|()| {
+                        let should_run = shared_intr
+                            .lock()
+                            .map(|mut g| g.enter_slice(slice_id))
+                            .unwrap_or(true);
+                        let run_res = if should_run {
+                            let res = m.set_coverage_now(horizon_cluster_ns).and_then(|()| {
                                 m.run_cluster_slice(
                                     horizon_local,
                                     max_steps,
                                     allow_idle_skip,
                                     &mut obs,
                                 )
+                            });
+                            if let Ok(mut g) = shared_intr.lock() {
+                                g.leave_slice(slice_id);
+                            }
+                            res
+                        } else {
+                            Ok(Outcome::Interrupted)
+                        };
+                        run_res.and_then(|outcome| {
+                            let outcome = SliceOutcome::from_outcome(outcome)?;
+                            let tx_frames = m.take_tx_frames();
+                            let vsock_requests = m.take_vsock_requests();
+                            let vsock_closed = m.take_vsock_closed_conns();
+                            let meta = NodeMeta::from_machine(m);
+                            Ok(SliceReply {
+                                outcome,
+                                meta,
+                                events: obs.events,
+                                tx_frames,
+                                vsock_requests,
+                                vsock_closed,
                             })
-                            .and_then(|outcome| {
-                                let outcome = SliceOutcome::from_outcome(outcome)?;
-                                let tx_frames = m.take_tx_frames();
-                                let vsock_requests = m.take_vsock_requests();
-                                let vsock_closed = m.take_vsock_closed_conns();
-                                let meta = NodeMeta::from_machine(m);
-                                Ok(SliceReply {
-                                    outcome,
-                                    meta,
-                                    events: obs.events,
-                                    tx_frames,
-                                    vsock_requests,
-                                    vsock_closed,
-                                })
-                            })
+                        })
                     }
                     None => Err(anyhow!("worker has no live Machine for RunSlice")),
                 };
@@ -1644,7 +1719,7 @@ fn worker_loop(
                                     .remove(&vm_gen)
                                     .expect("validated parked vm_gen above");
                                 if let Ok(mut g) = shared_intr.lock() {
-                                    *g = None;
+                                    g.set_interrupter(None);
                                 }
                                 if let Some(prev) = machine.take()
                                     && prev.has_checkpoints()
@@ -1662,13 +1737,13 @@ fn worker_loop(
                                 m.set_schedule(sched);
                             }
                             if let Ok(mut g) = shared_intr.lock() {
-                                *g = Some(m.interrupter());
+                                g.set_interrupter(Some(m.interrupter()));
                             }
                             (Some(NodeMeta::from_machine(m)), rewritten)
                         }
                         None => {
                             if let Ok(mut g) = shared_intr.lock() {
-                                *g = None;
+                                g.set_interrupter(None);
                             }
                             if let Some(m) = machine.take()
                                 && m.has_checkpoints()
@@ -1719,7 +1794,7 @@ fn worker_loop(
             WorkerReq::RamHash => WorkerResp::RamHash(machine.as_ref().map(Machine::ram_hash)),
             WorkerReq::TakeMachine => {
                 if let Ok(mut g) = shared_intr.lock() {
-                    *g = None;
+                    g.set_interrupter(None);
                 }
                 parked_machines.clear();
                 let cps = std::mem::take(&mut disk_checkpoints);
@@ -1738,7 +1813,7 @@ fn worker_loop(
                         g.on_power_loss()?;
                     }
                     if let Ok(mut g) = shared_intr.lock() {
-                        *g = None;
+                        g.set_interrupter(None);
                     }
                     let steps = match machine.take() {
                         Some(m) => {
@@ -1756,7 +1831,7 @@ fn worker_loop(
             }
             WorkerReq::DropMachine => {
                 if let Ok(mut g) = shared_intr.lock() {
-                    *g = None;
+                    g.set_interrupter(None);
                 }
                 drop(machine.take());
                 parked_machines.clear();
@@ -1764,7 +1839,7 @@ fn worker_loop(
             }
             WorkerReq::Shutdown => {
                 if let Ok(mut g) = shared_intr.lock() {
-                    *g = None;
+                    g.set_interrupter(None);
                 }
                 drop(machine.take());
                 parked_machines.clear();
@@ -1857,6 +1932,7 @@ mod proc_worker {
         RollbackInPlace,
         ClearInPlaceRollback,
         RunSlice {
+            slice_id: u64,
             horizon_local: u64,
             horizon_cluster_ns: u64,
             max_steps: u64,
@@ -1952,7 +2028,9 @@ mod proc_worker {
         RamHash,
         Crash,
         DropMachine,
-        Interrupt,
+        Interrupt {
+            slice_id: u64,
+        },
         Shutdown,
     }
 
@@ -2022,6 +2100,7 @@ mod proc_worker {
         name: String,
         stdin: Mutex<BufWriter<ChildStdin>>,
         resp_rx: Receiver<WorkerResp>,
+        next_slice_id: std::sync::atomic::AtomicU64,
         reader_handle: Option<JoinHandle<()>>,
         child: Option<Child>,
     }
@@ -2159,9 +2238,15 @@ mod proc_worker {
                 name,
                 stdin: Mutex::new(BufWriter::new(child_stdin)),
                 resp_rx,
+                next_slice_id: std::sync::atomic::AtomicU64::new(1),
                 reader_handle: Some(reader_handle),
                 child: Some(child),
             })
+        }
+
+        pub(super) fn next_slice_id(&self) -> u64 {
+            self.next_slice_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         }
 
         pub(super) fn send(&self, req: WorkerReq) -> Result<()> {
@@ -2217,12 +2302,14 @@ mod proc_worker {
                 WorkerReq::RollbackInPlace => WireReq::RollbackInPlace,
                 WorkerReq::ClearInPlaceRollback => WireReq::ClearInPlaceRollback,
                 WorkerReq::RunSlice {
+                    slice_id,
                     horizon_local,
                     horizon_cluster_ns,
                     max_steps,
                     step_base,
                     allow_idle_skip,
                 } => WireReq::RunSlice {
+                    slice_id,
                     horizon_local,
                     horizon_cluster_ns,
                     max_steps,
@@ -2345,6 +2432,10 @@ mod proc_worker {
             })
         }
 
+        pub(super) fn try_recv(&self) -> std::result::Result<WorkerResp, TryRecvError> {
+            self.resp_rx.try_recv()
+        }
+
         pub(super) fn recv_timeout(
             &self,
             timeout: Duration,
@@ -2352,9 +2443,9 @@ mod proc_worker {
             self.resp_rx.recv_timeout(timeout)
         }
 
-        pub(super) fn interrupt(&self) {
+        pub(super) fn interrupt(&self, slice_id: u64) {
             if let Ok(mut stdin) = self.stdin.lock() {
-                let _ = write_frame(&mut *stdin, &WireReq::Interrupt);
+                let _ = write_frame(&mut *stdin, &WireReq::Interrupt { slice_id });
             }
         }
 
@@ -2391,6 +2482,7 @@ mod proc_worker {
                 name: name.to_string(),
                 stdin: Mutex::new(BufWriter::new(stdin)),
                 resp_rx,
+                next_slice_id: std::sync::atomic::AtomicU64::new(1),
                 reader_handle: Some(reader_handle),
                 child: Some(child),
             }
@@ -2412,6 +2504,7 @@ mod proc_worker {
                 name: name.to_string(),
                 stdin: Mutex::new(BufWriter::new(stdin)),
                 resp_rx,
+                next_slice_id: std::sync::atomic::AtomicU64::new(1),
                 reader_handle: None,
                 child: Some(child),
             }
@@ -2446,18 +2539,17 @@ mod proc_worker {
     }
 
     pub(super) fn run_stdio() -> Result<()> {
-        let shared_intr: Arc<Mutex<Option<Interrupter>>> = Arc::new(Mutex::new(None));
+        let shared_intr: Arc<Mutex<SliceInterruptState>> =
+            Arc::new(Mutex::new(SliceInterruptState::default()));
         let intr_reader = shared_intr.clone();
         let (req_tx, req_rx) = mpsc::sync_channel::<WireReq>(1);
 
         let reader = std::thread::spawn(move || {
             let mut stdin = BufReader::new(std::io::stdin().lock());
             while let Ok(Some(req)) = read_frame::<_, WireReq>(&mut stdin) {
-                if matches!(req, WireReq::Interrupt) {
-                    if let Ok(g) = intr_reader.lock()
-                        && let Some(intr) = g.as_ref()
-                    {
-                        intr.interrupt();
+                if let WireReq::Interrupt { slice_id } = req {
+                    if let Ok(mut g) = intr_reader.lock() {
+                        g.request_interrupt(slice_id);
                     }
                     continue;
                 }
@@ -2491,7 +2583,7 @@ mod proc_worker {
                     // Destroy any previous VM before creating a new one (HVF 1-VM limit).
                     // Checkpointed VMs are parked as separate child processes on LiveNode.
                     if let Ok(mut g) = shared_intr.lock() {
-                        *g = None;
+                        g.set_interrupter(None);
                     }
                     drop(machine.take());
                     vm_live = false;
@@ -2518,7 +2610,7 @@ mod proc_worker {
                         }
                         let meta = NodeMeta::from_machine(&m);
                         if let Ok(mut g) = shared_intr.lock() {
-                            *g = Some(m.interrupter());
+                            g.set_interrupter(Some(m.interrupter()));
                         }
                         machine = Some(m);
                         vm_live = true;
@@ -2635,6 +2727,7 @@ mod proc_worker {
                     WireResp::Unit
                 }
                 WireReq::RunSlice {
+                    slice_id,
                     horizon_local,
                     horizon_cluster_ns,
                     max_steps,
@@ -2647,30 +2740,41 @@ mod proc_worker {
                                 step_base,
                                 events: SliceEvents::default(),
                             };
-                            m.set_coverage_now(horizon_cluster_ns)
-                                .and_then(|()| {
+                            let should_run = shared_intr
+                                .lock()
+                                .map(|mut g| g.enter_slice(slice_id))
+                                .unwrap_or(true);
+                            let run_res = if should_run {
+                                let res = m.set_coverage_now(horizon_cluster_ns).and_then(|()| {
                                     m.run_cluster_slice(
                                         horizon_local,
                                         max_steps,
                                         allow_idle_skip,
                                         &mut obs,
                                     )
+                                });
+                                if let Ok(mut g) = shared_intr.lock() {
+                                    g.leave_slice(slice_id);
+                                }
+                                res
+                            } else {
+                                Ok(Outcome::Interrupted)
+                            };
+                            run_res.and_then(|outcome| {
+                                let outcome = SliceOutcome::from_outcome(outcome)?;
+                                let tx_frames = m.take_tx_frames();
+                                let vsock_requests = m.take_vsock_requests();
+                                let vsock_closed = m.take_vsock_closed_conns();
+                                let meta = NodeMeta::from_machine(m);
+                                Ok(SliceReply {
+                                    outcome,
+                                    meta,
+                                    events: obs.events,
+                                    tx_frames,
+                                    vsock_requests,
+                                    vsock_closed,
                                 })
-                                .and_then(|outcome| {
-                                    let outcome = SliceOutcome::from_outcome(outcome)?;
-                                    let tx_frames = m.take_tx_frames();
-                                    let vsock_requests = m.take_vsock_requests();
-                                    let vsock_closed = m.take_vsock_closed_conns();
-                                    let meta = NodeMeta::from_machine(m);
-                                    Ok(SliceReply {
-                                        outcome,
-                                        meta,
-                                        events: obs.events,
-                                        tx_frames,
-                                        vsock_requests,
-                                        vsock_closed,
-                                    })
-                                })
+                            })
                         }
                         None => Err(anyhow!("worker has no live Machine for RunSlice")),
                     };
@@ -3069,13 +3173,13 @@ mod proc_worker {
                                 }
                                 vm_live = true;
                                 if let Ok(mut g) = shared_intr.lock() {
-                                    *g = Some(m.interrupter());
+                                    g.set_interrupter(Some(m.interrupter()));
                                 }
                                 (Some(NodeMeta::from_machine(m)), rewritten)
                             }
                             None => {
                                 if let Ok(mut g) = shared_intr.lock() {
-                                    *g = None;
+                                    g.set_interrupter(None);
                                 }
                                 vm_live = false;
                                 if machine.as_ref().is_some_and(|m| !m.has_checkpoints()) {
@@ -3139,7 +3243,7 @@ mod proc_worker {
                             g.on_power_loss()?;
                         }
                         if let Ok(mut g) = shared_intr.lock() {
-                            *g = None;
+                            g.set_interrupter(None);
                         }
                         let steps = if vm_live {
                             vm_live = false;
@@ -3162,16 +3266,16 @@ mod proc_worker {
                 }
                 WireReq::DropMachine => {
                     if let Ok(mut g) = shared_intr.lock() {
-                        *g = None;
+                        g.set_interrupter(None);
                     }
                     drop(machine.take());
                     vm_live = false;
                     WireResp::Unit
                 }
-                WireReq::Interrupt => continue,
+                WireReq::Interrupt { .. } => continue,
                 WireReq::Shutdown => {
                     if let Ok(mut g) = shared_intr.lock() {
-                        *g = None;
+                        g.set_interrupter(None);
                     }
                     drop(machine.take());
                     break;
@@ -4478,6 +4582,33 @@ impl LiveNode {
         taken.with_context(|| format!("node {} is crashed at this point", self.cfg.name))
     }
 
+    fn set_disk_faults(&mut self, faults: DiskFaultConfig) -> Result<()> {
+        match &mut self.backend {
+            NodeBackend::Local(_) => {
+                let disk = self.disk.as_ref().with_context(|| {
+                    format!("node {} does not have a virtual disk attached", self.cfg.name)
+                })?;
+                let mut g = disk
+                    .lock()
+                    .map_err(|_| anyhow!("virtual disk lock poisoned"))?;
+                g.set_faults(faults);
+                Ok(())
+            }
+            NodeBackend::Worker(w) => {
+                w.send(WorkerReq::SetDiskFaults(faults))?;
+                match w.recv()? {
+                    WorkerResp::ResultUnit(r) => r.with_context(|| {
+                        format!("set_disk_faults on node {}", self.cfg.name)
+                    }),
+                    _ => bail!(
+                        "unexpected response to SetDiskFaults from node {}",
+                        self.cfg.name
+                    ),
+                }
+            }
+        }
+    }
+
     fn ensure_local_machine_mut(&mut self, dirty_log: DirtyLog) -> Option<&mut Machine> {
         if let NodeBackend::Worker(w) = &self.backend {
             #[cfg(target_os = "macos")]
@@ -4651,6 +4782,13 @@ impl FaultHooks for ClusterFaultHooks<'_> {
         node.boot_fresh(cfg, self.dirty_log, boot_ns, initial_local, next_boot)?;
         node.set_buggify(&buggify)?;
         Ok(node.boot_count)
+    }
+
+    fn on_set_disk_faults(&mut self, idx: usize, faults: DiskFaultConfig) -> Result<()> {
+        let Some(node) = self.nodes.get_mut(idx) else {
+            bail!("disk fault target node index {idx} out of range");
+        };
+        node.set_disk_faults(faults)
     }
 }
 
@@ -7768,30 +7906,7 @@ impl Cluster {
         let Some(live) = self.nodes.get_mut(node) else {
             bail!("unknown node index {node}");
         };
-        match &mut live.backend {
-            NodeBackend::Local(_) => {
-                let disk = live.disk.as_ref().with_context(|| {
-                    format!("node {} does not have a virtual disk attached", live.cfg.name)
-                })?;
-                let mut g = disk
-                    .lock()
-                    .map_err(|_| anyhow!("virtual disk lock poisoned"))?;
-                g.set_faults(faults);
-                Ok(())
-            }
-            NodeBackend::Worker(w) => {
-                w.send(WorkerReq::SetDiskFaults(faults))?;
-                match w.recv()? {
-                    WorkerResp::ResultUnit(r) => r.with_context(|| {
-                        format!("set_disk_faults on node {}", live.cfg.name)
-                    }),
-                    _ => bail!(
-                        "unexpected response to SetDiskFaults from node {}",
-                        live.cfg.name
-                    ),
-                }
-            }
-        }
+        live.set_disk_faults(faults)
     }
 
     pub fn switch_snapshot(&self) -> NetSwitchState {
@@ -8373,26 +8488,33 @@ impl Cluster {
                     return Ok(self.outcome(stop));
                 };
 
-                if let Some(cap) = self.config.max_virtual_ns
-                    && wake_ns > cap
-                    && self
-                        .config
-                        .stop_at_step
-                        .is_none_or(|s| self.cluster_step >= s)
-                {
-                    self.cluster_ns = self.cluster_ns.max(cap);
-                    let stop = if self.config.stop_at_step.is_some() {
-                        ClusterStop::Completed
-                    } else {
-                        ClusterStop::MaxVirtualTime
-                    };
-                    return Ok(self.outcome(stop));
-                }
-                if let Some(target) = until_ns
-                    && wake_ns > target
-                {
-                    self.cluster_ns = self.cluster_ns.max(target);
-                    return Ok(self.outcome(ClusterStop::Paused));
+                let cap_applies = self.config.max_virtual_ns.filter(|&cap| {
+                    wake_ns > cap
+                        && self
+                            .config
+                            .stop_at_step
+                            .is_none_or(|s| self.cluster_step >= s)
+                });
+                let pause_applies = until_ns.filter(|&target| wake_ns > target);
+                match (pause_applies, cap_applies) {
+                    (Some(target), Some(cap)) if target < cap => {
+                        self.cluster_ns = self.cluster_ns.max(target);
+                        return Ok(self.outcome(ClusterStop::Paused));
+                    }
+                    (Some(target), None) => {
+                        self.cluster_ns = self.cluster_ns.max(target);
+                        return Ok(self.outcome(ClusterStop::Paused));
+                    }
+                    (_, Some(cap)) => {
+                        self.cluster_ns = self.cluster_ns.max(cap);
+                        let stop = if self.config.stop_at_step.is_some() {
+                            ClusterStop::Completed
+                        } else {
+                            ClusterStop::MaxVirtualTime
+                        };
+                        return Ok(self.outcome(stop));
+                    }
+                    (None, None) => {}
                 }
 
                 let jump_to = wake_ns.max(self.cluster_ns);
@@ -8783,6 +8905,50 @@ impl Cluster {
         }
     }
 
+    fn run_local_node_slice(
+        m: &mut Machine,
+        horizon_local: u64,
+        horizon_cluster_ns: u64,
+        max_steps: u64,
+        step_base: u64,
+        allow_idle_skip: bool,
+        deadline: Option<Instant>,
+    ) -> Result<SliceReply> {
+        let mut buf = BufferingObserver {
+            step_base,
+            events: SliceEvents::default(),
+        };
+        let outcome = if deadline.is_some_and(|d| Instant::now() >= d) {
+            SliceOutcome::Interrupted
+        } else {
+            m.set_coverage_now(horizon_cluster_ns)?;
+            let watchdog = deadline.map(|d| {
+                crate::watchdog::Watchdog::start_with_interrupter(
+                    crate::Deadline::At(d),
+                    Some(m.interrupter()),
+                )
+            });
+            let res = m.run_cluster_slice(horizon_local, max_steps, allow_idle_skip, &mut buf);
+            drop(watchdog);
+            if deadline.is_some() {
+                m.interrupter().clear();
+            }
+            SliceOutcome::from_outcome(res?)?
+        };
+        let tx_frames = m.take_tx_frames();
+        let vsock_requests = m.take_vsock_requests();
+        let vsock_closed = m.take_vsock_closed_conns();
+        let meta = NodeMeta::from_machine(m);
+        Ok(SliceReply {
+            outcome,
+            meta,
+            events: buf.events,
+            tx_frames,
+            vsock_requests,
+            vsock_closed,
+        })
+    }
+
     fn execute_batch(
         &mut self,
         batch: &[(usize, u64, u64, u64, bool)],
@@ -8792,62 +8958,50 @@ impl Cluster {
 
         if self.config.parallel {
             // Dispatch all worker-backed nodes concurrently first.
-            let mut dispatched_workers: Vec<usize> = Vec::new();
+            let mut dispatched_workers: Vec<(usize, u64)> = Vec::new();
             for &(idx, horizon_local, horizon_cluster_ns, max_steps, allow_idle_skip) in batch {
                 let step_base = self.nodes[idx].step_base;
                 if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
+                    let slice_id = w.next_slice_id();
                     w.send(WorkerReq::RunSlice {
+                        slice_id,
                         horizon_local,
                         horizon_cluster_ns,
                         max_steps,
                         step_base,
                         allow_idle_skip,
                     })?;
-                    dispatched_workers.push(idx);
+                    dispatched_workers.push((idx, slice_id));
                 }
             }
 
-            // Run any local-backed nodes inline.
+            // Run any local-backed nodes inline (sharing the deadline-aware
+            // watchdog path so 1-node Linux clusters respect wall deadlines).
             for &(idx, horizon_local, horizon_cluster_ns, max_steps, allow_idle_skip) in batch {
                 let step_base = self.nodes[idx].step_base;
                 if let NodeBackend::Local(opt) = &mut self.nodes[idx].backend {
                     let m = opt.as_mut().expect("runnable node has a live Machine");
-                    let mut buf = BufferingObserver {
-                        step_base,
-                        events: SliceEvents::default(),
-                    };
-                    m.set_coverage_now(horizon_cluster_ns)?;
-                    let outcome = SliceOutcome::from_outcome(m.run_cluster_slice(
+                    let reply = Self::run_local_node_slice(
+                        m,
                         horizon_local,
+                        horizon_cluster_ns,
                         max_steps,
+                        step_base,
                         allow_idle_skip,
-                        &mut buf,
-                    )?)?;
-                    let tx_frames = m.take_tx_frames();
-                    let vsock_requests = m.take_vsock_requests();
-                    let vsock_closed = m.take_vsock_closed_conns();
-                    let meta = NodeMeta::from_machine(m);
-                    results.insert(
-                        idx,
-                        SliceReply {
-                            outcome,
-                            meta,
-                            events: buf.events,
-                            tx_frames,
-                            vsock_requests,
-                            vsock_closed,
-                        },
-                    );
+                        deadline,
+                    )?;
+                    results.insert(idx, reply);
                 }
             }
 
             // Collect all worker replies, re-interrupting active workers every
             // 50ms once `deadline` expires so a one-shot HVF `hv_vcpus_exit` or
             // KVM signal that lands right before vCPU entry cannot wedge a
-            // spinning guest forever.
+            // spinning guest forever. Each kick is scoped to the worker's
+            // current `slice_id` and skipped when a reply is already queued.
             const INTERRUPT_RETRY: Duration = Duration::from_millis(50);
             let mut timed_out = false;
-            for (pos, &idx) in dispatched_workers.iter().enumerate() {
+            for (pos, &(idx, _slice_id)) in dispatched_workers.iter().enumerate() {
                 let w = match &self.nodes[idx].backend {
                     NodeBackend::Worker(w) => w,
                     NodeBackend::Local(_) => unreachable!(),
@@ -8861,9 +9015,9 @@ impl Cluster {
                         Err(RecvTimeoutError::Timeout) => {
                             timed_out = true;
                             loop {
-                                for &widx in &dispatched_workers[pos..] {
+                                for &(widx, w_slice_id) in &dispatched_workers[pos..] {
                                     if let NodeBackend::Worker(worker) = &self.nodes[widx].backend {
-                                        worker.interrupt();
+                                        worker.interrupt(w_slice_id);
                                     }
                                 }
                                 match w.recv_timeout(INTERRUPT_RETRY) {
@@ -8886,22 +9040,31 @@ impl Cluster {
                         }
                     }
                 } else if timed_out {
-                    loop {
-                        for &widx in &dispatched_workers[pos..] {
-                            if let NodeBackend::Worker(worker) = &self.nodes[widx].backend {
-                                worker.interrupt();
-                            }
+                    match w.try_recv() {
+                        Ok(r) => r,
+                        Err(TryRecvError::Disconnected) => {
+                            bail!(
+                                "cluster worker for node {} panicked or disconnected",
+                                self.nodes[idx].cfg.name
+                            );
                         }
-                        match w.recv_timeout(INTERRUPT_RETRY) {
-                            Ok(r) => break r,
-                            Err(RecvTimeoutError::Timeout) => continue,
-                            Err(RecvTimeoutError::Disconnected) => {
-                                bail!(
-                                    "cluster worker for node {} panicked or disconnected",
-                                    self.nodes[idx].cfg.name
-                                );
+                        Err(TryRecvError::Empty) => loop {
+                            for &(widx, w_slice_id) in &dispatched_workers[pos..] {
+                                if let NodeBackend::Worker(worker) = &self.nodes[widx].backend {
+                                    worker.interrupt(w_slice_id);
+                                }
                             }
-                        }
+                            match w.recv_timeout(INTERRUPT_RETRY) {
+                                Ok(r) => break r,
+                                Err(RecvTimeoutError::Timeout) => continue,
+                                Err(RecvTimeoutError::Disconnected) => {
+                                    bail!(
+                                        "cluster worker for node {} panicked or disconnected",
+                                        self.nodes[idx].cfg.name
+                                    );
+                                }
+                            }
+                        },
                     }
                 } else {
                     w.recv()?
@@ -8924,39 +9087,20 @@ impl Cluster {
                 let reply = match &mut self.nodes[idx].backend {
                     NodeBackend::Local(opt) => {
                         let m = opt.as_mut().expect("runnable node has a live Machine");
-                        let mut buf = BufferingObserver {
-                            step_base,
-                            events: SliceEvents::default(),
-                        };
-                        m.set_coverage_now(horizon_cluster_ns)?;
-                        let _watchdog = deadline.map(|d| {
-                            crate::watchdog::Watchdog::start_with_interrupter(
-                                crate::Deadline::At(d),
-                                Some(m.interrupter()),
-                            )
-                        });
-                        let outcome = SliceOutcome::from_outcome(m.run_cluster_slice(
+                        Self::run_local_node_slice(
+                            m,
                             horizon_local,
+                            horizon_cluster_ns,
                             max_steps,
+                            step_base,
                             allow_idle_skip,
-                            &mut buf,
-                        )?)?;
-                        drop(_watchdog);
-                        let tx_frames = m.take_tx_frames();
-                        let vsock_requests = m.take_vsock_requests();
-                        let vsock_closed = m.take_vsock_closed_conns();
-                        let meta = NodeMeta::from_machine(m);
-                        SliceReply {
-                            outcome,
-                            meta,
-                            events: buf.events,
-                            tx_frames,
-                            vsock_requests,
-                            vsock_closed,
-                        }
+                            deadline,
+                        )?
                     }
                     NodeBackend::Worker(w) => {
+                        let slice_id = w.next_slice_id();
                         w.send(WorkerReq::RunSlice {
+                            slice_id,
                             horizon_local,
                             horizon_cluster_ns,
                             max_steps,
@@ -8968,7 +9112,7 @@ impl Cluster {
                             match w.recv_timeout(rem) {
                                 Ok(r) => r,
                                 Err(RecvTimeoutError::Timeout) => loop {
-                                    w.interrupt();
+                                    w.interrupt(slice_id);
                                     match w.recv_timeout(INTERRUPT_RETRY) {
                                         Ok(r) => break r,
                                         Err(RecvTimeoutError::Timeout) => continue,
@@ -9194,9 +9338,6 @@ impl Cluster {
                     self.nodes[idx].local_base_ns = cur_local;
                     self.nodes[idx].clock_drift_ppm = drift_ppm;
                 }
-            }
-            FaultAction::SetDiskFaults(idx, faults) => {
-                self.set_disk_faults(idx, faults)?;
             }
             FaultAction::SendInput(idx, data) => {
                 if idx < self.nodes.len() {
@@ -10491,5 +10632,35 @@ mod tests {
         );
         cluster.release_checkpoint(cp2).expect("release leaf cp2");
         assert!(!cluster.can_release_checkpoint(cp2));
+    }
+
+    #[test]
+    fn slice_interrupt_state_scopes_kicks_to_target_slice() {
+        let mut st = SliceInterruptState::default();
+
+        // Slice 1 runs and completes normally.
+        assert!(st.enter_slice(1));
+        st.leave_slice(1);
+
+        // A late kick for already-completed slice 1 must NOT cancel slice 2.
+        st.request_interrupt(1);
+        assert!(
+            st.enter_slice(2),
+            "late interrupt for slice 1 must not pause slice 2"
+        );
+        st.leave_slice(2);
+
+        // An early kick for slice 3 cancels slice 3 before entry, without
+        // leaking into slice 4.
+        st.request_interrupt(3);
+        assert!(
+            !st.enter_slice(3),
+            "early interrupt for slice 3 must cancel slice 3"
+        );
+        assert!(
+            st.enter_slice(4),
+            "cancelled slice 3 must not leak into slice 4"
+        );
+        st.leave_slice(4);
     }
 }

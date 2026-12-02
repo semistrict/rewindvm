@@ -3511,6 +3511,8 @@ pub(crate) fn judge_cluster_node_with_assertions(
     }
 }
 
+pub(crate) const CLUSTER_WALL_TIMEOUT_REASON: &str = "cluster timed out on host wall clock";
+
 pub(crate) fn append_cluster_stop_failure(
     stop: ClusterStop,
     stop_when: StopWhen,
@@ -3521,7 +3523,7 @@ pub(crate) fn append_cluster_stop_failure(
             "cluster stalled (deadlock: all nodes idle with no timers or packets)".into(),
         );
     } else if stop == ClusterStop::TimedOut {
-        failure_reasons.push("cluster timed out on host wall clock".into());
+        failure_reasons.push(CLUSTER_WALL_TIMEOUT_REASON.into());
     } else if stop == ClusterStop::MaxVirtualTime && stop_when != StopWhen::All {
         failure_reasons.push("cluster reached max_virtual_ms before driver completed".into());
     }

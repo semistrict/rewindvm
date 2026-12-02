@@ -746,6 +746,9 @@ fn cluster_dirs(home: &Home) -> Result<Vec<PathBuf>> {
     };
     for entry in entries {
         let entry = entry?;
+        if entry.file_name() == ".staging" {
+            continue;
+        }
         if entry.file_type()?.is_dir() {
             dirs.push(entry.path());
         }

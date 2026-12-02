@@ -19,6 +19,7 @@ Exercises:
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -224,6 +225,107 @@ def test_l1_hvf_standalone(rewind_bin: str, busybox_erofs: Path) -> None:
     print("Suite 2 PASSED")
 
 
+def test_l1_hvf_determinism_probe(rewind_bin: str, probe_erofs: Path) -> None:
+    print("=== [Suite 2b] L1 HVF Guest Determinism Probe (EL0 counters, sysgenid reseed, UFFD WP, CMA) ===")
+    with tempfile.TemporaryDirectory(prefix="rewind-hvf-det-") as td:
+        home_a = Path(td) / "home-a"
+        home_b = Path(td) / "home-b"
+        home_a.mkdir()
+        home_b.mkdir()
+
+        def run_probe(name: str, seed: int, home_dir: Path) -> tuple[str, str]:
+            env = dict(os.environ, REWIND_HOME=str(home_dir))
+            before = {p.name for p in (home_dir / "runs").iterdir()} if (home_dir / "runs").exists() else set()
+            out = subprocess.check_output(
+                [
+                    rewind_bin,
+                    "run",
+                    "--root",
+                    str(probe_erofs),
+                    "--seed",
+                    str(seed),
+                    "--name",
+                    name,
+                    "--",
+                    "/determinism_probe",
+                ],
+                env=env,
+                text=True,
+            )
+            after = {p.name for p in (home_dir / "runs").iterdir()}
+            new_ids = after - before
+            assert len(new_ids) == 1, f"expected 1 new run for {name}, got {new_ids}"
+            return next(iter(new_ids)), out
+
+        def field(text: str, prefix: str) -> str:
+            for line in text.splitlines():
+                if line.startswith(prefix):
+                    return line[len(prefix) :].strip()
+            raise AssertionError(f"missing {prefix!r} in probe output:\n{text}")
+
+        run_a, out_a = run_probe("hvf-det-s42-a", 42, home_a)
+        run_b, out_b = run_probe("hvf-det-s42-b", 42, home_b)
+        run_c, out_c = run_probe("hvf-det-s99", 99, home_a)
+        env = dict(os.environ, REWIND_HOME=str(home_a))
+        home_dir = home_a
+
+        for marker in (
+            "COUNTERS=",
+            "PRE_FORK_GEN=0",
+            "POST_FORK_GEN=0",
+            "POST_FORK_WATCH=0,0,-1,4294967295,11,-1,11",
+            "UFFD_WP_OK",
+            "CMA_OK",
+            "DETERMINISM_PROBE_OK",
+        ):
+            assert marker in out_a, f"missing {marker} in HVF probe output:\n{out_a}"
+
+        assert out_a == out_b, f"same-seed HVF probe output diverged:\n--- A ---\n{out_a}\n--- B ---\n{out_b}"
+        assert field(out_a, "GETRANDOM=") != field(out_c, "GETRANDOM="), (
+            "different-seed HVF runs must produce different getrandom bytes"
+        )
+        subprocess.run([rewind_bin, "replay", run_a, "--machine", "every"], env=env, check=True)
+
+        # Find the step of PRE_FORK_GEN=0 and fork mid-flight with a new seed
+        # to verify the HVF reseed interrupt bumps /dev/sysgenid 0 -> 1 across
+        # mmap, poll, read, and a dup'd fd sharing the same open description.
+        step_log = subprocess.check_output(
+            [rewind_bin, "log", run_a, "--steps"],
+            env=env,
+            text=True,
+        )
+        pre_match = re.search(r"^\s*(\d+)\s+.*PRE_FORK_GEN=0", step_log, re.MULTILINE)
+        assert pre_match is not None, f"could not find PRE_FORK_GEN=0 step in log:\n{step_log}"
+        fork_step = int(pre_match.group(1)) + 10
+
+        before_fork = {p.name for p in (home_dir / "runs").iterdir()}
+        fork_out = subprocess.check_output(
+            [
+                rewind_bin,
+                "fork",
+                run_a,
+                str(fork_step),
+                "--seed",
+                "999",
+            ],
+            env=env,
+            text=True,
+        )
+        fork_ids = {p.name for p in (home_dir / "runs").iterdir()} - before_fork
+        assert len(fork_ids) == 1, f"expected 1 forked run, got {fork_ids}"
+        fork_id = next(iter(fork_ids))
+
+        assert "POST_FORK_GEN=1" in fork_out, fork_out
+        assert "POST_FORK_WATCH=1,1,4,1,0,-1,11" in fork_out, fork_out
+        assert "UFFD_WP_OK" in fork_out and "CMA_OK" in fork_out, fork_out
+        assert "DETERMINISM_PROBE_OK" in fork_out, fork_out
+        assert field(fork_out, "POST_GETRANDOM=") != field(out_a, "POST_GETRANDOM="), (
+            "reseeded HVF fork must produce different post-fork getrandom bytes"
+        )
+        subprocess.run([rewind_bin, "replay", fork_id, "--machine", "every"], env=env, check=True)
+    print("Suite 2b PASSED")
+
+
 def build_nested_payload_tar(
     out_path: Path, linux_rewind: Path, kernel: Path, initrd: Path, busybox_erofs: Path
 ) -> None:
@@ -322,9 +424,11 @@ async def main() -> None:
     initrd = Path(os.environ["REWIND_INITRD"])
     busybox_erofs = Path(os.environ["REWIND_TEST_EROFS"])
     linux_rewind = Path(os.environ["REWIND_LINUX_BIN"])
+    determinism_probe_erofs = Path(os.environ["REWIND_DETERMINISM_PROBE_EROFS"])
 
     await test_l1_hvf_virtio_v2(rewind_bin)
     test_l1_hvf_standalone(rewind_bin, busybox_erofs)
+    test_l1_hvf_determinism_probe(rewind_bin, determinism_probe_erofs)
     await test_nested_l2_virtio_matrix(rewind_bin, linux_rewind, kernel, initrd, busybox_erofs)
     print("ALL HVF + NESTED L2 VIRTIO SUITES PASSED")
 

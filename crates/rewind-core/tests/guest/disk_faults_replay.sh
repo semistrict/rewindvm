@@ -17,4 +17,5 @@ dd if=/dev/vda of=/tmp/readback bs=4096 count=1 iflag=direct 2>/dev/null
 READBACK=$(head -n 1 /tmp/readback)
 echo "CLEAR_READBACK=$READBACK"
 test "$READBACK" = "disk-fault-baseline"
+read -r _ < /dev/hvc0
 echo DISK_FAULTS_REPLAY_OK

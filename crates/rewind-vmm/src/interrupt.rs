@@ -205,6 +205,12 @@ impl Interrupter {
             }
         }
     }
+
+    /// Discards any unconsumed interrupt latch so a late kick for a finished
+    /// slice cannot interrupt the next run.
+    pub(crate) fn clear(&self) {
+        let _ = self.0.take();
+    }
 }
 
 /// A descriptor, such as a debugger's connection, watched on a thread of

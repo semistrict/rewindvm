@@ -547,6 +547,21 @@ fn restore_gic_v3(gic: &DeviceFd, blob: &[u8]) -> Result<()> {
         bincode::deserialize(blob).context("deserializing ARM64 KVM GICv3 snapshot")?;
     let mpidr_hi = u64::from(snap.mpidr_aff) << 32;
 
+    // 0. Pre-validate before mutating any GIC register: Linux KVM resets
+    // `GICR_PROPBASER` to 0 at vGIC creation, but any userspace write with
+    // InnerCache (bits 9:7) == 0 is canonicalized to RaWaWb (0x180). If the
+    // live register already differs from such a saved value, an in-place
+    // restore cannot reproduce it faithfully; fail before touching live state.
+    for &(off, val) in &snap.redist_u64 {
+        let live = gic_get_u64(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, mpidr_hi | off)?;
+        if live != val && off == GICR_PROPBASER && (val & (0b111 << 7)) == 0 {
+            bail!(
+                "cannot restore GICR_PROPBASER in place from {live:#x} to {val:#x}: \
+                 Linux KVM canonicalizes InnerCache=0 to RaWaWb (0x180)"
+            );
+        }
+    }
+
     // 1. Disable distributor while loading state.
     gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_CTLR, 0)?;
     gic_set_u32(

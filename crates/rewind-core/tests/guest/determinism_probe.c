@@ -296,15 +296,24 @@ int main(void)
 		(void)read_counter();
 
 	uint32_t post_gen = *(const volatile uint32_t *)ro;
+	int dup_fd = dup(fd);
+	if (dup_fd < 0) {
+		perror("dup(/dev/sysgenid)");
+		return 19;
+	}
 	pfd.revents = 0;
 	int pr = poll(&pfd, 1, 0);
 	uint32_t post_rd = 0xffffffffu;
 	ssize_t rd_n = read(fd, &post_rd, sizeof(post_rd));
 	int rd_errno = rd_n < 0 ? errno : 0;
+	/* A dup'd fd sharing the same open file description must see the
+	 * updated seen_gen and return EAGAIN instead of consuming the bump twice.
+	 */
 	uint32_t again_buf = 0;
 	errno = 0;
-	ssize_t again_n = read(fd, &again_buf, sizeof(again_buf));
+	ssize_t again_n = read(dup_fd, &again_buf, sizeof(again_buf));
 	int again_errno = again_n < 0 ? errno : 0;
+	close(dup_fd);
 
 	uint8_t post_rnd[32];
 	if (syscall(SYS_getrandom, post_rnd, sizeof(post_rnd), 0) != (long)sizeof(post_rnd)) {

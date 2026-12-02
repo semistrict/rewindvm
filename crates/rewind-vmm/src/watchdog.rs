@@ -126,7 +126,9 @@ impl Watchdog {
                     return;
                 }
             }
-            mark.store(true, Ordering::Relaxed);
+            // Release-store `mark` before interrupting so any thread that
+            // consumes `interrupter` sees `expired == true` with Acquire.
+            mark.store(true, Ordering::Release);
             loop {
                 if let Some(ref intr) = interrupter {
                     intr.interrupt();

@@ -284,7 +284,6 @@ pub enum FaultAction {
     Resume(usize),
     StepClock(usize, u64),
     SetClockDrift(usize, i32),
-    SetDiskFaults(usize, crate::disk::DiskFaultConfig),
     SendInput(usize, Vec<u8>),
     HidEvents(usize, Vec<HidEvent>),
     /// BUGGIFY was turned on or off: every node's coverage region takes
@@ -295,7 +294,7 @@ pub enum FaultAction {
 }
 
 /// Inline node lifecycle hooks invoked by [`NetSwitch`] before committing a
-/// crash or restart to switch state.
+/// crash, restart, or disk-fault update to switch state.
 pub trait FaultHooks {
     type Error;
 
@@ -310,6 +309,17 @@ pub trait FaultHooks {
         node: usize,
         buggify: crate::coverage::BuggifyConfig,
     ) -> Result<u32, Self::Error>;
+
+    /// Applies `faults` to `node`'s virtual disk in timeline order before
+    /// advancing past the scheduled fault (and before any later crash at the
+    /// same timestamp).
+    fn on_set_disk_faults(
+        &mut self,
+        _node: usize,
+        _faults: crate::disk::DiskFaultConfig,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 struct NoopFaultHooks;
@@ -1977,7 +1987,7 @@ impl NetSwitch {
             }
             FaultKind::SetDiskFaults { node, faults } => {
                 if *node < self.config.node_count {
-                    actions.push(FaultAction::SetDiskFaults(*node, *faults));
+                    hooks.on_set_disk_faults(*node, *faults)?;
                 }
             }
             FaultKind::SendInput { node, data } => {
@@ -3015,5 +3025,87 @@ mod tests {
         );
         // Querying back at t=100 (expiry boundary) must return unclogged again.
         assert_eq!(sw.topology_signature(100), 0);
+    }
+
+    #[test]
+    fn set_disk_faults_runs_inline_before_same_timestamp_crash_and_fails_atomically() {
+        struct RecordingHooks {
+            log: Vec<String>,
+            fail_disk_faults: bool,
+        }
+        impl FaultHooks for RecordingHooks {
+            type Error = &'static str;
+            fn on_crash(&mut self, node: usize) -> Result<(), Self::Error> {
+                self.log.push(format!("crash:{node}"));
+                Ok(())
+            }
+            fn on_restart(
+                &mut self,
+                _at_ns: u64,
+                _node: usize,
+                _buggify: crate::coverage::BuggifyConfig,
+            ) -> Result<u32, Self::Error> {
+                Ok(1)
+            }
+            fn on_set_disk_faults(
+                &mut self,
+                node: usize,
+                faults: crate::disk::DiskFaultConfig,
+            ) -> Result<(), Self::Error> {
+                if self.fail_disk_faults {
+                    return Err("no disk");
+                }
+                self.log.push(format!("disk:{node}:{}", faults.io_error_ppm));
+                Ok(())
+            }
+        }
+
+        let cfg = NetSwitchConfig {
+            node_count: 2,
+            faults: vec![
+                ScheduledFault {
+                    at_ns: 500,
+                    at_step: None,
+                    kind: FaultKind::SetDiskFaults {
+                        node: 0,
+                        faults: crate::disk::DiskFaultConfig {
+                            io_error_ppm: 500_000,
+                            ..Default::default()
+                        },
+                    },
+                },
+                ScheduledFault {
+                    at_ns: 500,
+                    at_step: None,
+                    kind: FaultKind::Crash { node: 0 },
+                },
+            ],
+            ..NetSwitchConfig::default()
+        };
+
+        // Failure on on_set_disk_faults must not consume the fault or crash the node.
+        let mut sw = NetSwitch::new(cfg.clone());
+        let mut evs = Vec::new();
+        let mut fail_hooks = RecordingHooks {
+            log: Vec::new(),
+            fail_disk_faults: true,
+        };
+        assert_eq!(
+            sw.fire_due_timed_faults_with(500, &mut evs, &mut fail_hooks),
+            Err("no disk")
+        );
+        assert!(fail_hooks.log.is_empty());
+        assert_eq!(sw.next_timed_fault_ns(), Some(500));
+
+        // When disk faults succeed, they run strictly before Crash at the same timestamp.
+        let mut ok_hooks = RecordingHooks {
+            log: Vec::new(),
+            fail_disk_faults: false,
+        };
+        let actions = sw
+            .fire_due_timed_faults_with(500, &mut evs, &mut ok_hooks)
+            .expect("apply timed faults");
+        assert!(actions.is_empty());
+        assert_eq!(ok_hooks.log, vec!["disk:0:500000", "crash:0"]);
     }
 }
