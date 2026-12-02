@@ -354,10 +354,10 @@ impl Machine {
     /// Read-only check that checkpoint `id` is live on this machine and can be
     /// rewound to without mutating state.
     pub fn can_rewind(&self, id: CheckpointId) -> Result<()> {
-        if !self.checkpoints.taken.contains_key(&id) {
+        let Some(target) = self.checkpoints.taken.get(&id) else {
             bail!("unknown, invalidated, or released checkpoint id {}", id.0);
-        }
-        Ok(())
+        };
+        self.validate_state(&target.cpu, &target.irqchips, &target.devices)
     }
 
     /// Replaces the machine's active perturbation & guest-RNG reseed schedule

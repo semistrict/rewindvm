@@ -156,6 +156,21 @@ pub fn exchange_dirs_atomic(a: &std::path::Path, b: &std::path::Path) -> std::io
     }
 }
 
+/// Returns the host's `CLOCK_MONOTONIC` reading in nanoseconds so parent and
+/// child processes can share one absolute wall-clock deadline across IPC.
+pub fn monotonic_now_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid writable `libc::timespec`.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    debug_assert_eq!(rc, 0, "clock_gettime(CLOCK_MONOTONIC) failed");
+    (ts.tv_sec.max(0) as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec.max(0) as u64)
+}
+
 /// Number of guest RAM pages for a machine configured with `mem_bytes` of RAM,
 /// matching [`Machine::create`] and [`Machine::restore`].
 pub fn ram_pages_for_mem_bytes(mem_bytes: u64) -> Result<usize> {

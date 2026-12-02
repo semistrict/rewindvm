@@ -8530,27 +8530,7 @@ impl Cluster {
                 }
 
                 // Fire timed faults / nemesis ticks due at <= jump_to.
-                let fault_actions = {
-                    let mut hooks = ClusterFaultHooks {
-                        nodes: &mut self.nodes,
-                        cluster_ns: self.cluster_ns,
-                        min_skew_ns: self.min_skew_ns,
-                        dirty_log: self.dirty_log,
-                    };
-                    self.switch.fire_due_timed_faults_with(
-                        jump_to,
-                        &mut net_events,
-                        &mut hooks,
-                    )?
-                };
-                let fired_timed = !net_events.is_empty() || !fault_actions.is_empty();
-                self.flush_net_events(&mut net_events, obs);
-                for (at_ns, action) in fault_actions {
-                    self.apply_fault_action(action, at_ns, &mut net_events)?;
-                }
-                self.flush_net_events(&mut net_events, obs);
-                if fired_timed {
-                    self.cluster_step += 1;
+                if self.fire_due_timed_faults_and_apply(jump_to, &mut net_events, obs)? {
                     continue;
                 }
 
@@ -8614,22 +8594,7 @@ impl Cluster {
                 .next_timed_fault_ns()
                 .is_some_and(|t| t <= gvt)
             {
-                let fault_actions = {
-                    let mut hooks = ClusterFaultHooks {
-                        nodes: &mut self.nodes,
-                        cluster_ns: self.cluster_ns,
-                        min_skew_ns: self.min_skew_ns,
-                        dirty_log: self.dirty_log,
-                    };
-                    self.switch
-                        .fire_due_timed_faults_with(gvt, &mut net_events, &mut hooks)?
-                };
-                self.flush_net_events(&mut net_events, obs);
-                for (at_ns, action) in fault_actions {
-                    self.apply_fault_action(action, at_ns, &mut net_events)?;
-                }
-                self.flush_net_events(&mut net_events, obs);
-                self.cluster_step += 1;
+                let _ = self.fire_due_timed_faults_and_apply(gvt, &mut net_events, obs)?;
                 continue;
             }
 
@@ -9286,6 +9251,40 @@ impl Cluster {
         self.nodes[idx].cluster_ns = wake;
         self.nodes[idx].advance_idle_to(target_local)?;
         Ok(())
+    }
+
+    fn fire_due_timed_faults_and_apply(
+        &mut self,
+        up_to_ns: u64,
+        net_events: &mut Vec<NetEvent>,
+        obs: &mut dyn ClusterObserver,
+    ) -> Result<bool> {
+        let mut fault_actions = Vec::new();
+        let fire_res = {
+            let mut hooks = ClusterFaultHooks {
+                nodes: &mut self.nodes,
+                cluster_ns: self.cluster_ns,
+                min_skew_ns: self.min_skew_ns,
+                dirty_log: self.dirty_log,
+            };
+            self.switch.fire_due_timed_faults_with(
+                up_to_ns,
+                net_events,
+                &mut fault_actions,
+                &mut hooks,
+            )
+        };
+        let fired = !net_events.is_empty() || !fault_actions.is_empty();
+        self.flush_net_events(net_events, obs);
+        for (at_ns, action) in fault_actions {
+            self.apply_fault_action(action, at_ns, net_events)?;
+        }
+        self.flush_net_events(net_events, obs);
+        if fired {
+            self.cluster_step += 1;
+        }
+        fire_res?;
+        Ok(fired)
     }
 
     fn apply_fault_action(

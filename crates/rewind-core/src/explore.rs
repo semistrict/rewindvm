@@ -151,6 +151,12 @@ pub struct BranchOutcome {
     /// Milliseconds into the exploration the run ended.
     #[serde(default)]
     pub at_ms: u64,
+    /// True when the run was cut short by the search's global `time_budget`
+    /// after already observing an independent guest failure (e.g. a failed
+    /// assertion), so reproduction/minimization matches the guest failures
+    /// without requiring the artificial budget timeout stop.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub budget_cutoff: bool,
     /// Why the run could not be run to its end, if Rewind itself failed
     /// (the guest neither passed nor failed); its lineage reproduces it.
     #[serde(default)]
@@ -178,6 +184,7 @@ impl BranchOutcome {
             new_features: 0,
             corpus_entry: None,
             at_ms: 0,
+            budget_cutoff: false,
             error: Some(error),
         }
     }
@@ -455,6 +462,11 @@ enum ExploreReq {
         sample_ns: Option<u64>,
         sancov_seen: bool,
         wall_timeout_ms: Option<u64>,
+        /// Optional host `CLOCK_MONOTONIC` nanosecond cutoff for the search's
+        /// global `time_budget`, enforced directly inside the worker so IPC or
+        /// descheduling latency cannot extend the budget.
+        #[serde(default)]
+        budget_deadline_mono_ns: Option<u64>,
         /// When set, captures post-fork probe, edge, network, and console
         /// traces starting at this cluster virtual timestamp.
         #[serde(default)]
@@ -1064,10 +1076,52 @@ impl WarmCluster {
         sample_ns: Option<u64>,
         sancov_seen: bool,
         wall_timeout_ms: Option<u64>,
+        budget_deadline_mono_ns: Option<u64>,
         capture_trace_from_ns: Option<u64>,
     ) -> Result<RunResult> {
         let started = Instant::now();
-        let deadline = wall_timeout_ms.map(|ms| started + Duration::from_millis(ms));
+        let now_mono = rewind_vmm::monotonic_now_ns();
+        let (deadline, bounded_by_budget) = match effective_worker_deadline(
+            wall_timeout_ms,
+            budget_deadline_mono_ns,
+            now_mono,
+            started,
+        ) {
+            Some(v) => v,
+            None => {
+                // Global search `time_budget` already elapsed before this
+                // worker began running the trial; return immediately without
+                // starting guest execution.
+                let (seed, schedule) = raw_steps
+                    .last()
+                    .and_then(|(_, j)| serde_json::from_str::<BranchConfig>(j).ok())
+                    .map_or((0, 0), |b| (b.seed, b.schedule));
+                return Ok(RunResult {
+                    outcome: BranchOutcome {
+                        seed,
+                        schedule,
+                        passed: false,
+                        stop: ClusterStop::TimedOut,
+                        cluster_ns: self.cluster.cluster_ns(),
+                        cluster_step: self.cluster.cluster_step(),
+                        wall_ms: 0,
+                        rewind_us: 0,
+                        pages_rewritten: 0,
+                        failure_reasons: vec![crate::cluster::CLUSTER_WALL_TIMEOUT_REASON.into()],
+                        depth: raw_steps.len().saturating_sub(1),
+                        lineage: Vec::new(),
+                        features: 0,
+                        new_features: 0,
+                        corpus_entry: None,
+                        at_ms: 0,
+                        budget_cutoff: true,
+                        error: None,
+                    },
+                    coverage: RunCoverage::default(),
+                    trace: None,
+                });
+            }
+        };
         let steps: Vec<(u64, BranchConfig)> = raw_steps
             .iter()
             .map(|(at, json)| Ok((*at, serde_json::from_str(json)?)))
@@ -1296,6 +1350,7 @@ impl WarmCluster {
                 new_features: 0,
                 corpus_entry: None,
                 at_ms: 0,
+                budget_cutoff: bounded_by_budget && outcome.stop == ClusterStop::TimedOut,
                 error: None,
             },
             coverage,
@@ -1456,6 +1511,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                 sample_ns,
                 sancov_seen,
                 wall_timeout_ms,
+                budget_deadline_mono_ns,
                 capture_trace_from_ns,
             } => {
                 let res = warm
@@ -1464,6 +1520,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                         sample_ns,
                         sancov_seen,
                         wall_timeout_ms,
+                        budget_deadline_mono_ns,
                         capture_trace_from_ns,
                     )
                     .map_err(|e| format!("{e:#}"));
@@ -1574,7 +1631,7 @@ impl WorkerHandle {
         sancov_seen: bool,
         wall_timeout_ms: Option<u64>,
     ) -> Result<std::result::Result<RunResult, String>> {
-        self.run_with_trace(steps, sample_ns, sancov_seen, wall_timeout_ms, None)
+        self.run_with_budget(steps, sample_ns, sancov_seen, wall_timeout_ms, None, None)
     }
 
     fn run_with_trace(
@@ -1583,6 +1640,25 @@ impl WorkerHandle {
         sample_ns: Option<u64>,
         sancov_seen: bool,
         wall_timeout_ms: Option<u64>,
+        capture_trace_from_ns: Option<u64>,
+    ) -> Result<std::result::Result<RunResult, String>> {
+        self.run_with_budget(
+            steps,
+            sample_ns,
+            sancov_seen,
+            wall_timeout_ms,
+            None,
+            capture_trace_from_ns,
+        )
+    }
+
+    fn run_with_budget(
+        &mut self,
+        steps: &[(u64, BranchConfig)],
+        sample_ns: Option<u64>,
+        sancov_seen: bool,
+        wall_timeout_ms: Option<u64>,
+        budget_deadline_mono_ns: Option<u64>,
         capture_trace_from_ns: Option<u64>,
     ) -> Result<std::result::Result<RunResult, String>> {
         let steps = steps
@@ -1599,6 +1675,7 @@ impl WorkerHandle {
                 sample_ns,
                 sancov_seen,
                 wall_timeout_ms,
+                budget_deadline_mono_ns,
                 capture_trace_from_ns,
             },
         )?;
@@ -3504,7 +3581,11 @@ impl ExplorePool {
     ) -> Result<SearchResult> {
         let first_wave = self.workers.len();
         let search_state = Search::new(cfg, self.root_ns(), first_wave, self.node_count);
-        let budget_deadline = cfg.time_budget.map(|b| search_state.started + b);
+        let budget_deadline_mono_ns = cfg.time_budget.map(|b| {
+            rewind_vmm::monotonic_now_ns()
+                .saturating_add(b.as_nanos().min(u128::from(u64::MAX)) as u64)
+        });
+        let wall_timeout_ms = cfg.wall_timeout.map(|d| (d.as_millis() as u64).max(1));
         let search = Mutex::new(search_state);
         let sample_ns = match cfg.mode {
             ExploreMode::Guided => cfg.sample_ns,
@@ -3521,12 +3602,8 @@ impl ExplorePool {
                     loop {
                         let (job, steps, sancov_seen) = {
                             let mut st = search.lock().expect("explore search lock");
-                            if effective_branch_timeout(
-                                cfg.wall_timeout,
-                                budget_deadline,
-                                Instant::now(),
-                            )
-                            .is_none()
+                            if budget_deadline_mono_ns
+                                .is_some_and(|dl| rewind_vmm::monotonic_now_ns() >= dl)
                             {
                                 break;
                             }
@@ -3538,20 +3615,18 @@ impl ExplorePool {
                             let sancov_seen = st.sancov.sancov_modules > 0;
                             (job, steps, sancov_seen)
                         };
-                        let (effective_timeout_ms, bounded_by_budget) =
-                            match effective_branch_timeout(
-                                cfg.wall_timeout,
-                                budget_deadline,
-                                Instant::now(),
-                            ) {
-                                Some(v) => v,
-                                None => break,
-                            };
-                        let mut run_out = worker.run(
+                        if budget_deadline_mono_ns
+                            .is_some_and(|dl| rewind_vmm::monotonic_now_ns() >= dl)
+                        {
+                            break;
+                        }
+                        let mut run_out = worker.run_with_budget(
                             &steps,
                             sample_ns,
                             sancov_seen,
-                            effective_timeout_ms,
+                            wall_timeout_ms,
+                            budget_deadline_mono_ns,
+                            None,
                         );
                         // A trial interrupted because the overall `time_budget`
                         // elapsed (not the per-branch `wall_timeout`) should
@@ -3559,9 +3634,8 @@ impl ExplorePool {
                         // still preserve any independent guest failure (failed
                         // assertion or nonzero exit) observed before the cutoff.
                         let mut stop_after_budget = false;
-                        if bounded_by_budget
-                            && let Ok(Ok(ref mut r)) = run_out
-                            && r.outcome.stop == ClusterStop::TimedOut
+                        if let Ok(Ok(ref mut r)) = run_out
+                            && r.outcome.budget_cutoff
                         {
                             stop_after_budget = true;
                             if discard_budget_only_timeout(&mut r.outcome) {
@@ -4145,7 +4219,7 @@ pub fn replay_minimized_reproducer(
         })
         .collect::<Result<_>>()?;
     let timeout_ms = effective_timeout.map(|d| d.as_millis() as u64);
-    let mut run = warm.run(&raw_steps, None, false, timeout_ms, None)?;
+    let mut run = warm.run(&raw_steps, None, false, timeout_ms, None, None)?;
     run.outcome.lineage = repro.lineage.clone();
     run.outcome.depth = repro.lineage.len().saturating_sub(1);
     Ok(run.outcome)
@@ -4171,11 +4245,28 @@ struct MinimizeSummary {
 
 /// Single authority for exact failure equivalence during minimization and
 /// divergence diffing.
+///
+/// When `target.budget_cutoff` is set, the original trial observed real guest
+/// failures (e.g. failed assertions) before the global search `time_budget`
+/// interrupted it; an unconstrained rerun matches if it reproduces all of those
+/// independent guest failures (ignoring any synthetic host wall-timeout reason
+/// and regardless of whether the rerun completes or times out later).
 fn outcome_matches_failure(candidate: &BranchOutcome, target: &BranchOutcome) -> bool {
-    candidate.failed()
-        && candidate.stop == target.stop
-        && !candidate.failure_reasons.is_empty()
-        && candidate.failure_reasons == target.failure_reasons
+    if !candidate.failed() || target.failure_reasons.is_empty() || candidate.failure_reasons.is_empty() {
+        return false;
+    }
+    if target.budget_cutoff {
+        return reasons_match_budget_cutoff(&candidate.failure_reasons, &target.failure_reasons);
+    }
+    candidate.stop == target.stop && candidate.failure_reasons == target.failure_reasons
+}
+
+fn reasons_match_budget_cutoff(candidate_reasons: &[String], target_reasons: &[String]) -> bool {
+    let cand_guest: Vec<&String> = candidate_reasons
+        .iter()
+        .filter(|r| r.as_str() != crate::cluster::CLUSTER_WALL_TIMEOUT_REASON)
+        .collect();
+    !cand_guest.is_empty() && target_reasons.iter().all(|t| cand_guest.contains(&t))
 }
 
 fn lineage_mutation_count(lineage: &[LineageStep]) -> usize {
@@ -5096,7 +5187,19 @@ fn recorded_matches_failure(recorded: &ClusterVerdict, explored: &BranchOutcome)
     if !explored.failed() || reasons.is_empty() || explored.failure_reasons.is_empty() {
         return false;
     }
+    if explored.budget_cutoff {
+        return reasons_match_budget_cutoff(reasons, &explored.failure_reasons);
+    }
     reasons == &explored.failure_reasons
+}
+
+fn recorded_matches_failure_with_stop(
+    recorded: &ClusterVerdict,
+    stop: ClusterStop,
+    explored: &BranchOutcome,
+) -> bool {
+    let stop_matches = explored.budget_cutoff || stop == explored.stop;
+    stop_matches && recorded_matches_failure(recorded, explored)
 }
 
 /// Replays a failing exploration lineage from the exact baseline warm prefix
@@ -5151,18 +5254,12 @@ fn record_failing_lineage(
     if !stopped {
         session.advance(None, None, remaining(deadline))?;
     }
-    let run = session.finish(None, None)?;
-    let stop_matches = run
-        .manifest
-        .outcome
-        .as_ref()
-        .is_some_and(|o| o.stop == format!("{:?}", fail.stop));
-    if recorded_matches_failure(&run.manifest.verdict, fail) && stop_matches {
-        Ok(Some(run.manifest.id.as_str().to_string()))
-    } else {
-        let _ = std::fs::remove_dir_all(&run.dir);
-        Ok(None)
-    }
+    // Validate verdict & stop before publishing so a mismatch never writes or
+    // deletes another publisher's recording under `home.clusters()`.
+    let run = session.finish_if(None, None, |verdict, stop| {
+        recorded_matches_failure_with_stop(verdict, stop, fail)
+    })?;
+    Ok(run.map(|r| r.manifest.id.as_str().to_string()))
 }
 
 /// Warm multi-process exploration of a [`ClusterSpecFile`], flat or
@@ -5440,37 +5537,42 @@ pub fn explore_cluster_spec(
     })
 }
 
-/// Computes the per-branch wall-clock timeout in milliseconds and whether the
-/// global `time_budget` is the binding limit.
+/// Computes the worker-side execution deadline from the per-branch
+/// `wall_timeout_ms` and the search-wide `CLOCK_MONOTONIC` nanosecond cutoff
+/// `budget_deadline_mono_ns`.
 ///
-/// Returns `None` once `budget_deadline` has already passed (`now >= deadline`),
-/// `Some((timeout_ms, true))` when `time_budget` caps the branch sooner than
-/// `wall_timeout` (or `wall_timeout` is `None`), and `Some((timeout_ms, false))`
-/// when `wall_timeout` (or unbounded execution) governs the branch.
-fn effective_branch_timeout(
-    wall_timeout: Option<Duration>,
-    budget_deadline: Option<Instant>,
-    now: Instant,
-) -> Option<(Option<u64>, bool)> {
-    let wall_ms = wall_timeout.map(|d| (d.as_millis() as u64).max(1));
-    let Some(dl) = budget_deadline else {
-        return Some((wall_ms, false));
+/// Enforcing the monotonic cutoff directly in the worker process ensures IPC
+/// serialization, pipe buffering, and worker descheduling cannot extend the
+/// global `time_budget`. Returns `None` once `now_mono_ns >= budget_deadline_mono_ns`,
+/// `Some((deadline, true))` when `budget_deadline_mono_ns` caps the branch
+/// sooner than `wall_timeout_ms`, and `Some((deadline, false))` when
+/// `wall_timeout_ms` (or unbounded execution) governs the branch.
+fn effective_worker_deadline(
+    wall_timeout_ms: Option<u64>,
+    budget_deadline_mono_ns: Option<u64>,
+    now_mono_ns: u64,
+    started: Instant,
+) -> Option<(Option<Instant>, bool)> {
+    let wall_dur = wall_timeout_ms.map(Duration::from_millis);
+    let Some(dl_mono) = budget_deadline_mono_ns else {
+        return Some((wall_dur.map(|d| started + d), false));
     };
-    let rem = dl.saturating_duration_since(now);
-    if rem.is_zero() {
+    let rem_ns = dl_mono.saturating_sub(now_mono_ns);
+    if rem_ns == 0 {
         return None;
     }
-    let rem_ms = (rem.as_millis() as u64).max(1);
-    match wall_ms {
-        Some(w) if w <= rem_ms => Some((Some(w), false)),
-        _ => Some((Some(rem_ms), true)),
+    let rem_dur = Duration::from_nanos(rem_ns);
+    match wall_dur {
+        Some(w) if w <= rem_dur => Some((Some(started + w), false)),
+        _ => Some((Some(started + rem_dur), true)),
     }
 }
 
 /// Strips the synthetic host wall-timeout reason from a branch interrupted by
 /// the global `time_budget`. Returns `true` if no independent guest failures
 /// remain (so the incomplete trial should be discarded), or `false` if a real
-/// assertion/exit failure was already observed and must be kept.
+/// assertion/exit failure was already observed and must be kept (with
+/// `budget_cutoff = true` so reproduction and minimization match it cleanly).
 fn discard_budget_only_timeout(outcome: &mut BranchOutcome) -> bool {
     outcome
         .failure_reasons
@@ -5479,6 +5581,7 @@ fn discard_budget_only_timeout(outcome: &mut BranchOutcome) -> bool {
         true
     } else {
         outcome.passed = false;
+        outcome.budget_cutoff = true;
         false
     }
 }
@@ -5659,6 +5762,7 @@ mod tests {
                 new_features: 0,
                 corpus_entry: None,
                 at_ms: 0,
+                budget_cutoff: false,
                 error: None,
             },
             coverage: RunCoverage {
@@ -6973,7 +7077,7 @@ mod tests {
             };
             let raw = vec![(warm.root_ns, serde_json::to_string(&b).unwrap())];
             let res = warm
-                .run(&raw, None, false, Some(30_000), None)
+                .run(&raw, None, false, Some(30_000), None, None)
                 .expect("branch run");
             assert!(
                 !res.outcome.passed,
@@ -7373,6 +7477,7 @@ mod tests {
             new_features: 0,
             corpus_entry: None,
             at_ms: 0,
+            budget_cutoff: false,
             error: None,
         };
 
@@ -7529,6 +7634,7 @@ mod tests {
             new_features: 0,
             corpus_entry: None,
             at_ms: 0,
+            budget_cutoff: false,
             error: None,
         };
 
@@ -7604,6 +7710,7 @@ mod tests {
             new_features: 0,
             corpus_entry: None,
             at_ms: 0,
+            budget_cutoff: false,
             error: None,
         };
 
@@ -8010,6 +8117,7 @@ mod tests {
             new_features: 0,
             corpus_entry: None,
             at_ms: 0,
+            budget_cutoff: false,
             error: None,
         };
         let cands = select_passing_sibling_candidates(
@@ -8123,52 +8231,47 @@ mod tests {
     }
 
     #[test]
-    fn effective_branch_timeout_bounds_in_flight_branches_by_time_budget() {
-        let now = Instant::now();
-        // Neither wall_timeout nor time_budget: unbounded.
-        assert_eq!(effective_branch_timeout(None, None, now), Some((None, false)));
+    fn effective_worker_deadline_enforces_monotonic_budget_across_ipc() {
+        let started = Instant::now();
+        let now_mono = 10_000_000_000u64;
+        // Neither wall_timeout nor budget: unbounded.
+        assert_eq!(
+            effective_worker_deadline(None, None, now_mono, started),
+            Some((None, false))
+        );
         // Only wall_timeout: governed by wall_timeout.
         assert_eq!(
-            effective_branch_timeout(Some(Duration::from_millis(500)), None, now),
-            Some((Some(500), false))
+            effective_worker_deadline(Some(500), None, now_mono, started),
+            Some((Some(started + Duration::from_millis(500)), false))
         );
-        // Only time_budget: bounded by remaining budget so spinning guests
-        // cannot hang explore past time_budget.
+        // Only monotonic budget: bounded by remaining budget.
         assert_eq!(
-            effective_branch_timeout(None, Some(now + Duration::from_millis(1200)), now),
-            Some((Some(1200), true))
+            effective_worker_deadline(None, Some(now_mono + 1_200_000_000), now_mono, started),
+            Some((Some(started + Duration::from_millis(1200)), true))
         );
-        // wall_timeout shorter than remaining time_budget: wall_timeout wins.
+        // wall_timeout shorter than remaining budget: wall_timeout wins.
         assert_eq!(
-            effective_branch_timeout(
-                Some(Duration::from_millis(500)),
-                Some(now + Duration::from_millis(1200)),
-                now,
-            ),
-            Some((Some(500), false))
+            effective_worker_deadline(Some(500), Some(now_mono + 1_200_000_000), now_mono, started),
+            Some((Some(started + Duration::from_millis(500)), false))
         );
-        // Remaining time_budget shorter than wall_timeout: budget wins.
+        // Remaining budget shorter than wall_timeout (e.g. after IPC delay): budget wins.
         assert_eq!(
-            effective_branch_timeout(
-                Some(Duration::from_millis(2000)),
-                Some(now + Duration::from_millis(300)),
-                now,
-            ),
-            Some((Some(300), true))
+            effective_worker_deadline(Some(2000), Some(now_mono + 300_000_000), now_mono, started),
+            Some((Some(started + Duration::from_millis(300)), true))
         );
-        // Expired budget returns None so worker exits without dispatching.
+        // Expired monotonic cutoff (e.g. worker descheduled past cutoff) returns None.
         assert_eq!(
-            effective_branch_timeout(Some(Duration::from_millis(2000)), Some(now), now),
+            effective_worker_deadline(Some(2000), Some(now_mono), now_mono, started),
             None
         );
         assert_eq!(
-            effective_branch_timeout(None, Some(now - Duration::from_millis(10)), now),
+            effective_worker_deadline(None, Some(now_mono - 10_000_000), now_mono, started),
             None
         );
     }
 
     #[test]
-    fn budget_timeout_preserves_independent_observed_failures() {
+    fn budget_timeout_preserves_independent_observed_failures_and_matches_reruns() {
         let mut pure_timeout = BranchOutcome {
             seed: 1,
             schedule: 1,
@@ -8186,6 +8289,7 @@ mod tests {
             new_features: 0,
             corpus_entry: None,
             at_ms: 0,
+            budget_cutoff: true,
             error: None,
         };
         assert!(
@@ -8205,9 +8309,61 @@ mod tests {
             "budget timeout must preserve already observed guest failures"
         );
         assert!(!with_assertion.passed);
+        assert!(with_assertion.budget_cutoff);
         assert_eq!(
             with_assertion.failure_reasons,
             vec!["node n0: failed assertion invariant_x".to_string()]
         );
+
+        // Unconstrained rerun that finishes cleanly with the same assertion must match.
+        let completed_rerun = BranchOutcome {
+            stop: ClusterStop::Completed,
+            budget_cutoff: false,
+            failure_reasons: vec!["node n0: failed assertion invariant_x".into()],
+            ..with_assertion.clone()
+        };
+        assert!(outcome_matches_failure(&completed_rerun, &with_assertion));
+        assert!(recorded_matches_failure_with_stop(
+            &ClusterVerdict::Failed {
+                reasons: completed_rerun.failure_reasons.clone(),
+            },
+            ClusterStop::Completed,
+            &with_assertion,
+        ));
+
+        // Unconstrained rerun that hits wall_timeout after emitting the same assertion must also match.
+        let timed_out_rerun = BranchOutcome {
+            stop: ClusterStop::TimedOut,
+            budget_cutoff: false,
+            failure_reasons: vec![
+                "node n0: failed assertion invariant_x".into(),
+                crate::cluster::CLUSTER_WALL_TIMEOUT_REASON.into(),
+            ],
+            ..with_assertion.clone()
+        };
+        assert!(outcome_matches_failure(&timed_out_rerun, &with_assertion));
+        assert!(recorded_matches_failure_with_stop(
+            &ClusterVerdict::Failed {
+                reasons: timed_out_rerun.failure_reasons.clone(),
+            },
+            ClusterStop::TimedOut,
+            &with_assertion,
+        ));
+
+        // Timeout-only rerun without the guest assertion must NOT match.
+        let timeout_only_rerun = BranchOutcome {
+            stop: ClusterStop::TimedOut,
+            budget_cutoff: false,
+            failure_reasons: vec![crate::cluster::CLUSTER_WALL_TIMEOUT_REASON.into()],
+            ..with_assertion.clone()
+        };
+        assert!(!outcome_matches_failure(&timeout_only_rerun, &with_assertion));
+        assert!(!recorded_matches_failure_with_stop(
+            &ClusterVerdict::Failed {
+                reasons: timeout_only_rerun.failure_reasons.clone(),
+            },
+            ClusterStop::TimedOut,
+            &with_assertion,
+        ));
     }
 }

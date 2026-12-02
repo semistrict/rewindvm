@@ -2445,6 +2445,7 @@ impl ClusterRun {
         to_ms: Option<u64>,
         node_filter: Option<&str>,
     ) -> Result<PcapStats> {
+        let _read_lease = crate::cluster_session::lock_cluster_read(home, self.manifest.id.as_str())?;
         let from_ns = from_ms.map_or(0, |ms| ms.saturating_mul(1_000_000));
         let to_ns = to_ms.map(|ms| ms.saturating_mul(1_000_000));
         let filter = match node_filter {
@@ -3089,6 +3090,7 @@ impl ClusterRun {
     /// Replays this cluster run from boot and verifies every node's trace
     /// records and every network/fault event match byte-for-byte.
     pub fn replay(&self, home: &Home, compare: CompareMachine) -> Result<ClusterReplayed> {
+        let _read_lease = crate::cluster_session::lock_cluster_read(home, self.manifest.id.as_str())?;
         let cfg = config_from_manifest(home, &self.manifest)?;
         let node_count = self.manifest.nodes.len();
 
@@ -3196,6 +3198,7 @@ impl ClusterRun {
     /// `target_step`, returning that node's live [`Machine`] ready for
     /// inspection (`cat`, `files`, `shell`, `gdb`).
     pub fn seek_node(&self, home: &Home, node_name: &str, target_step: u64) -> Result<(Machine, u64)> {
+        let _read_lease = crate::cluster_session::lock_cluster_read(home, self.manifest.id.as_str())?;
         let node_idx = self
             .manifest
             .nodes

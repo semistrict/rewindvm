@@ -1580,16 +1580,16 @@ impl NetSwitch {
     }
 
     /// Fires all time-scheduled faults and nemesis ticks due at or before
-    /// `up_to_ns`, running `hooks` inline before committing any
-    /// `FaultKind::Crash` or `FaultKind::Restart` to switch state.
+    /// `up_to_ns`, running `hooks` inline before committing each fault to
+    /// switch state and appending committed `(at_ns, FaultAction)` pairs into
+    /// `actions` so an error on a later fault preserves the completed prefix.
     pub fn fire_due_timed_faults_with<H: FaultHooks>(
         &mut self,
         up_to_ns: u64,
         events: &mut Vec<NetEvent>,
+        actions: &mut Vec<(u64, FaultAction)>,
         hooks: &mut H,
-    ) -> Result<Vec<(u64, FaultAction)>, H::Error> {
-        let mut actions = Vec::new();
-
+    ) -> Result<(), H::Error> {
         // 1. Time-scheduled scripted faults
         while let Some(fault) = self.timed_faults.get(self.next_timed_fault_idx).cloned() {
             if fault.at_ns > up_to_ns {
@@ -1650,7 +1650,7 @@ impl NetSwitch {
             }
         }
 
-        Ok(actions)
+        Ok(())
     }
 
     /// Fires all time-scheduled faults and nemesis ticks due at or before
@@ -1660,8 +1660,10 @@ impl NetSwitch {
         up_to_ns: u64,
         events: &mut Vec<NetEvent>,
     ) -> Vec<(u64, FaultAction)> {
-        let Ok(res) = self.fire_due_timed_faults_with(up_to_ns, events, &mut NoopFaultHooks);
-        res
+        let mut actions = Vec::new();
+        let Ok(()) =
+            self.fire_due_timed_faults_with(up_to_ns, events, &mut actions, &mut NoopFaultHooks);
+        actions
     }
 
     /// Immediately applies an interactive fault at virtual time `at_ns`,
@@ -2669,15 +2671,16 @@ mod tests {
         };
         let mut ev = Vec::new();
 
-        sw.fire_due_timed_faults_with(1_000_000, &mut ev, &mut vm)
+        let mut actions = Vec::new();
+        sw.fire_due_timed_faults_with(1_000_000, &mut ev, &mut actions, &mut vm)
             .expect("initial crash");
         assert!(!vm.alive);
         assert!(sw.is_crashed(0));
         ev.clear();
         vm.log.clear();
+        actions.clear();
 
-        let actions = sw
-            .fire_due_timed_faults_with(10_000_000, &mut ev, &mut vm)
+        sw.fire_due_timed_faults_with(10_000_000, &mut ev, &mut actions, &mut vm)
             .expect("same-timestamp set_buggify + restart + crash");
         assert_eq!(actions, vec![(10_000_000, FaultAction::Buggify)]);
         assert!(!vm.alive, "VM must end dead after [Restart, Crash]");
@@ -2760,8 +2763,9 @@ mod tests {
         assert!(sw.is_crashed(0));
         ev.clear();
 
+        let mut actions = Vec::new();
         assert!(
-            sw.fire_due_timed_faults_with(5_000_000, &mut ev, &mut vm)
+            sw.fire_due_timed_faults_with(5_000_000, &mut ev, &mut actions, &mut vm)
                 .is_err()
         );
         assert!(sw.is_crashed(0), "failed restart must keep node crashed");
@@ -2769,7 +2773,7 @@ mod tests {
         assert!(ev.is_empty(), "failed restart must emit no NodeRestart");
         assert!(!vm.alive);
 
-        sw.fire_due_timed_faults_with(5_000_000, &mut ev, &mut vm)
+        sw.fire_due_timed_faults_with(5_000_000, &mut ev, &mut actions, &mut vm)
             .expect("retry restart succeeds");
         assert!(!sw.is_crashed(0));
         assert!(vm.alive);
@@ -3086,12 +3090,13 @@ mod tests {
         // Failure on on_set_disk_faults must not consume the fault or crash the node.
         let mut sw = NetSwitch::new(cfg.clone());
         let mut evs = Vec::new();
+        let mut actions = Vec::new();
         let mut fail_hooks = RecordingHooks {
             log: Vec::new(),
             fail_disk_faults: true,
         };
         assert_eq!(
-            sw.fire_due_timed_faults_with(500, &mut evs, &mut fail_hooks),
+            sw.fire_due_timed_faults_with(500, &mut evs, &mut actions, &mut fail_hooks),
             Err("no disk")
         );
         assert!(fail_hooks.log.is_empty());
@@ -3102,10 +3107,49 @@ mod tests {
             log: Vec::new(),
             fail_disk_faults: false,
         };
-        let actions = sw
-            .fire_due_timed_faults_with(500, &mut evs, &mut ok_hooks)
+        sw.fire_due_timed_faults_with(500, &mut evs, &mut actions, &mut ok_hooks)
             .expect("apply timed faults");
         assert!(actions.is_empty());
         assert_eq!(ok_hooks.log, vec!["disk:0:500000", "crash:0"]);
+
+        // An error on a later disk hook must preserve earlier committed VM
+        // actions (like Pause) in `actions` instead of discarding them.
+        let prefix_cfg = NetSwitchConfig {
+            node_count: 2,
+            faults: vec![
+                ScheduledFault {
+                    at_ns: 500,
+                    at_step: None,
+                    kind: FaultKind::Pause { node: 0 },
+                },
+                ScheduledFault {
+                    at_ns: 500,
+                    at_step: None,
+                    kind: FaultKind::SetDiskFaults {
+                        node: 1,
+                        faults: crate::disk::DiskFaultConfig {
+                            io_error_ppm: 1_000_000,
+                            ..Default::default()
+                        },
+                    },
+                },
+            ],
+            ..NetSwitchConfig::default()
+        };
+        let mut sw_prefix = NetSwitch::new(prefix_cfg);
+        let mut prefix_evs = Vec::new();
+        let mut prefix_actions = Vec::new();
+        assert_eq!(
+            sw_prefix.fire_due_timed_faults_with(
+                500,
+                &mut prefix_evs,
+                &mut prefix_actions,
+                &mut fail_hooks
+            ),
+            Err("no disk")
+        );
+        assert_eq!(prefix_actions, vec![(500, FaultAction::Pause(0))]);
+        assert!(sw_prefix.is_paused(0));
+        assert_eq!(sw_prefix.next_timed_fault_ns(), Some(500));
     }
 }

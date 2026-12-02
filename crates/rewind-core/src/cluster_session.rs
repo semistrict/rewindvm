@@ -1583,7 +1583,21 @@ impl ClusterSession {
 
     fn capture_keyframe_now(&mut self) -> Result<()> {
         let step = self.cluster.cluster_step();
-        if self.keyframes.last().is_some_and(|k| k.cluster_step == step) {
+        let ns = self.cluster.cluster_ns();
+        if let Some(last) = self.keyframes.last_mut()
+            && last.cluster_step == step
+        {
+            if last.cluster_ns != ns {
+                // Idle advance moved `cluster_ns` forward without bumping
+                // `cluster_step`; update the tail keyframe's virtual time and
+                // switch snapshot in place so newer snapshots and finish()
+                // preserve the current clock without creating duplicate
+                // per-step keyframe filenames (earlier snapshots hold their
+                // own cloned `self.keyframes`).
+                last.cluster_ns = ns;
+                last.switch = self.cluster.switch_snapshot();
+                last.switch_config = Some(self.cluster.switch_config().clone());
+            }
             return Ok(());
         }
         if self.store.is_none() {
@@ -2676,20 +2690,26 @@ impl ClusterSession {
         verdict_override: Option<bool>,
         failure_reason: Option<String>,
     ) -> Result<ClusterRun> {
+        self.finish_if(verdict_override, failure_reason, |_, _| true)?
+            .ok_or_else(|| anyhow::anyhow!("unconditional finish skipped publication"))
+    }
+
+    /// Evaluates the session's final verdict and stop reason in memory and
+    /// publishes the recording to disk only when `should_publish` returns
+    /// `true`. When `should_publish` returns `false`, no files are written or
+    /// removed under `home.clusters()`.
+    pub fn finish_if(
+        &mut self,
+        verdict_override: Option<bool>,
+        failure_reason: Option<String>,
+        should_publish: impl FnOnce(&ClusterVerdict, ClusterStop) -> bool,
+    ) -> Result<Option<ClusterRun>> {
         if self.finished {
             bail!("cluster session is already finished");
         }
 
         if self.keyframes_mode == Keyframes::Take {
-            let cur_step = self.cluster.cluster_step();
-            let cur_ns = self.cluster.cluster_ns();
-            let already_captured = self
-                .keyframes
-                .last()
-                .is_some_and(|kf| kf.cluster_step == cur_step && kf.cluster_ns == cur_ns);
-            if !already_captured {
-                self.capture_keyframe_now()?;
-            }
+            self.capture_keyframe_now()?;
         }
         if let Some(store) = self.store.as_ref() {
             store.sync()?;
@@ -2782,6 +2802,11 @@ impl ClusterSession {
                 }
             }
         };
+
+        if !should_publish(&verdict, outcome.stop) {
+            self.finished = true;
+            return Ok(None);
+        }
 
         let skip_disk = self.keyframes_mode == Keyframes::Skip
             && match std::env::var("REWIND_SKIP_RECORD_IF_PASSED").as_deref() {
@@ -2970,7 +2995,7 @@ impl ClusterSession {
             );
         }
 
-        Ok(ClusterRun { dir, manifest })
+        Ok(Some(ClusterRun { dir, manifest }))
     }
 }
 
@@ -3151,83 +3176,163 @@ fn is_dir_exists_err(err: &std::io::Error) -> bool {
     ) || matches!(err.raw_os_error(), Some(libc::EEXIST | libc::ENOTEMPTY))
 }
 
-fn is_exchange_unsupported_err(err: &std::io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
-    )
+fn cluster_id_lock_path(home: &Home, id: &str) -> PathBuf {
+    cluster_staging_root(home).join(format!("{id}.lock"))
+}
+
+/// Acquires a shared cross-process read lease for cluster `id` so concurrent
+/// `publish_staged_cluster_dir` replacements wait until in-flight readers
+/// (`replay`, `seek_node`, `export_pcap`) finish reading the generation they
+/// opened. Returns `Ok(None)` on read-only homes where no publisher can write.
+pub(crate) fn lock_cluster_read(home: &Home, id: &str) -> Result<Option<File>> {
+    let staging_root = cluster_staging_root(home);
+    if let Err(e) = fs::create_dir_all(&staging_root) {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        ) {
+            return Ok(None);
+        }
+        return Err(e.into());
+    }
+    let lock_path = cluster_id_lock_path(home, id);
+    let file = match fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("opening cluster read lock {}", lock_path.display()));
+        }
+    };
+    file.lock_shared()
+        .with_context(|| format!("acquiring shared cluster read lock {}", lock_path.display()))?;
+    Ok(Some(file))
+}
+
+fn keyframe_filenames(dir: &Path) -> Option<Vec<std::ffi::OsString>> {
+    let kf_dir = dir.join(rewind_trace::cluster::CLUSTER_KEYFRAMES_DIR);
+    let entries = match fs::read_dir(&kf_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|e| e == rewind_trace::cluster::CLUSTER_KEYFRAME_EXT)
+        {
+            names.push(entry.file_name());
+        }
+    }
+    names.sort();
+    Some(names)
+}
+
+/// Returns `true` when `final_dir` already holds an equivalent recording to
+/// `stage_dir` (same manifest trace hash, verdict, outcome stop/coordinates,
+/// and keyframe set), allowing identical concurrent finishes (e.g. fan-out
+/// branches that fail before diverging) to succeed without perturbing readers.
+fn existing_cluster_matches_stage(stage_dir: &Path, final_dir: &Path) -> bool {
+    let Ok(stage_bytes) = fs::read(stage_dir.join(CLUSTER_MANIFEST)) else {
+        return false;
+    };
+    let Ok(final_bytes) = fs::read(final_dir.join(CLUSTER_MANIFEST)) else {
+        return false;
+    };
+    let Ok(stage_m) =
+        serde_json::from_slice::<rewind_trace::cluster::ClusterManifest>(&stage_bytes)
+    else {
+        return false;
+    };
+    let Ok(final_m) =
+        serde_json::from_slice::<rewind_trace::cluster::ClusterManifest>(&final_bytes)
+    else {
+        return false;
+    };
+    if stage_m.id != final_m.id
+        || stage_m.trace_hash != final_m.trace_hash
+        || stage_m.verdict != final_m.verdict
+    {
+        return false;
+    }
+    let outcome_eq = match (&stage_m.outcome, &final_m.outcome) {
+        (Some(a), Some(b)) => {
+            a.stop == b.stop && a.cluster_ns == b.cluster_ns && a.cluster_step == b.cluster_step
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    if !outcome_eq {
+        return false;
+    }
+    match (keyframe_filenames(stage_dir), keyframe_filenames(final_dir)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Atomically publishes a fully written staging cluster directory into
 /// `final_dir`. Safe across threads and processes when concurrent
-/// `ClusterSession::finish` calls publish the same cluster ID, never leaving
-/// readers with a missing directory or deleting the last valid copy on error.
+/// `ClusterSession::finish` calls publish the same cluster ID:
+/// - Acquires an exclusive per-ID lock (blocking until in-flight readers
+///   holding `lock_cluster_read` finish).
+/// - Leaves an already-equivalent `final_dir` untouched.
+/// - Replaces a differing `final_dir` only via single-syscall atomic directory
+///   exchange (`RENAME_SWAP` / `RENAME_EXCHANGE`); fails closed leaving
+///   `final_dir` intact if atomic exchange is unavailable on the filesystem.
 fn publish_staged_cluster_dir(
     home: &Home,
     id: &str,
     stage_dir: &Path,
     final_dir: &Path,
 ) -> Result<()> {
-    static PUBLISH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    static REPLACE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let _in_proc_guard = PUBLISH_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let staging_root = cluster_staging_root(home);
     fs::create_dir_all(&staging_root)?;
+    let lock_path = cluster_id_lock_path(home, id);
     let lock_file = fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
-        .open(staging_root.join(".publish.lock"))
-        .context("opening cluster publish lock")?;
+        .open(&lock_path)
+        .with_context(|| format!("opening cluster publish lock {}", lock_path.display()))?;
     lock_file
         .lock()
-        .context("acquiring cluster publish lock")?;
+        .with_context(|| format!("acquiring cluster publish lock {}", lock_path.display()))?;
 
     match fs::rename(stage_dir, final_dir) {
         Ok(()) => Ok(()),
         Err(e) if is_dir_exists_err(&e) => {
-            match rewind_vmm::exchange_dirs_atomic(stage_dir, final_dir) {
-            Ok(()) => {
-                // `stage_dir` now holds the previous recording; remove it.
+            if existing_cluster_matches_stage(stage_dir, final_dir) {
                 let _ = fs::remove_dir_all(stage_dir);
-                Ok(())
+                return Ok(());
             }
-            Err(ex_err) if is_exchange_unsupported_err(&ex_err) => {
-                let pid = std::process::id();
-                let replaced = loop {
-                    let seq = REPLACE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let cand = staging_root.join(format!("{id}.{pid}.{seq}.old"));
-                    if !cand.exists() {
-                        break cand;
-                    }
-                };
-                fs::rename(final_dir, &replaced).with_context(|| {
-                    format!(
-                        "moving existing cluster directory {} aside before publish",
-                        final_dir.display()
-                    )
-                })?;
-                match fs::rename(stage_dir, final_dir) {
-                    Ok(()) => {
-                        let _ = fs::remove_dir_all(&replaced);
-                        Ok(())
-                    }
-                    Err(e2) => {
-                        // Restore the last valid recording before propagating error.
-                        let _ = fs::rename(&replaced, final_dir);
-                        Err(e2).with_context(|| {
-                            format!("publishing cluster directory {}", final_dir.display())
-                        })
-                    }
-                }
-            }
-            Err(ex_err) => Err(ex_err).with_context(|| {
-                format!("exchanging cluster directory {}", final_dir.display())
-            }),
-            }
+            rewind_vmm::exchange_dirs_atomic(stage_dir, final_dir).with_context(|| {
+                format!(
+                    "atomically replacing cluster directory {} (existing recording preserved)",
+                    final_dir.display()
+                )
+            })?;
+            // `stage_dir` now holds the previous recording; remove it while
+            // still holding the exclusive per-ID lock.
+            let _ = fs::remove_dir_all(stage_dir);
+            Ok(())
         }
         Err(e) => Err(e)
             .with_context(|| format!("publishing cluster directory {}", final_dir.display())),
@@ -4254,6 +4359,60 @@ mod saved_snapshot_tests {
         assert_eq!(
             fs::read(final_dir.join(CLUSTER_MANIFEST)).expect("v1 manifest preserved"),
             b"{\"id\":\"v1\"}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn publish_waits_for_shared_cluster_read_lease() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rewind-stage-lease-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = Home::at(tmp.clone()).expect("create temp home");
+        let id = "dddddddddddddddd";
+        let final_dir = home.clusters().join(id);
+
+        // Publish v1 with a keyframe file.
+        let stage1 = alloc_cluster_stage_dir(&home, id).expect("alloc stage1");
+        fs::create_dir_all(stage1.join("keyframes")).expect("mkdir kf");
+        fs::write(stage1.join("keyframes/0000000000000001.rwckf"), b"kf-v1")
+            .expect("write kf");
+        fs::write(stage1.join(CLUSTER_MANIFEST), b"{\"id\":\"v1\"}").expect("write v1");
+        publish_staged_cluster_dir(&home, id, &stage1, &final_dir).expect("publish v1");
+
+        // Hold a shared read lease while a background thread attempts to replace
+        // v1 with v2 (without keyframes).
+        let read_lease = lock_cluster_read(&home, id).expect("acquire read lease");
+        let published = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pub_flag = published.clone();
+        let h2 = home.clone();
+        let f2 = final_dir.clone();
+        let writer = std::thread::spawn(move || {
+            let stage2 = alloc_cluster_stage_dir(&h2, id).expect("alloc stage2");
+            fs::write(stage2.join(CLUSTER_MANIFEST), b"{\"id\":\"v2\"}").expect("write v2");
+            publish_staged_cluster_dir(&h2, id, &stage2, &f2).expect("publish v2");
+            pub_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !published.load(std::sync::atomic::Ordering::SeqCst),
+            "writer must wait while reader holds shared read lease"
+        );
+        // Keyframe enumerated before writer started must remain readable.
+        assert_eq!(
+            fs::read(final_dir.join("keyframes/0000000000000001.rwckf")).expect("read v1 kf"),
+            b"kf-v1"
+        );
+
+        drop(read_lease);
+        writer.join().expect("writer finished cleanly");
+        assert!(published.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            fs::read(final_dir.join(CLUSTER_MANIFEST)).expect("v2 manifest installed"),
+            b"{\"id\":\"v2\"}"
         );
         let _ = fs::remove_dir_all(&tmp);
     }
