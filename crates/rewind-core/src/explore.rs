@@ -154,8 +154,9 @@ pub struct BranchOutcome {
     /// True when the run was cut short by the search's global `time_budget`
     /// after already observing an independent guest failure (e.g. a failed
     /// assertion), so reproduction/minimization matches the guest failures
-    /// without requiring the artificial budget timeout stop.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// without requiring the artificial budget timeout stop. Every field is
+    /// always serialized because worker IPC uses positional bincode framing.
+    #[serde(default)]
     pub budget_cutoff: bool,
     /// Why the run could not be run to its end, if Rewind itself failed
     /// (the guest neither passed nor failed); its lineage reproduces it.
@@ -5699,6 +5700,10 @@ mod tests {
             net_truncated: false,
             log_truncated: false,
         });
+        let mut budget_cut = forced.clone();
+        budget_cut.outcome.passed = false;
+        budget_cut.outcome.budget_cutoff = true;
+        budget_cut.outcome.failure_reasons = vec!["node n0: failed assertion x".into()];
         for run in [
             RunResult {
                 outcome: errored,
@@ -5706,6 +5711,7 @@ mod tests {
                 trace: None,
             },
             forced,
+            budget_cut,
         ] {
             let mut buf = Vec::new();
             write_frame(&mut buf, &ExploreResp::Run(Box::new(Ok(run.clone()))))
@@ -5717,6 +5723,7 @@ mod tests {
             };
             let back = (*back).expect("a run");
             assert_eq!(back.outcome.lineage, run.outcome.lineage);
+            assert_eq!(back.outcome.budget_cutoff, run.outcome.budget_cutoff);
             assert_eq!(back.outcome.error, run.outcome.error);
             assert_eq!(back.coverage.features, run.coverage.features);
             assert_eq!(back.coverage.max_values, run.coverage.max_values);
@@ -5724,6 +5731,31 @@ mod tests {
                 back.trace.as_ref().map(|t| &t.net_events),
                 run.trace.as_ref().map(|t| &t.net_events)
             );
+        }
+        for deadline in [None, Some(123_456_789)] {
+            let mut buf = Vec::new();
+            write_frame(
+                &mut buf,
+                &ExploreReq::Run {
+                    steps: vec![(0, "{}".into())],
+                    sample_ns: Some(1_000_000),
+                    sancov_seen: true,
+                    wall_timeout_ms: Some(5_000),
+                    budget_deadline_mono_ns: deadline,
+                    capture_trace_from_ns: Some(500),
+                },
+            )
+            .expect("writing req frame");
+            let Some(ExploreReq::Run {
+                budget_deadline_mono_ns,
+                capture_trace_from_ns,
+                ..
+            }) = read_frame::<_, ExploreReq>(&mut buf.as_slice()).expect("reading req frame")
+            else {
+                panic!("not a run req frame");
+            };
+            assert_eq!(budget_deadline_mono_ns, deadline);
+            assert_eq!(capture_trace_from_ns, Some(500));
         }
     }
 
