@@ -39,7 +39,7 @@ pub(crate) enum ClusterAction {
     /// Explore schedules, seeds, and nemesis faults by running a test script in parallel.
     Check(ClusterCheckArgs),
     /// Explore a cluster spec from a warm root over worker processes, guided by the nodes' coverage (or a flat seed sweep).
-    Explore(ClusterExploreArgs),
+    Explore(Box<ClusterExploreArgs>),
     /// Boot and run a cluster from a JSON spec file.
     Run(ClusterRunArgs),
     /// Replay a recorded cluster run standalone and verify every node and network event matches.
@@ -214,6 +214,20 @@ pub(crate) struct ClusterExploreArgs {
     /// the end.
     #[arg(long = "sample-ms", default_value_t = 20)]
     pub(crate) sample_ms: u64,
+    /// How sanitizer-coverage (`Point::Edge`) hit counts are bucketed
+    /// (`presence` = 1-bit edge discovery; `afl` = full 8-bit AFL hit-count
+    /// buckets). Explicit `probe!` sites always use full 8-bit AFL buckets.
+    #[arg(long = "edge-buckets", default_value = "presence")]
+    pub(crate) edge_buckets: rewind_core::explore::EdgeBuckets,
+    /// Which node roles contribute sanitizer-coverage edges (`all`, `services`,
+    /// or `none`). Explicit `probe!`, `probe_max!`, and `BUGGIFY` sites are
+    /// always collected on every node.
+    #[arg(long = "sancov", value_name = "SCOPE", conflicts_with = "sancov_node")]
+    pub(crate) sancov: Option<String>,
+    /// Restrict sanitizer-coverage edge scoring to the named node(s)
+    /// (repeatable; conflicts with `--sancov`).
+    #[arg(long = "sancov-node", value_name = "NODE")]
+    pub(crate) sancov_node: Vec<String>,
     /// Virtual-time root checkpoint before branching (ms).
     #[arg(long = "warm-ms", default_value_t = 50)]
     pub(crate) warm_ms: u64,
@@ -484,7 +498,7 @@ pub(crate) fn dispatch(home: &Home, args: ClusterArgs) -> Result<ExitCode> {
     match args.action {
         ClusterAction::Serve(a) => cmd_serve(home, a),
         ClusterAction::Check(a) => cmd_check(home, a),
-        ClusterAction::Explore(a) => cmd_explore(home, a),
+        ClusterAction::Explore(a) => cmd_explore(home, *a),
         ClusterAction::Run(a) => cmd_run(home, a),
         ClusterAction::Replay(a) => cmd_replay(home, a),
         ClusterAction::Fork(a) => cmd_fork(home, a),
@@ -1061,12 +1075,20 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
     };
     let disk_faults = disk_cfg.is_active().then_some(disk_cfg);
 
+    let sancov_nodes = (!args.sancov_node.is_empty()).then(|| args.sancov_node.clone());
+    let sancov_filter = rewind_core::explore::SancovFilter::from_scope_and_nodes(
+        args.sancov.as_deref(),
+        sancov_nodes,
+    )?;
+
     let opts = ExploreSpecOptions {
         mode: args.mode,
         warm_ms: args.warm_ms,
         branches: args.branches.max(1),
         time_budget: args.time_budget.map(Duration::from_secs),
         sample_ms: args.sample_ms,
+        edge_buckets: args.edge_buckets,
+        sancov_filter,
         seed: args.seed,
         jobs,
         epoch: args.epoch,

@@ -1422,6 +1422,9 @@ mod tests {
                 coverage_carry: None,
             }],
             switch_config: None,
+            node_schedules: Vec::new(),
+            node_base_seeds: Vec::new(),
+            dynamic_faults: Vec::new(),
         };
         let exported_manifest = crate::cluster_session::test_cluster_manifest(&["db"]);
         let exported = crate::cluster_session::SavedClusterSnapshot {
@@ -1656,6 +1659,9 @@ mod tests {
                     coverage_carry: None,
                 }],
                 switch_config: None,
+                node_schedules: Vec::new(),
+                node_base_seeds: Vec::new(),
+                dynamic_faults: Vec::new(),
             };
             crate::cluster::save_cluster_keyframe(&cdir, &ckf).unwrap();
             h

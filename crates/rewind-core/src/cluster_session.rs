@@ -521,6 +521,7 @@ pub(crate) const SAVED_SNAP_VERSION_V4: u32 = 4;
 const SAVED_SNAP_VERSION_V7: u32 = 7;
 const SAVED_SNAP_VERSION_V8: u32 = 8;
 const SAVED_SNAP_VERSION_V9: u32 = 9;
+const SAVED_SNAP_VERSION_V10: u32 = 10;
 /// 3: pre-CoW-disk snapshot bincode. 4: CoW-disk snapshot bincode, before
 /// coverage. 7: CoW-disk snapshot bincode followed by each keyframe's nodes'
 /// coverage carried from earlier boots in the v3 coverage layout. 8: v7
@@ -529,9 +530,11 @@ const SAVED_SNAP_VERSION_V9: u32 = 9;
 /// per-keyframe [`crate::cluster::ClusterVirtioExtensionV9`] carrying 6-device
 /// VirtIO state and pending vsock barrier waiters. 10: v8 followed by
 /// per-keyframe [`crate::cluster::ClusterVirtioExtension`] adding `virtio-blk`,
-/// `virtio-console`, and `virtio-rng`. Unshipped dev versions 5 and 6 are
-/// rejected fail-closed.
-const SAVED_SNAP_VERSION: u32 = 10;
+/// `virtio-console`, and `virtio-rng`. 11: v10 followed by per-keyframe
+/// [`crate::cluster::ClusterBranchExtension`] preserving active per-node
+/// schedules, reboot base seeds, and pending delayed branch faults. Unshipped
+/// dev versions 5 and 6 are rejected fail-closed.
+const SAVED_SNAP_VERSION: u32 = 11;
 
 /// Portable on-disk cluster snapshot metadata referencing content-addressed
 /// guest RAM pages in `home.store()`. Multiple independent worker processes can
@@ -587,6 +590,12 @@ fn encode_saved_snapshot(snap: &SavedClusterSnapshot) -> Result<Vec<u8>> {
         .map(crate::cluster::extract_virtio_ext)
         .collect();
     out.extend_from_slice(&bincode::serialize(&virtio_exts)?);
+    let branch_exts: Vec<_> = snap
+        .keyframes
+        .iter()
+        .map(crate::cluster::extract_branch_ext)
+        .collect::<Result<_>>()?;
+    out.extend_from_slice(&bincode::serialize(&branch_exts)?);
     Ok(out)
 }
 
@@ -688,6 +697,13 @@ fn validate_saved_snapshot_fields(raw: RawSavedSnapshot) -> Result<ValidatedSave
         .context("validating cluster manifest from saved snapshot")?;
     let recorded_faults: Vec<ScheduledFault> = serde_json::from_str(&raw.recorded_faults_json)
         .context("decoding recorded faults from saved snapshot")?;
+    for f in &recorded_faults {
+        if let FaultKind::ApplyBranch { branch } = &f.kind {
+            branch
+                .validate_no_nested_apply_branch()
+                .map_err(|msg| anyhow::anyhow!("saved cluster snapshot recorded_faults: {msg}"))?;
+        }
+    }
     let net_events: Vec<NetEvent> = serde_json::from_str(&raw.net_events_json)
         .context("decoding network events from saved snapshot")?;
 
@@ -763,7 +779,80 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
             .expect("four bytes"),
     );
     let raw = match version {
-        SAVED_SNAP_VERSION | SAVED_SNAP_VERSION_V9 => {
+        SAVED_SNAP_VERSION => {
+            let mut rest = &bytes[hdr..];
+            let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
+            let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> =
+                bincode::deserialize_from(&mut rest)?;
+            let switch_configs_json: Vec<Option<String>> =
+                bincode::deserialize_from(&mut rest)?;
+            let virtio_exts: Vec<crate::cluster::ClusterVirtioExtension> =
+                bincode::deserialize_from(&mut rest)?;
+            let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
+                crate::cluster::bincode_deserialize_exact(rest)?;
+            if carries.len() != snap.keyframes.len() {
+                bail!(
+                    "cluster snapshot carries coverage for {} keyframes, has {}",
+                    carries.len(),
+                    snap.keyframes.len()
+                );
+            }
+            if switch_configs_json.len() != snap.keyframes.len() {
+                bail!(
+                    "cluster snapshot carries switch_config for {} keyframes, has {}",
+                    switch_configs_json.len(),
+                    snap.keyframes.len()
+                );
+            }
+            if virtio_exts.len() != snap.keyframes.len() {
+                bail!(
+                    "cluster snapshot carries VirtIO extensions for {} keyframes, has {}",
+                    virtio_exts.len(),
+                    snap.keyframes.len()
+                );
+            }
+            if branch_exts.len() != snap.keyframes.len() {
+                bail!(
+                    "cluster snapshot carries branch extensions for {} keyframes, has {}",
+                    branch_exts.len(),
+                    snap.keyframes.len()
+                );
+            }
+            for ((((kf, c), sc_json), vext), bext) in snap
+                .keyframes
+                .iter_mut()
+                .zip(carries)
+                .zip(switch_configs_json)
+                .zip(virtio_exts)
+                .zip(branch_exts)
+            {
+                crate::cluster::restore_carries(kf, c)?;
+                kf.switch_config = sc_json
+                    .map(|json| {
+                        serde_json::from_str(&json)
+                            .context("decoding switch_config from saved cluster snapshot")
+                    })
+                    .transpose()?;
+                crate::cluster::restore_virtio_ext(kf, vext)?;
+                crate::cluster::restore_branch_ext(kf, bext)?;
+            }
+            RawSavedSnapshot {
+                manifest_json: snap.manifest_json,
+                keyframes: DecodedSavedKeyframes::Current(snap.keyframes),
+                node_encoders: snap.node_encoders,
+                node_kf_parents: snap.node_kf_parents,
+                node_kf_boots: snap.node_kf_boots,
+                next_kf_ns: snap.next_kf_ns,
+                recorded_faults_json: snap.recorded_faults_json,
+                node_records: snap.node_records,
+                net_events_json: snap.net_events_json,
+                statuses: snap.statuses,
+                buffers: snap.buffers,
+                signals: snap.signals,
+                consumed_signals: snap.consumed_signals,
+            }
+        }
+        SAVED_SNAP_VERSION_V10 | SAVED_SNAP_VERSION_V9 => {
             let mut rest = &bytes[hdr..];
             let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
             let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> =
@@ -1283,10 +1372,21 @@ impl ClusterSession {
     }
 
     /// Applies a fresh [`BranchConfig`] to the live cluster in place without
-    /// rewinding, matching `WarmCluster::run`'s multi-step lineage replay.
-    pub(crate) fn branch_in_place(&mut self, branch: &BranchConfig) -> Result<()> {
+    /// rewinding, matching `WarmCluster::run`'s multi-step lineage replay, and
+    /// records a step-pinned [`FaultKind::ApplyBranch`] so standalone replay
+    /// and keyframe seeking reproduce the exact branched execution.
+    pub fn branch_in_place(&mut self, branch: &BranchConfig) -> Result<()> {
+        let fault = ScheduledFault {
+            at_ns: self.cluster.cluster_ns(),
+            at_step: Some(self.cluster.cluster_step()),
+            kind: FaultKind::ApplyBranch {
+                branch: Box::new(branch.clone()),
+            },
+        };
         self.cluster
-            .branch_in_place_observed(branch, &mut self.recorder)
+            .branch_in_place_observed(branch, &mut self.recorder)?;
+        self.recorded_faults.push(fault);
+        Ok(())
     }
 
     /// Starts a new independent interactive cluster session directly from a
@@ -3489,6 +3589,9 @@ mod saved_snapshot_tests {
             switch: NetSwitch::new(NetSwitchConfig::default()).snapshot(),
             nodes,
             switch_config: None,
+            node_schedules: Vec::new(),
+            node_base_seeds: Vec::new(),
+            dynamic_faults: Vec::new(),
         };
         SavedClusterSnapshot {
             manifest_json: serde_json::to_string(&manifest).expect("manifest json"),
@@ -4101,6 +4204,9 @@ mod saved_snapshot_tests {
             switch: NetSwitch::new(NetSwitchConfig::default()).snapshot(),
             nodes: Vec::new(),
             switch_config: None,
+            node_schedules: Vec::new(),
+            node_base_seeds: Vec::new(),
+            dynamic_faults: Vec::new(),
         };
         let make_state = |rec: &SessionRecorder, kfs: &[ClusterKeyframe], step: u64| {
             SessionBranchState {
@@ -4415,5 +4521,91 @@ mod saved_snapshot_tests {
             b"{\"id\":\"v2\"}"
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn saved_snapshot_v11_roundtrips_branch_state_and_matches_gc_rejection() {
+        let mut snap = sample_snapshot(vec![sample_node_kf(None)]);
+        let sched = rewind_trace::schedule::Schedule {
+            seed: 55,
+            window: 7..u64::MAX,
+            ..Default::default()
+        };
+        snap.keyframes[0].node_schedules = vec![sched.clone()];
+        snap.keyframes[0].node_base_seeds = vec![0xcafe_babe];
+        snap.keyframes[0].dynamic_faults = vec![(900_000, FaultKind::Heal)];
+        let recorded = vec![ScheduledFault {
+            at_ns: 250_000,
+            at_step: Some(4),
+            kind: FaultKind::ApplyBranch {
+                branch: Box::new(BranchConfig {
+                    seed: 12,
+                    schedule: 3,
+                    ..Default::default()
+                }),
+            },
+        }];
+        snap.recorded_faults_json =
+            serde_json::to_string(&recorded).expect("encode recorded_faults");
+
+        let bytes = encode_saved_snapshot(&snap).expect("encode v11 snapshot");
+        let parsed = parse_and_validate_saved_snapshot(&bytes).expect("decode v11 snapshot");
+        let DecodedSavedKeyframes::Current(kfs) = parsed.keyframes else {
+            panic!("expected current keyframes");
+        };
+        assert_eq!(kfs[0].node_schedules, vec![sched]);
+        assert_eq!(kfs[0].node_base_seeds, vec![0xcafe_babe]);
+        assert_eq!(kfs[0].dynamic_faults, vec![(900_000, FaultKind::Heal)]);
+        assert_eq!(parsed.recorded_faults, recorded);
+        decode_saved_snapshot_live_assets(&bytes).expect("gc accepts valid v11 snapshot");
+
+        // Legacy v10 snapshot without ClusterBranchExtension decodes cleanly in restore and GC.
+        let mut v10 = SAVED_SNAP_MAGIC.to_vec();
+        v10.extend_from_slice(&SAVED_SNAP_VERSION_V10.to_le_bytes());
+        v10.extend_from_slice(&bincode::serialize(&snap).expect("v10 snap"));
+        v10.extend_from_slice(
+            &bincode::serialize(&vec![crate::cluster::keyframe_carries(&snap.keyframes[0])])
+                .expect("v10 carries"),
+        );
+        v10.extend_from_slice(&bincode::serialize(&vec![None::<String>]).expect("v10 sc"));
+        v10.extend_from_slice(
+            &bincode::serialize(&vec![crate::cluster::extract_virtio_ext(
+                &snap.keyframes[0],
+            )])
+            .expect("v10 virtio"),
+        );
+        let parsed_v10 = parse_and_validate_saved_snapshot(&v10).expect("decode legacy v10");
+        let DecodedSavedKeyframes::Current(kfs_v10) = parsed_v10.keyframes else {
+            panic!("expected current keyframes");
+        };
+        assert!(kfs_v10[0].node_schedules.is_empty());
+        decode_saved_snapshot_live_assets(&v10).expect("gc accepts legacy v10");
+
+        // Nested ApplyBranch in recorded_faults_json is rejected by both restore and GC.
+        let mut nested_snap = snap.clone();
+        nested_snap.recorded_faults_json = serde_json::to_string(&vec![ScheduledFault {
+            at_ns: 100,
+            at_step: Some(1),
+            kind: FaultKind::ApplyBranch {
+                branch: Box::new(BranchConfig {
+                    faults: vec![FaultKind::ApplyBranch {
+                        branch: Box::new(BranchConfig::default()),
+                    }],
+                    ..Default::default()
+                }),
+            },
+        }])
+        .expect("encode nested");
+        let nested_bytes = encode_saved_snapshot(&nested_snap).expect("encode nested snap");
+        assert!(parse_and_validate_saved_snapshot(&nested_bytes).is_err());
+        assert!(decode_saved_snapshot_live_assets(&nested_bytes).is_err());
+
+        // Truncation and trailing garbage rejected identically by restore and GC.
+        let mut trailing = bytes.clone();
+        trailing.push(0xff);
+        assert!(parse_and_validate_saved_snapshot(&trailing).is_err());
+        assert!(decode_saved_snapshot_live_assets(&trailing).is_err());
+        assert!(parse_and_validate_saved_snapshot(&bytes[..bytes.len() - 1]).is_err());
+        assert!(decode_saved_snapshot_live_assets(&bytes[..bytes.len() - 1]).is_err());
     }
 }

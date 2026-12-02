@@ -38,9 +38,10 @@ use serde::{Deserialize, Serialize};
 use crate::checkpoint::CheckpointId;
 use crate::coverage::{BuggifyConfig, Coverage};
 use crate::disk::{DiskCheckpoint, DiskFaultConfig};
+pub use crate::net::BranchConfig;
 use crate::net::{
-    DropReason, FaultAction, FaultHooks, FaultKind, HidEvent, InFlightFrame, LinkOverride,
-    NemesisConfig, NetEvent, NetStats, NetSwitch, NetSwitchConfig, NetSwitchState,
+    DropReason, FaultAction, FaultHooks, FaultKind, HidEvent, InFlightFrame, NetEvent, NetStats,
+    NetSwitch, NetSwitchConfig, NetSwitchState,
 };
 use crate::snapshot::{Keyframe, Pages, PreparedKeyframe, finish_keyframe};
 use crate::{Config, DirtyLog, Interrupter, Machine, Observer, Outcome, Stop};
@@ -267,6 +268,19 @@ pub struct ClusterKeyframe {
     /// tagged-serde faults and legacy v3/v4/v7 files omit it.
     #[serde(skip)]
     pub switch_config: Option<NetSwitchConfig>,
+    /// Per-node active [`rewind_trace::schedule::Schedule`] at keyframe time
+    /// (persisted out-of-band in `.ckf` / `rwcsnap` v11 so `branch_in_place`
+    /// schedules survive keyframe/snapshot restore). Empty on legacy v3..v10.
+    #[serde(skip)]
+    pub node_schedules: Vec<rewind_trace::schedule::Schedule>,
+    /// Per-node effective `base_seed` at keyframe time (used for deterministic
+    /// reboot seeds after `branch_in_place`). Empty on legacy v3..v10.
+    #[serde(skip)]
+    pub node_base_seeds: Vec<u64>,
+    /// Pending delayed dynamic faults scheduled by `branch_in_place` at
+    /// keyframe time (persisted out-of-band as JSON in v11). Empty on legacy v3..v10.
+    #[serde(skip)]
+    pub dynamic_faults: Vec<(u64, FaultKind)>,
 }
 
 /// In-memory trace encoders for one cluster node (`None` when crashed).
@@ -774,12 +788,14 @@ fn worker_restore_full(
 
 type StagedWorkerInPlace = (crate::checkpoint::StagedInPlaceRestore, bool, bool);
 
+#[allow(clippy::too_many_arguments, reason = "in-place restore parameters")]
 fn worker_stage_restore_in_place(
     machine: &mut Option<Machine>,
     store_cache: &mut WorkerStoreCache,
     chain: &[Keyframe],
     pages: PageSource,
     trace: &[(u64, Vec<u8>)],
+    schedule: Option<rewind_trace::schedule::Schedule>,
     idle: bool,
     net_rx_pending: bool,
 ) -> Result<StagedWorkerInPlace> {
@@ -787,7 +803,7 @@ fn worker_stage_restore_in_place(
         .as_mut()
         .context("worker has no live machine for in-place restore")?;
     let chain_refs: Vec<&Keyframe> = chain.iter().collect();
-    let staged = match pages {
+    let mut staged = match pages {
         PageSource::StorePath(path) => {
             let store = store_cache.open(&path)?;
             let rp = StoreRefPages(store);
@@ -795,6 +811,7 @@ fn worker_stage_restore_in_place(
         }
         PageSource::Inline(mem_pages) => m.stage_restore_in_place(&chain_refs, &mem_pages, trace)?,
     };
+    staged.schedule = schedule;
     Ok((staged, idle, net_rx_pending))
 }
 
@@ -860,6 +877,7 @@ enum WorkerReq {
         chain: Vec<Keyframe>,
         pages: PageSource,
         trace: Vec<(u64, Vec<u8>)>,
+        schedule: Option<rewind_trace::schedule::Schedule>,
         idle: bool,
         net_rx_pending: bool,
     },
@@ -1265,6 +1283,7 @@ fn worker_loop(
                 chain,
                 pages,
                 trace,
+                schedule,
                 idle,
                 net_rx_pending,
             } => {
@@ -1275,6 +1294,7 @@ fn worker_loop(
                     &chain,
                     pages,
                     &trace,
+                    schedule,
                     idle,
                     net_rx_pending,
                 );
@@ -1924,6 +1944,7 @@ mod proc_worker {
             chain: Vec<IpcKeyframe>,
             pages: PageSource,
             trace: Vec<(u64, Vec<u8>)>,
+            schedule: Option<rewind_trace::schedule::Schedule>,
             idle: bool,
             net_rx_pending: bool,
         },
@@ -2288,12 +2309,14 @@ mod proc_worker {
                     chain,
                     pages,
                     trace,
+                    schedule,
                     idle,
                     net_rx_pending,
                 } => WireReq::StageRestoreInPlace {
                     chain: chain.into_iter().map(IpcKeyframe::pack).collect(),
                     pages,
                     trace,
+                    schedule,
                     idle,
                     net_rx_pending,
                 },
@@ -2665,6 +2688,7 @@ mod proc_worker {
                     chain,
                     pages,
                     trace,
+                    schedule,
                     idle,
                     net_rx_pending,
                 } => {
@@ -2678,6 +2702,7 @@ mod proc_worker {
                             &chain,
                             pages,
                             &trace,
+                            schedule,
                             idle,
                             net_rx_pending,
                         )
@@ -3368,75 +3393,6 @@ pub struct RewindStats {
     pub nodes_rewound: usize,
 }
 
-fn default_branch_fault_window() -> std::ops::Range<u64> {
-    0..u64::MAX
-}
-
-/// Branch perturbation applied when rewinding a warm cluster via
-/// [`Cluster::rewind_with_branch`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct BranchConfig {
-    /// New cluster base seed (derives switch RNG seed, buggify seed, and
-    /// per-node guest kernel RNG reseeds at the branch step).
-    #[serde(default)]
-    pub seed: u64,
-    /// Schedule seed (`0` = unperturbed, `> 0` = per-node schedule + switch
-    /// jitter/nemesis).
-    #[serde(default)]
-    pub schedule: u64,
-    /// Active fault window (cluster virtual nanoseconds).
-    #[serde(default = "default_branch_fault_window")]
-    pub fault_window: std::ops::Range<u64>,
-    /// Optional switch jitter override (ns). When `None` and `schedule != 0`
-    /// with base jitter `0`, defaults to 25% of base latency.
-    #[serde(default)]
-    pub jitter_ns: Option<u64>,
-    /// Effective nemesis configuration for this branch (`None` disables nemesis).
-    #[serde(default)]
-    pub nemesis: Option<NemesisConfig>,
-    /// Whether BUGGIFY is on for this branch.
-    #[serde(default)]
-    pub buggify_enabled: bool,
-    /// Optional directed link mutations (latency, jitter, drop, duplication).
-    #[serde(default)]
-    pub link_overrides: Vec<LinkOverride>,
-    /// Optional deterministic disk fault injection applied to all nodes with
-    /// virtual disks (each node derives a distinct deterministic seed from
-    /// `(disk_faults.seed ^ branch.seed, node_idx)`).
-    #[serde(default)]
-    pub disk_faults: Option<DiskFaultConfig>,
-    /// BUGGIFY sites, by name hash, forced on (`true`) or off where the
-    /// guests have already drawn them, after the branch's seed applies.
-    #[serde(default)]
-    pub force_buggify: Vec<(u64, bool)>,
-    /// Immediate cluster faults applied at the branch moment (partition, heal,
-    /// pause, clog, crash, clock step) after the switch is reconfigured.
-    #[serde(default)]
-    pub faults: Vec<FaultKind>,
-    /// Delayed cluster faults scheduled relative to the branch moment as
-    /// `(delay_ns, kind)` and fired at `cluster_ns + delay_ns`.
-    #[serde(default)]
-    pub delayed_faults: Vec<(u64, FaultKind)>,
-}
-
-impl Default for BranchConfig {
-    fn default() -> Self {
-        Self {
-            seed: 0,
-            schedule: 0,
-            fault_window: default_branch_fault_window(),
-            jitter_ns: None,
-            nemesis: None,
-            buggify_enabled: false,
-            link_overrides: Vec::new(),
-            disk_faults: None,
-            force_buggify: Vec::new(),
-            faults: Vec::new(),
-            delayed_faults: Vec::new(),
-        }
-    }
-}
-
 fn mix64(mut z: u64) -> u64 {
     z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -3512,6 +3468,7 @@ struct NodeCheckpointState {
     pending_vsock_responses: VecDeque<(u64, Vec<u8>)>,
     coverage_carry: Option<Box<Coverage>>,
     base_seed: u64,
+    active_schedule: rewind_trace::schedule::Schedule,
 }
 
 struct ClusterCheckpoint {
@@ -3585,6 +3542,10 @@ struct LiveNode {
     /// coverage region included, so its counts are kept here and added to
     /// what the next boot counts.
     coverage_carry: Option<Box<Coverage>>,
+    /// Active schedule currently applied to this node's live VM (initially
+    /// `cfg.config.schedule`, updated on `branch_in_place` / `rewind_with_branch`
+    /// and reset to `cfg.config.schedule` on reboot).
+    active_schedule: rewind_trace::schedule::Schedule,
 }
 
 /// Pure, path-independent conversion from cluster virtual time to local virtual
@@ -4009,7 +3970,7 @@ impl LiveNode {
         match &mut self.backend {
             NodeBackend::Local(opt) => {
                 if let Some(m) = opt.as_deref_mut() {
-                    m.set_schedule(schedule);
+                    m.set_schedule(schedule.clone());
                 }
                 if let Some(df) = disk_faults
                     && let Some(d) = &self.disk
@@ -4017,15 +3978,19 @@ impl LiveNode {
                 {
                     g.set_faults(df);
                 }
+                self.active_schedule = schedule;
                 Ok(())
             }
             NodeBackend::Worker(w) => {
                 w.send(WorkerReq::SetBranch {
-                    schedule,
+                    schedule: schedule.clone(),
                     disk_faults,
                 })?;
                 match w.recv()? {
-                    WorkerResp::Unit => Ok(()),
+                    WorkerResp::Unit => {
+                        self.active_schedule = schedule;
+                        Ok(())
+                    }
                     _ => bail!(
                         "unexpected response to SetBranch from node {}",
                         self.cfg.name
@@ -4245,6 +4210,7 @@ impl LiveNode {
         initial_local: u64,
         next_boot_count: u32,
     ) -> Result<()> {
+        let booted_schedule = cfg.schedule.clone();
         let new_vm_gen = self.alloc_vm_gen();
         let meta = match &mut self.backend {
             NodeBackend::Local(opt) => {
@@ -4443,6 +4409,7 @@ impl LiveNode {
         self.paused = false;
         self.reset_switches_next = self.boot_count > 1;
         self.reset_io_next = self.boot_count > 1;
+        self.active_schedule = booted_schedule;
         self.last_stop = None;
         self.pending_rx.clear();
         self.pending_vsock_responses.clear();
@@ -4558,6 +4525,7 @@ impl LiveNode {
                             ),
                         };
                         let mut cfg = strip_disk_config(&self.cfg.config);
+                        cfg.schedule = self.active_schedule.clone();
                         if self.boot_count > 1 {
                             cfg.seed = reboot_seed(self.cfg.base_seed, self.boot_count);
                         }
@@ -4931,6 +4899,7 @@ impl Cluster {
                     pending_rx: VecDeque::new(),
                     pending_vsock_responses: VecDeque::new(),
                     coverage_carry: None,
+                    active_schedule: node_cfg.config.schedule.clone(),
                 });
             }
         } else {
@@ -4982,6 +4951,7 @@ impl Cluster {
                     pending_rx: VecDeque::new(),
                     pending_vsock_responses: VecDeque::new(),
                     coverage_carry: None,
+                    active_schedule: node_cfg.config.schedule.clone(),
                 });
             }
         }
@@ -5052,8 +5022,16 @@ impl Cluster {
                     // Always strip boot-time disk config so the snapshot's
                     // `last_nk.disk` is authoritative (even when `None`, #1159).
                     let mut m_cfg = strip_disk_config(&node_cfg.config);
+                    if let Some(sched) = last.node_schedules.get(idx) {
+                        m_cfg.schedule = sched.clone();
+                    }
+                    let eff_base_seed = last
+                        .node_base_seeds
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(node_cfg.base_seed);
                     if last_nk.boot_count > 1 {
-                        m_cfg.seed = reboot_seed(node_cfg.base_seed, last_nk.boot_count);
+                        m_cfg.seed = reboot_seed(eff_base_seed, last_nk.boot_count);
                     }
                     let page_source = build_page_source(&node_chain, pages)?;
                     let trace = node_traces
@@ -5097,9 +5075,18 @@ impl Cluster {
                     None
                 };
                 let (vm_gen, next_vm_gen) = if is_live { (1, 2) } else { (0, 1) };
+                let mut live_cfg = node_cfg.clone();
+                if let Some(&bs) = last.node_base_seeds.get(idx) {
+                    live_cfg.base_seed = bs;
+                }
+                let active_schedule = last
+                    .node_schedules
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| live_cfg.config.schedule.clone());
                 let mut live = LiveNode {
                     node_idx: idx,
-                    cfg: node_cfg.clone(),
+                    cfg: live_cfg,
                     backend: NodeBackend::Worker(worker),
                     vm_gen,
                     next_vm_gen,
@@ -5126,6 +5113,7 @@ impl Cluster {
                         .cloned()
                         .collect(),
                     coverage_carry: last_nk.coverage_carry.clone(),
+                    active_schedule,
                 };
                 if last_nk.disk.is_some() {
                     live.restore_disk(last_nk.disk.clone(), pages)?;
@@ -5138,7 +5126,8 @@ impl Cluster {
                 .clone()
                 .unwrap_or_else(|| config.network.clone());
             config.network = net_cfg.clone();
-            let switch = NetSwitch::restore(net_cfg, last.switch.clone());
+            let mut switch = NetSwitch::restore(net_cfg, last.switch.clone());
+            switch.set_dynamic_faults(last.dynamic_faults.clone());
             return Ok(Cluster {
                 config,
                 dirty_log,
@@ -5166,8 +5155,16 @@ impl Cluster {
             // Always strip boot-time disk config so the snapshot's
             // `last_nk.disk` is authoritative (even when `None`, #1159).
             let mut m_cfg = strip_disk_config(&node_cfg.config);
+            if let Some(sched) = last.node_schedules.get(idx) {
+                m_cfg.schedule = sched.clone();
+            }
+            let eff_base_seed = last
+                .node_base_seeds
+                .get(idx)
+                .copied()
+                .unwrap_or(node_cfg.base_seed);
             if last_nk.boot_count > 1 {
-                m_cfg.seed = reboot_seed(node_cfg.base_seed, last_nk.boot_count);
+                m_cfg.seed = reboot_seed(eff_base_seed, last_nk.boot_count);
             }
             let trace = node_traces
                 .get(idx)
@@ -5227,10 +5224,19 @@ impl Cluster {
                 (NodeBackend::Local(machine.map(Box::new)), meta)
             };
 
+            let mut live_cfg = node_cfg.clone();
+            if let Some(&bs) = last.node_base_seeds.get(idx) {
+                live_cfg.base_seed = bs;
+            }
+            let active_schedule = last
+                .node_schedules
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| live_cfg.config.schedule.clone());
             let mut live = LiveNode {
                 #[cfg(target_os = "macos")]
                 node_idx: idx,
-                cfg: node_cfg.clone(),
+                cfg: live_cfg,
                 backend,
                 vm_gen,
                 next_vm_gen,
@@ -5254,6 +5260,7 @@ impl Cluster {
                 pending_rx: last_nk.pending_rx.iter().cloned().collect(),
                 pending_vsock_responses: last_nk.pending_vsock_responses.iter().cloned().collect(),
                 coverage_carry: last_nk.coverage_carry.clone(),
+                active_schedule,
             };
             if last_nk.disk.is_some() {
                 live.restore_disk(last_nk.disk.clone(), pages)?;
@@ -5266,7 +5273,8 @@ impl Cluster {
             .clone()
             .unwrap_or_else(|| config.network.clone());
         config.network = net_cfg.clone();
-        let switch = NetSwitch::restore(net_cfg, last.switch.clone());
+        let mut switch = NetSwitch::restore(net_cfg, last.switch.clone());
+        switch.set_dynamic_faults(last.dynamic_faults.clone());
         Ok(Cluster {
             config,
             dirty_log,
@@ -5442,6 +5450,7 @@ impl Cluster {
                 pending_vsock_responses: node.pending_vsock_responses.clone(),
                 coverage_carry: node.coverage_carry.clone(),
                 base_seed: node.cfg.base_seed,
+                active_schedule: node.active_schedule.clone(),
             });
         }
         let id = ClusterCheckpointId(self.next_checkpoint_id);
@@ -6337,6 +6346,9 @@ impl Cluster {
             node.pending_vsock_responses = ncp.pending_vsock_responses.clone();
             node.coverage_carry = ncp.coverage_carry.clone();
             node.cfg.base_seed = node_base_seeds[idx];
+            node.active_schedule = node_schedules[idx]
+                .clone()
+                .unwrap_or_else(|| ncp.active_schedule.clone());
         }
 
         self.switch = NetSwitch::restore(cp_switch_config, cp_switch);
@@ -6382,7 +6394,12 @@ impl Cluster {
         obs: Option<&mut dyn ClusterObserver>,
     ) -> Result<()> {
         self.ensure_not_poisoned()?;
+        branch
+            .validate_no_nested_apply_branch()
+            .map_err(|msg| anyhow!("{msg}"))?;
         let prev_base_seeds: Vec<u64> = self.nodes.iter().map(|n| n.cfg.base_seed).collect();
+        let prev_active_schedules: Vec<rewind_trace::schedule::Schedule> =
+            self.nodes.iter().map(|n| n.active_schedule.clone()).collect();
         let prev_switch_cfg = self.switch.config().clone();
         let prev_switch = self.switch.snapshot();
         let prev_dynamic_faults = self.switch.dynamic_faults().to_vec();
@@ -6426,6 +6443,7 @@ impl Cluster {
             self.cluster_step = prev_cluster_step;
             for (idx, node) in self.nodes.iter_mut().enumerate() {
                 node.cfg.base_seed = prev_base_seeds[idx];
+                node.active_schedule = prev_active_schedules[idx].clone();
                 let (paused, local_base_ns, clock_drift_ppm) = prev_node_state[idx];
                 node.paused = paused;
                 node.local_base_ns = local_base_ns;
@@ -6446,6 +6464,8 @@ impl Cluster {
         obs: Option<&mut dyn ClusterObserver>,
         any_irreversible: &mut bool,
     ) -> Result<()> {
+        b.validate_no_nested_apply_branch()
+            .map_err(|msg| anyhow!("{msg}"))?;
         let switch_seed = mix64(b.seed ^ b.schedule.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let effective_jitter = b.jitter_ns.or(
             if b.schedule != 0 && self.config.network.jitter_ns == 0 {
@@ -6545,13 +6565,16 @@ impl Cluster {
                         .schedule_dynamic_fault(at_ns.saturating_add(delay_ns), kind.clone());
                 }
             }
-            if applied_immediate {
-                self.cluster_step += 1;
-            }
+            let _ = applied_immediate;
             if let Some(obs) = obs {
                 self.flush_net_events(&mut net_events, obs);
             }
         }
+        // Always bump `cluster_step` by 1 on a committed branch mutation so
+        // step-pinned `FaultKind::ApplyBranch` replay and keyframe
+        // `next_pinned_fault_idx` boundaries match `apply_fault_now` even when
+        // the branch carries no immediate faults.
+        self.cluster_step += 1;
         Ok(())
     }
 
@@ -6698,8 +6721,16 @@ impl Cluster {
                     // Always strip boot-time disk config so the snapshot's
                     // `last_nk.disk` is authoritative (even when `None`, #1159).
                     let mut m_cfg = strip_disk_config(&self.nodes[idx].cfg.config);
+                    if let Some(sched) = last.node_schedules.get(idx) {
+                        m_cfg.schedule = sched.clone();
+                    }
+                    let eff_base_seed = last
+                        .node_base_seeds
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(self.nodes[idx].cfg.base_seed);
                     if last_nk.boot_count > 1 {
-                        m_cfg.seed = reboot_seed(self.nodes[idx].cfg.base_seed, last_nk.boot_count);
+                        m_cfg.seed = reboot_seed(eff_base_seed, last_nk.boot_count);
                     }
                     let trace = node_traces
                         .get(idx)
@@ -6766,6 +6797,7 @@ impl Cluster {
                                 chain: node_chain,
                                 pages: page_source,
                                 trace,
+                                schedule: Some(m_cfg.schedule.clone()),
                                 idle: last_nk.idle,
                                 net_rx_pending: last_nk.net_rx_pending,
                             },
@@ -6857,7 +6889,13 @@ impl Cluster {
                 match m.stage_restore_in_place(&chain_refs, pages, &trace).with_context(|| {
                     format!("staging in-place restore for cluster node {}", node.cfg.name)
                 }) {
-                    Ok(staged) => {
+                    Ok(mut staged) => {
+                        staged.schedule = Some(
+                            last.node_schedules
+                                .get(idx)
+                                .cloned()
+                                .unwrap_or_else(|| node.cfg.config.schedule.clone()),
+                        );
                         local_staged_in_place[idx] = Some((staged, last_nk.idle, last_nk.net_rx_pending));
                     }
                     Err(e) => {
@@ -7137,8 +7175,16 @@ impl Cluster {
                 // Always strip boot-time disk config so the snapshot's
                 // `last_nk.disk` is authoritative (even when `None`, #1159).
                 let mut m_cfg = strip_disk_config(&node.cfg.config);
+                if let Some(sched) = last.node_schedules.get(idx) {
+                    m_cfg.schedule = sched.clone();
+                }
+                let eff_base_seed = last
+                    .node_base_seeds
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(node.cfg.base_seed);
                 if last_nk.boot_count > 1 {
-                    m_cfg.seed = reboot_seed(node.cfg.base_seed, last_nk.boot_count);
+                    m_cfg.seed = reboot_seed(eff_base_seed, last_nk.boot_count);
                 }
                 let trace = node_traces
                     .get(idx)
@@ -7592,6 +7638,14 @@ impl Cluster {
             node.pending_vsock_responses =
                 last_nk.pending_vsock_responses.iter().cloned().collect();
             node.coverage_carry = last_nk.coverage_carry.clone();
+            if let Some(&bs) = last.node_base_seeds.get(idx) {
+                node.cfg.base_seed = bs;
+            }
+            node.active_schedule = last
+                .node_schedules
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| node.cfg.config.schedule.clone());
             if let Some((_, local_staged)) = staged_disks[idx].take() {
                 node.commit_staged_disk(local_staged)?;
             }
@@ -7602,6 +7656,7 @@ impl Cluster {
             .unwrap_or_else(|| self.config.network.clone());
         self.config.network = net_cfg.clone();
         self.switch = NetSwitch::restore(net_cfg, last.switch.clone());
+        self.switch.set_dynamic_faults(last.dynamic_faults.clone());
         self.cluster_ns = last.cluster_ns;
         self.cluster_step = last.cluster_step;
         // Invalidate prior in-RAM checkpoints because restored machines have
@@ -7874,6 +7929,13 @@ impl Cluster {
             switch: self.switch.snapshot(),
             nodes: node_kfs,
             switch_config: Some(self.switch.config().clone()),
+            node_schedules: self
+                .nodes
+                .iter()
+                .map(|n| n.active_schedule.clone())
+                .collect(),
+            node_base_seeds: self.nodes.iter().map(|n| n.cfg.base_seed).collect(),
+            dynamic_faults: self.switch.dynamic_faults().to_vec(),
         })
     }
 
@@ -8199,6 +8261,9 @@ impl Cluster {
         obs: &mut dyn ClusterObserver,
     ) -> Result<()> {
         self.ensure_not_poisoned()?;
+        if let FaultKind::ApplyBranch { branch } = kind {
+            return self.branch_in_place_observed(branch, obs);
+        }
         let mut net_events = Vec::new();
         let at_ns = self.cluster_ns;
         let mut hooks = ClusterFaultHooks {
@@ -8339,6 +8404,7 @@ impl Cluster {
         };
         let step = kf.step;
         let mut cfg = strip_disk_config(&live.cfg.config);
+        cfg.schedule = live.active_schedule.clone();
         if live.boot_count > 1 {
             cfg.seed = reboot_seed(live.cfg.base_seed, live.boot_count);
         }
@@ -8416,6 +8482,18 @@ impl Cluster {
             // 1. Fire at most one due step-pinned interactive fault at
             //    `(cluster_ns, cluster_step)` so each pinned fault bumps
             //    `cluster_step` identically to `apply_fault_now`.
+            if let Some(branch) = self
+                .switch
+                .peek_next_due_pinned_fault(self.cluster_ns, self.cluster_step)
+                .and_then(|f| match &f.kind {
+                    FaultKind::ApplyBranch { branch } => Some(branch.clone()),
+                    _ => None,
+                })
+            {
+                self.branch_in_place_inner(&branch, Some(obs))?;
+                self.switch.consume_next_pinned_fault();
+                continue;
+            }
             let pinned_fired = {
                 let mut hooks = ClusterFaultHooks {
                     nodes: &mut self.nodes,
@@ -9274,13 +9352,20 @@ impl Cluster {
                 &mut hooks,
             )
         };
-        let fired = !net_events.is_empty() || !fault_actions.is_empty();
+        let had_net_events = !net_events.is_empty();
+        let fired = had_net_events || !fault_actions.is_empty();
         self.flush_net_events(net_events, obs);
+        let mut non_branch_fired = had_net_events;
         for (at_ns, action) in fault_actions {
-            self.apply_fault_action(action, at_ns, net_events)?;
+            if let FaultAction::ApplyBranch(branch) = action {
+                self.branch_in_place_inner(&branch, Some(obs))?;
+            } else {
+                non_branch_fired = true;
+                self.apply_fault_action(action, at_ns, net_events)?;
+            }
         }
         self.flush_net_events(net_events, obs);
-        if fired {
+        if non_branch_fired {
             self.cluster_step += 1;
         }
         fire_res?;
@@ -9359,6 +9444,9 @@ impl Cluster {
             FaultAction::Buggify => self.push_buggify()?,
             FaultAction::VsockResponse(idx, conn_id, resp) => {
                 self.deliver_or_defer_vsock_response(idx, at_ns, conn_id, resp)?;
+            }
+            FaultAction::ApplyBranch(branch) => {
+                self.branch_in_place_inner(&branch, None)?;
             }
         }
         Ok(())
@@ -9574,6 +9662,7 @@ impl Pages for MemPages {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::NemesisConfig;
 
     #[test]
     fn lookahead_respects_per_link_latencies_and_partitions() {
@@ -9752,6 +9841,7 @@ mod tests {
             pending_rx: VecDeque::new(),
             pending_vsock_responses: VecDeque::new(),
             coverage_carry: None,
+            active_schedule: rewind_trace::schedule::Schedule::default(),
         };
         Cluster {
             config: cluster_cfg,
@@ -10174,6 +10264,7 @@ mod tests {
             pending_rx: VecDeque::new(),
             pending_vsock_responses: VecDeque::new(),
             coverage_carry: None,
+            active_schedule: rewind_trace::schedule::Schedule::default(),
         }
     }
 
@@ -10661,5 +10752,58 @@ mod tests {
             "cancelled slice 3 must not leak into slice 4"
         );
         st.leave_slice(4);
+    }
+
+    #[test]
+    fn branch_in_place_rejects_nested_apply_branch_and_bumps_step() {
+        let mut cluster = dummy_local_cluster(None);
+        let initial_step = cluster.cluster_step();
+
+        // Nested ApplyBranch in immediate faults or delayed faults fails closed
+        // without mutating cluster_step or poisoning the cluster.
+        let nested_immediate = BranchConfig {
+            seed: 5,
+            schedule: 7,
+            faults: vec![FaultKind::ApplyBranch {
+                branch: Box::new(BranchConfig::default()),
+            }],
+            ..Default::default()
+        };
+        assert!(cluster.branch_in_place(&nested_immediate).is_err());
+        assert_eq!(cluster.cluster_step(), initial_step);
+
+        let nested_delayed = BranchConfig {
+            seed: 5,
+            schedule: 7,
+            delayed_faults: vec![(
+                100,
+                FaultKind::ApplyBranch {
+                    branch: Box::new(BranchConfig::default()),
+                },
+            )],
+            ..Default::default()
+        };
+        assert!(cluster.branch_in_place(&nested_delayed).is_err());
+        assert_eq!(cluster.cluster_step(), initial_step);
+
+        // Valid branch_in_place without immediate faults still bumps cluster_step
+        // by 1 and updates active_schedule/base_seed so pinned ApplyBranch
+        // replay and keyframe next_pinned_fault_idx boundaries stay exact.
+        let valid = BranchConfig {
+            seed: 42,
+            schedule: 9,
+            delayed_faults: vec![(50_000, FaultKind::Heal)],
+            ..Default::default()
+        };
+        cluster
+            .branch_in_place(&valid)
+            .expect("valid branch_in_place succeeds after rejected nested call");
+        assert_eq!(cluster.cluster_step(), initial_step + 1);
+        assert_eq!(cluster.nodes[0].active_schedule.seed, mix64(9 ^ 0x517c_c1b7_2722_0a95).max(1));
+        assert_eq!(cluster.nodes[0].cfg.base_seed, mix64(42 ^ 1));
+        assert_eq!(
+            cluster.switch.dynamic_faults(),
+            &[(cluster.cluster_ns() + 50_000, FaultKind::Heal)]
+        );
     }
 }

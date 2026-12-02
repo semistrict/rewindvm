@@ -11,11 +11,50 @@
 //! worker.
 
 use std::collections::HashMap;
+use std::str::FromStr;
 
 use rewind_vmm::coverage::{Coverage, KIND_PROBE};
 use serde::{Deserialize, Serialize};
 
 pub use rewind_vmm::coverage::bucket;
+
+/// How sanitizer-coverage (`Point::Edge`) hit counts are bucketed into
+/// exploration features. Explicit `probe!` sites always use full 8-bit AFL
+/// hit-count buckets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeBuckets {
+    /// Presence-only 1-bit edge discovery (`0` vs `>= 1`), preventing
+    /// hit-count jitter in runtime/allocator loops from bloating the corpus
+    /// while preserving full 8-bit AFL hit-count buckets for explicit `probe!`
+    /// sites.
+    #[default]
+    Presence,
+    /// Full 8-bit AFL hit-count buckets (`1, 2, 3, 4-7, 8-15, 16-31, 32-127, 128+`).
+    Afl,
+}
+
+impl EdgeBuckets {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EdgeBuckets::Presence => "presence",
+            EdgeBuckets::Afl => "afl",
+        }
+    }
+}
+
+impl FromStr for EdgeBuckets {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> anyhow::Result<Self> {
+        match s {
+            "presence" => Ok(EdgeBuckets::Presence),
+            "afl" => Ok(EdgeBuckets::Afl),
+            other => {
+                anyhow::bail!("unknown edge_buckets mode {other:?} (expected `presence` or `afl`)")
+            }
+        }
+    }
+}
 
 /// Something a run can reach: a probe, by its name's hash, or an edge of a
 /// module, by the module's key and the edge's index in its counter section.
@@ -34,9 +73,16 @@ pub struct Feature {
     pub bucket: u8,
 }
 
-/// The features a node's coverage sets: its probes', in hash order, then
-/// its edges', in module and index order.
-pub fn features(node: usize, cov: &Coverage) -> Vec<Feature> {
+/// The features a node's coverage sets under `edge_buckets` (and optional
+/// SanCov edge inclusion): explicit `probe!` sites always use full 8-bit AFL
+/// hit-count buckets, while SanCov edges use either 1-bit presence or full AFL
+/// buckets (or are omitted when `include_edges` is `false`).
+pub fn features_with(
+    node: usize,
+    cov: &Coverage,
+    edge_buckets: EdgeBuckets,
+    include_edges: bool,
+) -> Vec<Feature> {
     let node = node as u16;
     let probes = cov
         .sites
@@ -47,6 +93,9 @@ pub fn features(node: usize, cov: &Coverage) -> Vec<Feature> {
             point: Point::Probe(s.hash),
             bucket: bucket(s.hits),
         });
+    if !include_edges {
+        return probes.collect();
+    }
     let edges = cov.edges.iter().flat_map(move |(module, counters)| {
         counters
             .iter()
@@ -58,20 +107,45 @@ pub fn features(node: usize, cov: &Coverage) -> Vec<Feature> {
                     module: *module,
                     index: index as u32,
                 },
-                bucket: bucket(u64::from(c)),
+                bucket: match edge_buckets {
+                    EdgeBuckets::Presence => 1,
+                    EdgeBuckets::Afl => bucket(u64::from(c)),
+                },
             })
     });
     probes.chain(edges).collect()
 }
 
-/// The features every node's coverage sets.
-pub fn cluster_features(coverage: &[Option<Coverage>]) -> Vec<Feature> {
+/// The features a node's coverage sets: its probes', in hash order, then
+/// its edges', in module and index order (using full 8-bit AFL buckets).
+pub fn features(node: usize, cov: &Coverage) -> Vec<Feature> {
+    features_with(node, cov, EdgeBuckets::Afl, true)
+}
+
+/// The features every node's coverage sets under `edge_buckets` and optional
+/// per-node SanCov edge filter (`edge_nodes[node] == true` includes that
+/// node's SanCov edges; `None` includes all nodes).
+pub fn cluster_features_with(
+    coverage: &[Option<Coverage>],
+    edge_buckets: EdgeBuckets,
+    edge_nodes: Option<&[bool]>,
+) -> Vec<Feature> {
     coverage
         .iter()
         .enumerate()
-        .filter_map(|(node, c)| c.as_ref().map(|c| features(node, c)))
+        .filter_map(|(node, c)| {
+            let include_edges = edge_nodes.is_none_or(|mask| mask.get(node).copied().unwrap_or(true));
+            c.as_ref()
+                .map(|c| features_with(node, c, edge_buckets, include_edges))
+        })
         .flatten()
         .collect()
+}
+
+/// The features every node's coverage sets (using full 8-bit AFL buckets on
+/// all nodes).
+pub fn cluster_features(coverage: &[Option<Coverage>]) -> Vec<Feature> {
+    cluster_features_with(coverage, EdgeBuckets::Afl, None)
 }
 
 /// What a run reached first: features no run had set, and among them the
@@ -271,6 +345,86 @@ mod tests {
                 f(1, Point::Edge { module: 7, index: 3 }, 2),
             ]
         );
+    }
+
+    #[test]
+    fn edge_buckets_presence_collapses_edges_and_filters_nodes_without_dropping_probes() {
+        let site = |hash, hits| Site {
+            hash,
+            name: None,
+            kind: KIND_PROBE,
+            state: 0,
+            calls: 0,
+            hits,
+        };
+        let cov_service = Coverage {
+            edges: BTreeMap::from([(7, vec![0, 1, 5, 200])]),
+            sites: BTreeMap::from([(10, site(10, 200))]),
+            ..Coverage::default()
+        };
+        let cov_driver = Coverage {
+            edges: BTreeMap::from([(9, vec![12])]),
+            sites: BTreeMap::from([(20, site(20, 6))]),
+            ..Coverage::default()
+        };
+
+        // Presence mode collapses all non-zero edge hit counts to bucket 1
+        // while keeping full AFL buckets for explicit probes.
+        let presence_all = cluster_features_with(
+            &[Some(cov_service.clone()), Some(cov_driver.clone())],
+            EdgeBuckets::Presence,
+            None,
+        );
+        assert_eq!(
+            presence_all,
+            vec![
+                Feature {
+                    node: 0,
+                    point: Point::Probe(10),
+                    bucket: bucket(200),
+                },
+                Feature {
+                    node: 0,
+                    point: Point::Edge { module: 7, index: 1 },
+                    bucket: 1,
+                },
+                Feature {
+                    node: 0,
+                    point: Point::Edge { module: 7, index: 2 },
+                    bucket: 1,
+                },
+                Feature {
+                    node: 0,
+                    point: Point::Edge { module: 7, index: 3 },
+                    bucket: 1,
+                },
+                Feature {
+                    node: 1,
+                    point: Point::Probe(20),
+                    bucket: bucket(6),
+                },
+                Feature {
+                    node: 1,
+                    point: Point::Edge { module: 9, index: 0 },
+                    bucket: 1,
+                },
+            ]
+        );
+
+        // Node mask `[true, false]` excludes driver SanCov edges while keeping
+        // driver probes and service SanCov edges intact.
+        let service_only = cluster_features_with(
+            &[Some(cov_service), Some(cov_driver)],
+            EdgeBuckets::Presence,
+            Some(&[true, false]),
+        );
+        assert!(service_only.iter().any(|feat| feat.node == 0 && matches!(feat.point, Point::Edge { .. })));
+        assert!(!service_only.iter().any(|feat| feat.node == 1 && matches!(feat.point, Point::Edge { .. })));
+        assert!(service_only.contains(&Feature {
+            node: 1,
+            point: Point::Probe(20),
+            bucket: bucket(6),
+        }));
     }
 
     /// An ELF with a `rewind_sites` section, as a linker lays one out: the

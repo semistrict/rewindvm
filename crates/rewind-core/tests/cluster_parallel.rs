@@ -2029,3 +2029,175 @@ fn interactive_finish_with_inflight_packet_past_horizon_replays_identically() {
         "expected replay to compare at least one keyframe: {replayed:?}"
     );
 }
+
+#[test]
+fn recorded_branch_in_place_replays_and_seeks_deterministically() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("branch-in-place-replay");
+
+    let n0 = node_spec(
+        "n0",
+        "10.0.0.1",
+        "driver",
+        "sleep 0.2; echo post-branch-ok > /tmp/marker; echo MARKER_WRITTEN; read -r _ < /dev/hvc0",
+        0,
+        0,
+    );
+    let n1 = node_spec("n1", "10.0.0.2", "service", "sleep 5", 0, 0);
+    let spec = ClusterSpecFile {
+        name: "branch-in-place-replay".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(10_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![n0, n1],
+    };
+    let opts = ClusterRunOptions {
+        seed: 77,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+    let mut session = ClusterSession::start(
+        tmp.home.clone(),
+        &guest,
+        &spec,
+        PathBuf::from(".").as_path(),
+        &opts,
+    )
+    .expect("start branch-in-place session");
+
+    // Advance past an initial warm prefix and capture a pre-branch keyframe.
+    session
+        .advance(None, Some(100_000_000), None)
+        .expect("advance to 100ms");
+    let _ = session
+        .snapshot(Some("pre-branch".into()))
+        .expect("capture pre-branch keyframe");
+
+    // Apply a branch_in_place mutation carrying schedule + RNG reseed +
+    // BUGGIFY + immediate Pause + delayed Resume (covering dynamic_faults).
+    let branch = rewind_vmm::cluster::BranchConfig {
+        seed: 24,
+        schedule: 23,
+        fault_window: 100_000_000..u64::MAX,
+        jitter_ns: Some(250_000),
+        nemesis: None,
+        buggify_enabled: true,
+        link_overrides: Vec::new(),
+        disk_faults: None,
+        force_buggify: Vec::new(),
+        faults: vec![rewind_vmm::net::FaultKind::Pause { node: 0 }],
+        delayed_faults: vec![(
+            150_000_000,
+            rewind_vmm::net::FaultKind::Resume { node: 0 },
+        )],
+    };
+    session
+        .branch_in_place(&branch)
+        .expect("apply branch_in_place");
+
+    // Capture a post-branch keyframe BEFORE the delayed Resume fires so
+    // `seek_node` below must restore `dynamic_faults` + branched schedule from
+    // this v11 keyframe to wake n0 and write `/tmp/marker`.
+    let _ = session
+        .snapshot(Some("post-branch-paused".into()))
+        .expect("capture post-branch-paused keyframe");
+
+    // Advance until delayed Resume wakes n0 and it writes `/tmp/marker`, then
+    // capture n0's exact step while n0 is still alive on /dev/hvc0.
+    let mut saw_marker = false;
+    for _ in 0..40 {
+        session
+            .advance(Some(50_000_000), None, None)
+            .expect("advance 50ms waiting for MARKER_WRITTEN");
+        let (lines, _) = session
+            .logs("n0", rewind_core::cluster_session::LogStream::Output, 0)
+            .expect("read n0 logs");
+        if lines.iter().any(|l| l.contains("MARKER_WRITTEN")) {
+            saw_marker = true;
+            break;
+        }
+    }
+    assert!(saw_marker, "expected n0 to print MARKER_WRITTEN after delayed Resume");
+    let marker_step = session
+        .status()
+        .expect("query cluster status after MARKER_WRITTEN")
+        .nodes
+        .iter()
+        .find(|n| n.name == "n0")
+        .expect("n0 in status")
+        .step;
+
+    session
+        .send_input("n0", b"GO\n".to_vec())
+        .expect("release n0 exit");
+    let exited = session
+        .wait_exit(Some("n0"), Some(5_000_000_000), None)
+        .expect("wait n0 exit");
+    assert!(
+        exited.exited && exited.exit_code == Some(0),
+        "branch_in_place driver failed: {exited:?}"
+    );
+    let run = session
+        .finish(None, None)
+        .expect("finish branch-in-place session");
+
+    let replayed = run
+        .replay(&tmp.home, CompareMachine::Every)
+        .expect("replay branch-in-place session");
+    assert!(
+        replayed.identical,
+        "recorded branch_in_place session must replay bit-for-bit identically: {replayed:?}"
+    );
+    assert!(
+        replayed.keyframes_compared >= 1,
+        "expected replay to compare final keyframe after branch_in_place: {replayed:?}"
+    );
+
+    // Seek n0 to `marker_step`: restores `post-branch-paused` v11 keyframe,
+    // fires the persisted delayed Resume, and reads `/tmp/marker`.
+    let (mut machine, actual_step) = run
+        .seek_node(&tmp.home, "n0", marker_step)
+        .expect("seek n0 post-branch");
+    assert!(
+        actual_step >= marker_step.saturating_sub(1),
+        "expected seek near step {marker_step}, got {actual_step}"
+    );
+    let marker = rewind_core::inspect::cat_on_machine(
+        &mut machine,
+        actual_step,
+        None,
+        "/tmp/marker",
+    )
+    .expect("cat /tmp/marker after post-branch seek");
+    match marker {
+        rewind_core::inspect::Inspection::Contents(bytes) => {
+            assert_eq!(
+                String::from_utf8_lossy(&bytes).trim(),
+                "post-branch-ok",
+                "post-branch keyframe seek must observe exact branched guest state"
+            );
+        }
+        other => panic!("expected /tmp/marker contents after post-branch seek, got {other:?}"),
+    }
+}

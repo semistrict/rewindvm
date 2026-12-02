@@ -156,6 +156,102 @@ pub enum FaultKind {
         #[serde(default)]
         body: Vec<u8>,
     },
+    /// Applies a full [`BranchConfig`] mutation in place (per-node schedule,
+    /// RNG reseed, disk faults, switch reconfiguration, BUGGIFY, and
+    /// immediate/delayed branch faults) for exact replay of explored lineages.
+    ApplyBranch { branch: Box<BranchConfig> },
+}
+
+fn default_branch_fault_window() -> std::ops::Range<u64> {
+    0..u64::MAX
+}
+
+/// Branch perturbation applied when rewinding a warm cluster via
+/// `Cluster::rewind_with_branch` or mutating in place via
+/// `Cluster::branch_in_place`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchConfig {
+    /// New cluster base seed (derives switch RNG seed, buggify seed, and
+    /// per-node guest kernel RNG reseeds at the branch step).
+    #[serde(default)]
+    pub seed: u64,
+    /// Schedule seed (`0` = unperturbed, `> 0` = per-node schedule + switch
+    /// jitter/nemesis).
+    #[serde(default)]
+    pub schedule: u64,
+    /// Active fault window (cluster virtual nanoseconds).
+    #[serde(default = "default_branch_fault_window")]
+    pub fault_window: std::ops::Range<u64>,
+    /// Optional switch jitter override (ns). When `None` and `schedule != 0`
+    /// with base jitter `0`, defaults to 25% of base latency.
+    #[serde(default)]
+    pub jitter_ns: Option<u64>,
+    /// Effective nemesis configuration for this branch (`None` disables nemesis).
+    #[serde(default)]
+    pub nemesis: Option<NemesisConfig>,
+    /// Whether BUGGIFY is on for this branch.
+    #[serde(default)]
+    pub buggify_enabled: bool,
+    /// Optional directed link mutations (latency, jitter, drop, duplication).
+    #[serde(default)]
+    pub link_overrides: Vec<LinkOverride>,
+    /// Optional deterministic disk fault injection applied to all nodes with
+    /// virtual disks (each node derives a distinct deterministic seed from
+    /// `(disk_faults.seed ^ branch.seed, node_idx)`).
+    #[serde(default)]
+    pub disk_faults: Option<crate::disk::DiskFaultConfig>,
+    /// BUGGIFY sites, by name hash, forced on (`true`) or off where the
+    /// guests have already drawn them, after the branch's seed applies.
+    #[serde(default)]
+    pub force_buggify: Vec<(u64, bool)>,
+    /// Immediate cluster faults applied at the branch moment (partition, heal,
+    /// pause, clog, crash, clock step) after the switch is reconfigured.
+    #[serde(default)]
+    pub faults: Vec<FaultKind>,
+    /// Delayed cluster faults scheduled relative to the branch moment as
+    /// `(delay_ns, kind)` and fired at `cluster_ns + delay_ns`.
+    #[serde(default)]
+    pub delayed_faults: Vec<(u64, FaultKind)>,
+}
+
+impl Default for BranchConfig {
+    fn default() -> Self {
+        Self {
+            seed: 0,
+            schedule: 0,
+            fault_window: default_branch_fault_window(),
+            jitter_ns: None,
+            nemesis: None,
+            buggify_enabled: false,
+            link_overrides: Vec::new(),
+            disk_faults: None,
+            force_buggify: Vec::new(),
+            faults: Vec::new(),
+            delayed_faults: Vec::new(),
+        }
+    }
+}
+
+impl BranchConfig {
+    /// Rejects recursive `FaultKind::ApplyBranch` nested inside a branch's
+    /// immediate or delayed fault lists.
+    pub fn validate_no_nested_apply_branch(&self) -> Result<(), &'static str> {
+        if self
+            .faults
+            .iter()
+            .any(|k| matches!(k, FaultKind::ApplyBranch { .. }))
+        {
+            return Err("nested ApplyBranch inside BranchConfig::faults is not allowed");
+        }
+        if self
+            .delayed_faults
+            .iter()
+            .any(|(_, k)| matches!(k, FaultKind::ApplyBranch { .. }))
+        {
+            return Err("nested ApplyBranch inside BranchConfig::delayed_faults is not allowed");
+        }
+        Ok(())
+    }
 }
 
 fn default_http_ok() -> u16 {
@@ -291,6 +387,8 @@ pub enum FaultAction {
     Buggify,
     /// Deliver an HTTP response over `virtio-vsock` to `(node, conn_id)`.
     VsockResponse(usize, u64, Vec<u8>),
+    /// Apply a full [`BranchConfig`] mutation in place on the cluster.
+    ApplyBranch(Box<BranchConfig>),
 }
 
 /// Inline node lifecycle hooks invoked by [`NetSwitch`] before committing a
@@ -1534,11 +1632,28 @@ impl NetSwitch {
     /// Whether the next step-pinned interactive fault is due at
     /// `(cluster_ns, cluster_step)`.
     pub fn has_due_pinned_fault(&self, cluster_ns: u64, cluster_step: u64) -> bool {
+        self.peek_next_due_pinned_fault(cluster_ns, cluster_step)
+            .is_some()
+    }
+
+    /// Returns the next due step-pinned interactive fault without consuming it,
+    /// so cluster-wide faults like [`FaultKind::ApplyBranch`] can execute
+    /// transactionally before advancing `next_pinned_fault_idx`.
+    pub fn peek_next_due_pinned_fault(
+        &self,
+        cluster_ns: u64,
+        cluster_step: u64,
+    ) -> Option<&ScheduledFault> {
         self.pinned_faults
             .get(self.next_pinned_fault_idx)
-            .is_some_and(|f| {
-                f.at_step.is_some_and(|s| cluster_step >= s) && cluster_ns >= f.at_ns
-            })
+            .filter(|f| f.at_step.is_some_and(|s| cluster_step >= s) && cluster_ns >= f.at_ns)
+    }
+
+    /// Marks the currently peeked step-pinned interactive fault as consumed.
+    pub fn consume_next_pinned_fault(&mut self) {
+        if self.next_pinned_fault_idx < self.pinned_faults.len() {
+            self.next_pinned_fault_idx += 1;
+        }
     }
 
     /// Fires at most one due step-pinned interactive fault at
@@ -2026,6 +2141,9 @@ impl NetSwitch {
                 for (target, conn_id, resp) in out.vsock_responses {
                     actions.push(FaultAction::VsockResponse(target, conn_id, resp));
                 }
+            }
+            FaultKind::ApplyBranch { branch } => {
+                actions.push(FaultAction::ApplyBranch(branch.clone()));
             }
         }
         Ok(())
