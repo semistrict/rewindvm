@@ -387,8 +387,6 @@ pub enum FaultAction {
     Buggify,
     /// Deliver an HTTP response over `virtio-vsock` to `(node, conn_id)`.
     VsockResponse(usize, u64, Vec<u8>),
-    /// Apply a full [`BranchConfig`] mutation in place on the cluster.
-    ApplyBranch(Box<BranchConfig>),
 }
 
 /// Inline node lifecycle hooks invoked by [`NetSwitch`] before committing a
@@ -1694,10 +1692,35 @@ impl NetSwitch {
         res
     }
 
+    /// Returns the next due scripted timed fault if it is a
+    /// [`FaultKind::ApplyBranch`], without consuming it, so the cluster can
+    /// execute the branch inline before advancing `next_timed_fault_idx` or
+    /// running later faults at `<= up_to_ns`.
+    pub fn peek_next_due_timed_apply_branch(&self, up_to_ns: u64) -> Option<Box<BranchConfig>> {
+        self.timed_faults
+            .get(self.next_timed_fault_idx)
+            .filter(|f| f.at_ns <= up_to_ns)
+            .and_then(|f| match &f.kind {
+                FaultKind::ApplyBranch { branch } => Some(branch.clone()),
+                _ => None,
+            })
+    }
+
+    /// Marks the currently peeked scripted timed fault as consumed.
+    pub fn consume_next_timed_fault(&mut self) {
+        if self.next_timed_fault_idx < self.timed_faults.len() {
+            self.next_timed_fault_idx += 1;
+        }
+    }
+
     /// Fires all time-scheduled faults and nemesis ticks due at or before
     /// `up_to_ns`, running `hooks` inline before committing each fault to
     /// switch state and appending committed `(at_ns, FaultAction)` pairs into
     /// `actions` so an error on a later fault preserves the completed prefix.
+    /// Stops immediately (without advancing `next_timed_fault_idx` or running
+    /// dynamic faults/nemesis) upon encountering a due
+    /// [`FaultKind::ApplyBranch`], so the cluster executes the branch in exact
+    /// timeline order before any subsequent fault at `<= up_to_ns`.
     pub fn fire_due_timed_faults_with<H: FaultHooks>(
         &mut self,
         up_to_ns: u64,
@@ -1709,6 +1732,9 @@ impl NetSwitch {
         while let Some(fault) = self.timed_faults.get(self.next_timed_fault_idx).cloned() {
             if fault.at_ns > up_to_ns {
                 break;
+            }
+            if matches!(fault.kind, FaultKind::ApplyBranch { .. }) {
+                return Ok(());
             }
             let mut fault_actions = Vec::new();
             self.apply_fault(fault.at_ns, &fault.kind, events, &mut fault_actions, hooks)?;
@@ -2142,8 +2168,8 @@ impl NetSwitch {
                     actions.push(FaultAction::VsockResponse(target, conn_id, resp));
                 }
             }
-            FaultKind::ApplyBranch { branch } => {
-                actions.push(FaultAction::ApplyBranch(branch.clone()));
+            FaultKind::ApplyBranch { .. } => {
+                // Handled inline by `Cluster` before invoking `NetSwitch::apply_fault`.
             }
         }
         Ok(())

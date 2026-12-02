@@ -2201,3 +2201,208 @@ fn recorded_branch_in_place_replays_and_seeks_deterministically() {
         other => panic!("expected /tmp/marker contents after post-branch seek, got {other:?}"),
     }
 }
+
+/// Regression test for `#2729`, `#2730`, and `#2732`: `ClusterSession::rewind`
+/// with a `BranchConfig` on a single-node local (`NodeBackend::Local`) cluster
+/// must reject nested `ApplyBranch` without poisoning the session, record the
+/// step-pinned `FaultKind::ApplyBranch` and immediate branch `NetEvent`s,
+/// return the live post-branch `cluster_step`, preserve the new branch schedule
+/// in subsequent local keyframes, and replay/seek bit-for-bit identically.
+#[test]
+fn checkpoint_rewind_with_branch_records_and_replays_deterministically() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("checkpoint-rewind-branch-replay");
+
+    let n0 = node_spec(
+        "n0",
+        "10.0.0.1",
+        "driver",
+        "sleep 0.2; echo post-rewind-ok > /tmp/marker; echo MARKER_WRITTEN; read -r _ < /dev/hvc0",
+        0,
+        0,
+    );
+    let spec = ClusterSpecFile {
+        name: "checkpoint-rewind-branch-replay".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(10_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![n0],
+    };
+    let opts = ClusterRunOptions {
+        seed: 77,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+    let mut session = ClusterSession::start(
+        tmp.home.clone(),
+        &guest,
+        &spec,
+        PathBuf::from(".").as_path(),
+        &opts,
+    )
+    .expect("start local checkpoint-rewind session");
+
+    session
+        .advance(None, Some(100_000_000), None)
+        .expect("advance to 100ms");
+    let (cp_name, cp_ns, cp_step) = session
+        .checkpoint(Some("warm".into()))
+        .expect("capture in-RAM checkpoint");
+
+    // Advance beyond the checkpoint so rewind actually rewrites dirty pages.
+    session
+        .advance(Some(50_000_000), None, None)
+        .expect("advance past checkpoint");
+
+    // Nested ApplyBranch must be rejected BEFORE mutating or poisoning session.
+    let invalid_nested = rewind_vmm::cluster::BranchConfig {
+        seed: 5,
+        schedule: 7,
+        faults: vec![rewind_vmm::net::FaultKind::ApplyBranch {
+            branch: Box::new(rewind_vmm::cluster::BranchConfig::default()),
+        }],
+        ..Default::default()
+    };
+    assert!(
+        session.rewind(&cp_name, Some(&invalid_nested)).is_err(),
+        "nested ApplyBranch during checkpoint rewind must fail closed"
+    );
+
+    // Valid rewind with a BranchConfig must succeed on the same live session,
+    // return live post-branch step (cp_step + 1), and deliver immediate NetEvents.
+    let branch = rewind_vmm::cluster::BranchConfig {
+        seed: 24,
+        schedule: 23,
+        fault_window: 100_000_000..u64::MAX,
+        jitter_ns: Some(250_000),
+        nemesis: None,
+        buggify_enabled: true,
+        link_overrides: Vec::new(),
+        disk_faults: None,
+        force_buggify: Vec::new(),
+        faults: vec![rewind_vmm::net::FaultKind::Pause { node: 0 }],
+        delayed_faults: vec![(
+            150_000_000,
+            rewind_vmm::net::FaultKind::Resume { node: 0 },
+        )],
+    };
+    let (rewound_ns, rewound_step, _pages) = session
+        .rewind(&cp_name, Some(&branch))
+        .expect("valid rewind with BranchConfig succeeds after rejected nested call");
+    let st = session.status().expect("status after rewind");
+    assert_eq!(rewound_ns, cp_ns);
+    assert_eq!(rewound_ns, st.cluster_ns);
+    assert_eq!(
+        rewound_step,
+        cp_step + 1,
+        "rewind with BranchConfig must return live post-branch step, not stale pre-branch step"
+    );
+    assert_eq!(rewound_step, st.cluster_step);
+    let (net_events, _) = session.net_events(0);
+    assert!(
+        net_events
+            .iter()
+            .any(|e| matches!(e, NetEvent::NodePause { node: 0, .. })),
+        "rewind with BranchConfig must record immediate branch NetEvents: {net_events:?}"
+    );
+
+    // Capture a post-rewind keyframe BEFORE the delayed Resume fires so both
+    // the new local active_schedule (#2730) and dynamic_faults are persisted.
+    let _ = session
+        .snapshot(Some("post-rewind-paused".into()))
+        .expect("capture post-rewind-paused keyframe");
+
+    let mut saw_marker = false;
+    for _ in 0..40 {
+        session
+            .advance(Some(50_000_000), None, None)
+            .expect("advance 50ms waiting for MARKER_WRITTEN");
+        let (lines, _) = session
+            .logs("n0", rewind_core::cluster_session::LogStream::Output, 0)
+            .expect("read n0 logs");
+        if lines.iter().any(|l| l.contains("MARKER_WRITTEN")) {
+            saw_marker = true;
+            break;
+        }
+    }
+    assert!(
+        saw_marker,
+        "expected n0 to print MARKER_WRITTEN after delayed Resume"
+    );
+    let marker_step = session
+        .status()
+        .expect("query status after MARKER_WRITTEN")
+        .nodes
+        .iter()
+        .find(|n| n.name == "n0")
+        .expect("n0 in status")
+        .step;
+
+    session
+        .send_input("n0", b"GO\n".to_vec())
+        .expect("release n0 exit");
+    let exited = session
+        .wait_exit(Some("n0"), Some(5_000_000_000), None)
+        .expect("wait n0 exit");
+    assert!(
+        exited.exited && exited.exit_code == Some(0),
+        "checkpoint-rewind branch driver failed: {exited:?}"
+    );
+    let run = session
+        .finish(None, None)
+        .expect("finish checkpoint-rewind session");
+
+    let replayed = run
+        .replay(&tmp.home, CompareMachine::Every)
+        .expect("replay checkpoint-rewind session");
+    assert!(
+        replayed.identical,
+        "recorded checkpoint-rewind branch session must replay bit-for-bit identically: {replayed:?}"
+    );
+
+    let (mut machine, actual_step) = run
+        .seek_node(&tmp.home, "n0", marker_step)
+        .expect("seek n0 post-rewind");
+    assert!(
+        actual_step >= marker_step.saturating_sub(1),
+        "expected seek near step {marker_step}, got {actual_step}"
+    );
+    let marker = rewind_core::inspect::cat_on_machine(
+        &mut machine,
+        actual_step,
+        None,
+        "/tmp/marker",
+    )
+    .expect("cat /tmp/marker after post-rewind seek");
+    match marker {
+        rewind_core::inspect::Inspection::Contents(bytes) => {
+            assert_eq!(
+                String::from_utf8_lossy(&bytes).trim(),
+                "post-rewind-ok",
+                "post-rewind keyframe seek must observe exact branched guest state"
+            );
+        }
+        other => panic!("expected /tmp/marker contents after post-rewind seek, got {other:?}"),
+    }
+}

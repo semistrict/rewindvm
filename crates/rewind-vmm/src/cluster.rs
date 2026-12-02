@@ -4976,7 +4976,7 @@ impl Cluster {
     /// Restores a cluster from a chain of [`ClusterKeyframe`]s (full first,
     /// target last).
     pub fn restore(
-        mut config: ClusterConfig,
+        config: ClusterConfig,
         chain: &[ClusterKeyframe],
         pages: &(dyn Pages + Sync),
         node_traces: &[Vec<(u64, Vec<u8>)>],
@@ -5125,7 +5125,6 @@ impl Cluster {
                 .switch_config
                 .clone()
                 .unwrap_or_else(|| config.network.clone());
-            config.network = net_cfg.clone();
             let mut switch = NetSwitch::restore(net_cfg, last.switch.clone());
             switch.set_dynamic_faults(last.dynamic_faults.clone());
             return Ok(Cluster {
@@ -5272,7 +5271,6 @@ impl Cluster {
             .switch_config
             .clone()
             .unwrap_or_else(|| config.network.clone());
-        config.network = net_cfg.clone();
         let mut switch = NetSwitch::restore(net_cfg, last.switch.clone());
         switch.set_dynamic_faults(last.dynamic_faults.clone());
         Ok(Cluster {
@@ -5851,7 +5849,7 @@ impl Cluster {
     /// captured by [`Cluster::checkpoint`], preserving the checkpoint's
     /// original schedule and switch seed.
     pub fn rewind(&mut self, id: ClusterCheckpointId) -> Result<RewindStats> {
-        self.rewind_impl(id, None)
+        self.rewind_impl(id, None, None)
     }
 
     /// Rewinds the cluster back to an in-RAM [`ClusterCheckpointId`] and
@@ -5863,15 +5861,31 @@ impl Cluster {
         id: ClusterCheckpointId,
         branch: &BranchConfig,
     ) -> Result<RewindStats> {
-        self.rewind_impl(id, Some(branch))
+        self.rewind_impl(id, Some(branch), None)
+    }
+
+    /// Like [`Cluster::rewind_with_branch`], delivering all committed immediate
+    /// and zero-delay branch fault events to `obs`.
+    pub fn rewind_with_branch_observed(
+        &mut self,
+        id: ClusterCheckpointId,
+        branch: &BranchConfig,
+        obs: &mut dyn ClusterObserver,
+    ) -> Result<RewindStats> {
+        self.rewind_impl(id, Some(branch), Some(obs))
     }
 
     fn rewind_impl(
         &mut self,
         id: ClusterCheckpointId,
         branch: Option<&BranchConfig>,
+        obs: Option<&mut dyn ClusterObserver>,
     ) -> Result<RewindStats> {
         self.ensure_not_poisoned()?;
+        if let Some(b) = branch {
+            b.validate_no_nested_apply_branch()
+                .map_err(|msg| anyhow!("{msg}"))?;
+        }
         let Some(cp) = self.checkpoints.get(&id) else {
             bail!("unknown, invalidated, or released cluster checkpoint {:?}", id);
         };
@@ -6232,7 +6246,7 @@ impl Cluster {
                                 if let Some(d) = &node.disk {
                                     m.set_disk(d.clone());
                                 }
-                                if let Some(sched) = node_schedules[idx].take() {
+                                if let Some(sched) = node_schedules[idx].clone() {
                                     m.set_schedule(sched);
                                 }
                                 node.meta = Some(NodeMeta::from_machine(m));
@@ -6358,7 +6372,7 @@ impl Cluster {
         self.cluster_step = cp_cluster_step;
         if let Some(b) = branch {
             let mut any_irreversible = true;
-            if let Err(err) = self.branch_switch(b, None, &mut any_irreversible) {
+            if let Err(err) = self.branch_switch(b, obs, &mut any_irreversible) {
                 self.poisoned = Some(format!(
                     "mid-commit branch_switch failure during rewind: {err:#}"
                 ));
@@ -6728,7 +6742,7 @@ impl Cluster {
                         .node_base_seeds
                         .get(idx)
                         .copied()
-                        .unwrap_or(self.nodes[idx].cfg.base_seed);
+                        .unwrap_or(self.config.nodes[idx].base_seed);
                     if last_nk.boot_count > 1 {
                         m_cfg.seed = reboot_seed(eff_base_seed, last_nk.boot_count);
                     }
@@ -7182,7 +7196,7 @@ impl Cluster {
                     .node_base_seeds
                     .get(idx)
                     .copied()
-                    .unwrap_or(node.cfg.base_seed);
+                    .unwrap_or(self.config.nodes[idx].base_seed);
                 if last_nk.boot_count > 1 {
                     m_cfg.seed = reboot_seed(eff_base_seed, last_nk.boot_count);
                 }
@@ -7638,9 +7652,11 @@ impl Cluster {
             node.pending_vsock_responses =
                 last_nk.pending_vsock_responses.iter().cloned().collect();
             node.coverage_carry = last_nk.coverage_carry.clone();
-            if let Some(&bs) = last.node_base_seeds.get(idx) {
-                node.cfg.base_seed = bs;
-            }
+            node.cfg.base_seed = last
+                .node_base_seeds
+                .get(idx)
+                .copied()
+                .unwrap_or(self.config.nodes[idx].base_seed);
             node.active_schedule = last
                 .node_schedules
                 .get(idx)
@@ -7654,7 +7670,6 @@ impl Cluster {
             .switch_config
             .clone()
             .unwrap_or_else(|| self.config.network.clone());
-        self.config.network = net_cfg.clone();
         self.switch = NetSwitch::restore(net_cfg, last.switch.clone());
         self.switch.set_dynamic_faults(last.dynamic_faults.clone());
         self.cluster_ns = last.cluster_ns;
@@ -9337,39 +9352,43 @@ impl Cluster {
         net_events: &mut Vec<NetEvent>,
         obs: &mut dyn ClusterObserver,
     ) -> Result<bool> {
-        let mut fault_actions = Vec::new();
-        let fire_res = {
-            let mut hooks = ClusterFaultHooks {
-                nodes: &mut self.nodes,
-                cluster_ns: self.cluster_ns,
-                min_skew_ns: self.min_skew_ns,
-                dirty_log: self.dirty_log,
+        let mut any_fired = false;
+        loop {
+            let mut fault_actions = Vec::new();
+            let fire_res = {
+                let mut hooks = ClusterFaultHooks {
+                    nodes: &mut self.nodes,
+                    cluster_ns: self.cluster_ns,
+                    min_skew_ns: self.min_skew_ns,
+                    dirty_log: self.dirty_log,
+                };
+                self.switch.fire_due_timed_faults_with(
+                    up_to_ns,
+                    net_events,
+                    &mut fault_actions,
+                    &mut hooks,
+                )
             };
-            self.switch.fire_due_timed_faults_with(
-                up_to_ns,
-                net_events,
-                &mut fault_actions,
-                &mut hooks,
-            )
-        };
-        let had_net_events = !net_events.is_empty();
-        let fired = had_net_events || !fault_actions.is_empty();
-        self.flush_net_events(net_events, obs);
-        let mut non_branch_fired = had_net_events;
-        for (at_ns, action) in fault_actions {
-            if let FaultAction::ApplyBranch(branch) = action {
-                self.branch_in_place_inner(&branch, Some(obs))?;
-            } else {
-                non_branch_fired = true;
+            let batch_fired = !net_events.is_empty() || !fault_actions.is_empty();
+            self.flush_net_events(net_events, obs);
+            for (at_ns, action) in fault_actions {
                 self.apply_fault_action(action, at_ns, net_events)?;
             }
+            self.flush_net_events(net_events, obs);
+            if batch_fired {
+                any_fired = true;
+                self.cluster_step += 1;
+            }
+            fire_res?;
+            if let Some(branch) = self.switch.peek_next_due_timed_apply_branch(up_to_ns) {
+                self.branch_in_place_inner(&branch, Some(obs))?;
+                self.switch.consume_next_timed_fault();
+                any_fired = true;
+                continue;
+            }
+            break;
         }
-        self.flush_net_events(net_events, obs);
-        if non_branch_fired {
-            self.cluster_step += 1;
-        }
-        fire_res?;
-        Ok(fired)
+        Ok(any_fired)
     }
 
     fn apply_fault_action(
@@ -9444,9 +9463,6 @@ impl Cluster {
             FaultAction::Buggify => self.push_buggify()?,
             FaultAction::VsockResponse(idx, conn_id, resp) => {
                 self.deliver_or_defer_vsock_response(idx, at_ns, conn_id, resp)?;
-            }
-            FaultAction::ApplyBranch(branch) => {
-                self.branch_in_place_inner(&branch, None)?;
             }
         }
         Ok(())
@@ -10804,6 +10820,238 @@ mod tests {
         assert_eq!(
             cluster.switch.dynamic_faults(),
             &[(cluster.cluster_ns() + 50_000, FaultKind::Heal)]
+        );
+    }
+
+    #[test]
+    fn rewind_with_branch_rejects_nested_apply_branch_without_poisoning_and_updates_schedule() {
+        let mut cluster = dummy_local_cluster(None);
+        let cp = cluster.checkpoint().expect("capture checkpoint");
+        let cp_step = cluster.cluster_step();
+
+        let nested = BranchConfig {
+            seed: 5,
+            schedule: 7,
+            faults: vec![FaultKind::ApplyBranch {
+                branch: Box::new(BranchConfig::default()),
+            }],
+            ..Default::default()
+        };
+        assert!(
+            cluster.rewind_with_branch(cp, &nested).is_err(),
+            "nested ApplyBranch must fail before mutating or poisoning rewind"
+        );
+        assert!(
+            cluster.poisoned.is_none(),
+            "rejected nested ApplyBranch must not poison the cluster"
+        );
+        assert_eq!(cluster.cluster_step(), cp_step);
+
+        struct NetCollector(Vec<NetEvent>);
+        impl ClusterObserver for NetCollector {
+            fn net_event(&mut self, event: &NetEvent) {
+                self.0.push(event.clone());
+            }
+        }
+        let valid = BranchConfig {
+            seed: 99,
+            schedule: 13,
+            faults: vec![FaultKind::ClogNode {
+                node: 0,
+                until_ns: 1_000,
+                mode: crate::net::ClogMode::default(),
+            }],
+            ..Default::default()
+        };
+        let mut obs = NetCollector(Vec::new());
+        cluster
+            .rewind_with_branch_observed(cp, &valid, &mut obs)
+            .expect("valid rewind_with_branch_observed succeeds after rejected nested call");
+        assert_eq!(cluster.cluster_step(), cp_step + 1);
+        assert_eq!(
+            cluster.nodes[0].active_schedule.seed,
+            mix64(13 ^ 0x517c_c1b7_2722_0a95).max(1)
+        );
+        assert_eq!(cluster.nodes[0].cfg.base_seed, mix64(99 ^ 1));
+        assert!(
+            obs.0.iter().any(|e| matches!(e, NetEvent::Clog { .. })),
+            "rewind_with_branch_observed must deliver immediate branch net events: {:?}",
+            obs.0
+        );
+    }
+
+    #[test]
+    fn timed_apply_branch_runs_before_subsequent_same_timestamp_faults() {
+        use crate::net::ScheduledFault;
+
+        let mut cluster = dummy_local_cluster(None);
+        let mut cluster_n1 = dummy_local_cluster(None);
+        let mut n1 = cluster_n1.nodes.pop().expect("dummy node");
+        #[cfg(target_os = "macos")]
+        {
+            n1.node_idx = 1;
+        }
+        n1.cfg = dummy_node_cfg("n1");
+        cluster.config.nodes.push(n1.cfg.clone());
+        cluster.nodes.push(n1);
+
+        let mut net_cfg = NetSwitchConfig {
+            node_count: 2,
+            latency_ns: 2_000_000,
+            jitter_ns: 0,
+            seed: 11,
+            faults: vec![
+                ScheduledFault {
+                    at_ns: 500,
+                    at_step: None,
+                    kind: FaultKind::ApplyBranch {
+                        branch: Box::new(BranchConfig {
+                            seed: 21,
+                            schedule: 3,
+                            faults: vec![FaultKind::Partition {
+                                groups: vec![vec![0], vec![1]],
+                            }],
+                            ..Default::default()
+                        }),
+                    },
+                },
+                ScheduledFault {
+                    at_ns: 500,
+                    at_step: None,
+                    kind: FaultKind::Heal,
+                },
+            ],
+            ..NetSwitchConfig::default()
+        };
+        cluster.config.network = net_cfg.clone();
+        cluster.switch = NetSwitch::new(net_cfg.clone());
+
+        struct NetCollector(Vec<NetEvent>);
+        impl ClusterObserver for NetCollector {
+            fn net_event(&mut self, event: &NetEvent) {
+                self.0.push(event.clone());
+            }
+        }
+        let mut obs = NetCollector(Vec::new());
+        let mut net_events = Vec::new();
+        let fired = cluster
+            .fire_due_timed_faults_and_apply(500, &mut net_events, &mut obs)
+            .expect("timed ApplyBranch followed by same-timestamp Heal succeeds");
+        assert!(fired);
+        assert!(
+            cluster.switch.snapshot().blocked.is_empty(),
+            "ApplyBranch at t=500 must run BEFORE Heal at t=500 so cluster ends healed"
+        );
+        let part_pos = obs
+            .0
+            .iter()
+            .position(|e| matches!(e, NetEvent::Partition { .. }))
+            .expect("Partition event observed");
+        let heal_pos = obs
+            .0
+            .iter()
+            .position(|e| matches!(e, NetEvent::Heal { .. }))
+            .expect("Heal event observed");
+        assert!(
+            part_pos < heal_pos,
+            "Partition from ApplyBranch must precede Heal in net event stream: {:?}",
+            obs.0
+        );
+
+        // A failing timed ApplyBranch (nested ApplyBranch) must fail closed
+        // without consuming `next_timed_fault_idx`.
+        net_cfg.faults = vec![ScheduledFault {
+            at_ns: 500,
+            at_step: None,
+            kind: FaultKind::ApplyBranch {
+                branch: Box::new(BranchConfig {
+                    faults: vec![FaultKind::ApplyBranch {
+                        branch: Box::new(BranchConfig::default()),
+                    }],
+                    ..Default::default()
+                }),
+            },
+        }];
+        cluster.switch = NetSwitch::new(net_cfg);
+        let mut obs2 = NetCollector(Vec::new());
+        let mut net_events2 = Vec::new();
+        assert!(
+            cluster
+                .fire_due_timed_faults_and_apply(500, &mut net_events2, &mut obs2)
+                .is_err()
+        );
+        assert_eq!(
+            cluster.switch.snapshot().next_timed_fault_idx,
+            0,
+            "failing timed ApplyBranch must leave next_timed_fault_idx unconsumed"
+        );
+    }
+
+    #[test]
+    fn restore_in_place_preserves_base_network_jitter_and_resets_legacy_base_seed() {
+        struct EmptyPages;
+        impl Pages for EmptyPages {
+            fn put_all(&mut self, pages: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
+                Ok(vec![[0u8; 32]; pages.len()])
+            }
+            fn get(&self, _hash: &[u8; 32], out: &mut [u8]) -> Result<()> {
+                out.fill(0);
+                Ok(())
+            }
+        }
+
+        let mut cluster = dummy_local_cluster(None);
+        let orig_base_seed = cluster.config.nodes[0].base_seed;
+        assert_eq!(cluster.config.network.latency_ns, 2_000_000);
+        assert_eq!(cluster.config.network.jitter_ns, 0);
+
+        // Apply a branch with explicit jitter (100_000) and new RNG seed (777),
+        // then capture a keyframe whose switch_config records jitter_ns = 100_000.
+        cluster
+            .branch_in_place(&BranchConfig {
+                seed: 777,
+                schedule: 4,
+                jitter_ns: Some(100_000),
+                ..Default::default()
+            })
+            .expect("apply explicit-jitter branch");
+        assert_eq!(cluster.switch.config().jitter_ns, 100_000);
+        assert_ne!(cluster.nodes[0].cfg.base_seed, orig_base_seed);
+
+        let mut pages = EmptyPages;
+        let mut legacy_kf = cluster
+            .keyframe(&mut pages, None, &[None])
+            .expect("capture keyframe");
+        // Strip v11 node_base_seeds to simulate restoring a pre-v11 legacy snapshot.
+        legacy_kf.node_base_seeds.clear();
+
+        cluster
+            .restore_in_place(&[legacy_kf], &pages, &[Vec::new()])
+            .expect("restore_in_place from legacy keyframe");
+
+        // Regression #2734: legacy snapshot restore must reset node.cfg.base_seed
+        // back to the immutable boot-time config seed, not keep the discarded branch's seed.
+        assert_eq!(
+            cluster.nodes[0].cfg.base_seed, orig_base_seed,
+            "legacy restore_in_place must reset discarded branch base_seed to boot-time seed"
+        );
+
+        // Regression #2733: restore_in_place must NOT overwrite self.config.network.jitter_ns
+        // with the snapshot's branched switch_config (100_000), so a subsequent branch with
+        // jitter_ns = None still derives default latency_ns / 4 (500_000).
+        assert_eq!(cluster.config.network.jitter_ns, 0);
+        cluster
+            .branch_in_place(&BranchConfig {
+                seed: 888,
+                schedule: 5,
+                jitter_ns: None,
+                ..Default::default()
+            })
+            .expect("apply default-jitter branch after restore");
+        assert_eq!(
+            cluster.switch.config().jitter_ns,
+            cluster.config.network.latency_ns / 4,
+            "subsequent branch with jitter_ns=None must derive default jitter from base config.network"
         );
     }
 }

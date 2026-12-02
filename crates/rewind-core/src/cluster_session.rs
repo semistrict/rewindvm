@@ -2772,15 +2772,38 @@ impl ClusterSession {
             .get(name)
             .with_context(|| format!("unknown cluster checkpoint {name:?}"))?
             .clone();
+        struct BranchNetCollector(Vec<NetEvent>);
+        impl ClusterObserver for BranchNetCollector {
+            fn net_event(&mut self, event: &NetEvent) {
+                self.0.push(event.clone());
+            }
+        }
+        let mut branch_events = BranchNetCollector(Vec::new());
         let stats = match branch {
-            Some(b) => self.cluster.rewind_with_branch(cp.id, b)?,
+            Some(b) => self
+                .cluster
+                .rewind_with_branch_observed(cp.id, b, &mut branch_events)?,
             None => self.cluster.rewind(cp.id)?,
         };
         self.cluster.set_node_encoders(&cp.branch.node_encoders);
-        let ns = cp.branch.cluster_ns;
-        let step = cp.branch.cluster_step;
+        let pre_ns = cp.branch.cluster_ns;
+        let pre_step = cp.branch.cluster_step;
         self.apply_branch_state(cp.branch);
-        Ok((ns, step, stats.pages_rewritten))
+        if let Some(b) = branch {
+            self.recorder.net_events.extend(branch_events.0);
+            self.recorded_faults.push(ScheduledFault {
+                at_ns: pre_ns,
+                at_step: Some(pre_step),
+                kind: FaultKind::ApplyBranch {
+                    branch: Box::new(b.clone()),
+                },
+            });
+        }
+        Ok((
+            self.cluster.cluster_ns(),
+            self.cluster.cluster_step(),
+            stats.pages_rewritten,
+        ))
     }
 
     /// Finalizes the session on disk as a standalone, bit-for-bit replayable
