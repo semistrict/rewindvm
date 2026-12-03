@@ -807,10 +807,10 @@ impl Sampler {
                             EdgeBuckets::Presence => None,
                             EdgeBuckets::Afl => carry.and_then(|c| c.edges.get(&mod_key)),
                         };
-                        let chunks = counters.chunks_exact(8);
+                        let (chunks, rem) = counters.as_chunks::<8>();
                         let rem_start = chunks.len() * 8;
-                        for (ci, chunk) in chunks.enumerate() {
-                            let word = u64::from_ne_bytes(chunk.try_into().expect("8 bytes"));
+                        for (ci, chunk) in chunks.iter().enumerate() {
+                            let word = u64::from_ne_bytes(*chunk);
                             if word == 0 {
                                 continue;
                             }
@@ -846,7 +846,7 @@ impl Sampler {
                                 }
                             }
                         }
-                        for (j, &c) in counters[rem_start..].iter().enumerate() {
+                        for (j, &c) in rem.iter().enumerate() {
                             if c == 0 {
                                 continue;
                             }
@@ -2306,6 +2306,10 @@ struct WorkerHandle {
 }
 
 impl WorkerHandle {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "worker spawn and warm-root cache parameters"
+    )]
     fn spawn_and_init(
         exe: &PathBuf,
         base_config: &ClusterConfig,
@@ -7000,6 +7004,8 @@ mod tests {
                     root_until_ns: 500,
                     edge_buckets: eb,
                     edge_node_mask: mask.clone(),
+                    warm_root_dir: None,
+                    save_warm_root: None,
                 },
             )
             .expect("writing init frame");
@@ -8163,6 +8169,8 @@ mod tests {
             None,
             EdgeBuckets::default(),
             Vec::new(),
+            None,
+            None,
         )
             .err()
             .expect("EOF worker must fail startup");
@@ -8390,13 +8398,14 @@ mod tests {
 
         // Warm up past the assertion (emitted immediately) while the guest is
         // still inside its 120ms sleep.
-        let (mut warm, _) =
-            WarmCluster::boot(
-                prep.cluster_config,
-                50_000_000,
-                EdgeBuckets::default(),
-                Vec::new(),
-            )
+        let (mut warm, _) = WarmCluster::boot(
+            prep.cluster_config,
+            50_000_000,
+            EdgeBuckets::default(),
+            Vec::new(),
+            None,
+            None,
+        )
             .expect("warm boot");
         assert!(
             !warm.root_observer.failed_assertions[0].is_empty(),
@@ -9981,11 +9990,32 @@ mod tests {
         std::fs::write(&disk, b"disk-v1").unwrap();
 
         let make_cfg = |seed_byte: u8| {
-            let mut node_cfg = rewind_vmm::Config::default();
-            node_cfg.kernel = kernel.clone();
-            node_cfg.image = Some(image.clone());
-            node_cfg.disk_image = Some(disk.clone());
-            node_cfg.seed = [seed_byte; 32];
+            let node_cfg = rewind_vmm::Config {
+                kernel: kernel.clone(),
+                initrd: Vec::new(),
+                image: Some(image.clone()),
+                mem_bytes: 128 * 1024 * 1024,
+                cmdline: String::new(),
+                seed: [seed_byte; 32],
+                epoch: 1_700_000_000,
+                quantum: 5_000,
+                schedule: rewind_trace::schedule::Schedule::default(),
+                cpu: CpuModel::Host,
+                clock: ClockSource::Exits,
+                preemption: rewind_vmm::Preemption::AtExits,
+                extras: rewind_vmm::Extras::Absent,
+                net: None,
+                fb: None,
+                disk_mib: None,
+                disk_image: Some(disk.clone()),
+                disk_image_hash: None,
+                disk_dir: None,
+                disk_attached: false,
+                nested_kvm: false,
+                coverage: false,
+                virtio_devices: true,
+                virtio_devices_v2: true,
+            };
             ClusterConfig {
                 nodes: vec![ClusterNodeConfig {
                     name: "n0".into(),
@@ -9994,9 +10024,6 @@ mod tests {
                     clock_skew_ns: 0,
                     clock_drift_ppm: 0,
                     base_seed: 0,
-                    disk_faults: DiskFaultConfig::default(),
-                    vsock_port: None,
-                    control_url: None,
                 }],
                 network: NetSwitchConfig::default(),
                 stop_when: StopWhen::All,
