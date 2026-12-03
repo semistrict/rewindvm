@@ -138,14 +138,79 @@ struct rewind_shared {
 	u32 io_head;
 	u32 io_lost;
 	/*
-	 * Interface 8 reserves the remainder of the shared page for monitor
-	 * setup writes (legacy PV net/fb/hid/blk/cov offsets up to 3648) so
-	 * setup never writes past rewind_shared into adjacent .bss.
+	 * Interface 8 reserves 3292..3648 for monitor setup writes (legacy PV
+	 * net/fb/hid/blk/cov offsets up to 3648) so setup never writes past
+	 * rewind_shared into adjacent .bss.
 	 */
-	u8 reserved[PAGE_SIZE - 3292];
+	u8 reserved_monitor[3648 - 3292];
+	/*
+	 * Zero-exit presence-only syscall coverage table published by the
+	 * guest kernel before setup (all zero on kernels before syscall cov).
+	 */
+	u64 syscall_cov_buf;	/* physical address of rewind_syscall_cov */
+	u32 syscall_cov_size;
+	u32 syscall_cov_arch;	/* 1 = x86_64, 2 = aarch64 */
+	u8 reserved_tail[PAGE_SIZE - 3664];
 };
 static_assert(sizeof(struct rewind_shared) == PAGE_SIZE);
 static_assert(offsetof(struct rewind_shared, io_lost) == 3288);
+static_assert(offsetof(struct rewind_shared, syscall_cov_buf) == 3648);
+static_assert(offsetof(struct rewind_shared, syscall_cov_size) == 3656);
+static_assert(offsetof(struct rewind_shared, syscall_cov_arch) == 3660);
+
+/*
+ * Presence-only syscall coverage shared-memory table.
+ *
+ * Separate fixed-capacity open-addressed hash tables for Level 1 (base syscall
+ * nr + outcome) and Level 2 (structured enum/pair/bitmask argument + outcome)
+ * guarantee that noisy or fuzzed Level 2 argument values can never crowd out
+ * Level 1 syscall presence entries.
+ */
+#define REWIND_SYSCALL_COV_MAGIC	0x56435352U	/* "RSCV" little-endian */
+#define REWIND_SYSCALL_COV_VERSION	1U
+#define REWIND_SYSCALL_ARCH_X86_64	1U
+#define REWIND_SYSCALL_ARCH_ARM64	2U
+
+#define REWIND_SYSCALL_L1_CAP		1024U
+#define REWIND_SYSCALL_L1_MAX_USED	768U
+#define REWIND_SYSCALL_L2_CAP		4096U
+#define REWIND_SYSCALL_L2_MAX_USED	3072U
+
+/*
+ * Packed 64-bit syscall coverage key (0 == empty slot):
+ *   bits 63..52 (12 bits): syscall nr (0..4094; 4095 = out-of-range nr)
+ *   bits 51..40 (12 bits): outcome (0 = ok, 1..4095 = -errno)
+ *   bits 39..32 ( 8 bits): kind (always non-zero for valid entries)
+ *   bits 31..0  (32 bits): val (0 for BASE; enum, packed pair, or bit index)
+ */
+#define REWIND_SC_KIND_BASE		1U
+#define REWIND_SC_KIND_ENUM0		2U
+#define REWIND_SC_KIND_ENUM1		3U
+#define REWIND_SC_KIND_PAIR		4U
+#define REWIND_SC_KIND_BIT0		5U
+#define REWIND_SC_KIND_BIT1		6U
+
+struct rewind_syscall_cov_hdr {
+	u32 magic;
+	u32 version;
+	u32 arch;
+	u32 l1_cap;
+	u32 l2_cap;
+	u32 l1_used;
+	u32 l1_dropped;
+	u32 l2_used;
+	u32 l2_dropped;
+	u32 reserved[7];
+};
+static_assert(sizeof(struct rewind_syscall_cov_hdr) == 64);
+
+struct rewind_syscall_cov {
+	struct rewind_syscall_cov_hdr hdr;
+	u64 l1[REWIND_SYSCALL_L1_CAP];
+	u64 l2[REWIND_SYSCALL_L2_CAP];
+};
+static_assert(offsetof(struct rewind_syscall_cov, l1) == 64);
+static_assert(offsetof(struct rewind_syscall_cov, l2) == 64 + REWIND_SYSCALL_L1_CAP * sizeof(u64));
 
 /* Reasons for an interrupt, in rewind_shared.pending. */
 #define REWIND_PENDING_TIMER	BIT(0)	/* the armed timer is due */
@@ -159,10 +224,12 @@ static_assert(offsetof(struct rewind_shared, io_lost) == 3288);
 
 extern struct rewind_shared rewind_shared;
 extern u8 rewind_io_buf[REWIND_IO_BUF_SIZE];
+extern struct rewind_syscall_cov rewind_syscall_cov;
 extern struct console rewind_console;
 extern bool rewind_running;
 
 /* Shared core entrypoints implemented in rewind_common.c. */
+void rewind_common_init_shared(void);
 void rewind_emit(u16 kind, u16 flags, u32 pid, u32 tid, u32 aux,
 		 const void *a, size_t alen, const void *b, size_t blen);
 void rewind_common_dispatch_pending(u32 pending);

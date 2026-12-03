@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 
-use rewind_vmm::coverage::{Coverage, KIND_PROBE};
+use rewind_vmm::coverage::{Coverage, KIND_PROBE, SyscallEntry};
 use serde::{Deserialize, Serialize};
 
 pub use rewind_vmm::coverage::bucket;
@@ -56,12 +56,50 @@ impl FromStr for EdgeBuckets {
     }
 }
 
-/// Something a run can reach: a probe, by its name's hash, or an edge of a
-/// module, by the module's key and the edge's index in its counter section.
+/// Something a run can reach on a node: a probe by its name's hash, an edge of
+/// a module by its key and counter index, or a presence-only guest kernel
+/// syscall target (Level 1 base syscall + outcome, or Level 2 enum/pair/bitmask
+/// argument + outcome).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Point {
     Probe(u64),
-    Edge { module: u64, index: u32 },
+    Edge {
+        module: u64,
+        index: u32,
+    },
+    /// Presence-only guest syscall target (`bucket` is always `1`).
+    ///
+    /// Level 1 (`kind == SC_KIND_BASE`) tracks `(nr, outcome)` where `outcome`
+    /// is `0` for success or `1..=4095` for `-errno`. Level 2 adds structured
+    /// argument selectors: exact masked enum values (`SC_KIND_ENUM0/1`),
+    /// packed 16-bit pairs (`SC_KIND_PAIR`), and per-bit flag decompositions
+    /// (`SC_KIND_BIT0/1`, avoiding `2^N` flag-combination churn).
+    Syscall {
+        nr: u16,
+        outcome: u16,
+        kind: u8,
+        val: u32,
+    },
+}
+
+impl Point {
+    /// Extracts the decoded [`SyscallEntry`] when `self` is [`Point::Syscall`].
+    pub const fn syscall_entry(self) -> Option<SyscallEntry> {
+        match self {
+            Point::Syscall {
+                nr,
+                outcome,
+                kind,
+                val,
+            } => Some(SyscallEntry {
+                nr,
+                outcome,
+                kind,
+                val,
+            }),
+            Point::Probe(_) | Point::Edge { .. } => None,
+        }
+    }
 }
 
 /// One feature: a node's point reached in one bucket.
@@ -75,8 +113,9 @@ pub struct Feature {
 
 /// The features a node's coverage sets under `edge_buckets` (and optional
 /// SanCov edge inclusion): explicit `probe!` sites always use full 8-bit AFL
-/// hit-count buckets, while SanCov edges use either 1-bit presence or full AFL
-/// buckets (or are omitted when `include_edges` is `false`).
+/// hit-count buckets, SanCov edges use either 1-bit presence or full AFL
+/// buckets (or are omitted when `include_edges` is `false`), and guest kernel
+/// syscall targets always use 1-bit presence (`bucket = 1`).
 pub fn features_with(
     node: usize,
     cov: &Coverage,
@@ -84,36 +123,46 @@ pub fn features_with(
     include_edges: bool,
 ) -> Vec<Feature> {
     let node = node as u16;
-    let probes = cov
+    let mut out: Vec<Feature> = cov
         .sites
         .values()
         .filter(|s| s.kind & KIND_PROBE != 0 && s.hits > 0)
-        .map(move |s| Feature {
+        .map(|s| Feature {
             node,
             point: Point::Probe(s.hash),
             bucket: bucket(s.hits),
-        });
-    if !include_edges {
-        return probes.collect();
+        })
+        .collect();
+    if include_edges {
+        out.extend(cov.edges.iter().flat_map(|(module, counters)| {
+            counters
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| **c != 0)
+                .map(move |(index, &c)| Feature {
+                    node,
+                    point: Point::Edge {
+                        module: *module,
+                        index: index as u32,
+                    },
+                    bucket: match edge_buckets {
+                        EdgeBuckets::Presence => 1,
+                        EdgeBuckets::Afl => bucket(u64::from(c)),
+                    },
+                })
+        }));
     }
-    let edges = cov.edges.iter().flat_map(move |(module, counters)| {
-        counters
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| **c != 0)
-            .map(move |(index, &c)| Feature {
-                node,
-                point: Point::Edge {
-                    module: *module,
-                    index: index as u32,
-                },
-                bucket: match edge_buckets {
-                    EdgeBuckets::Presence => 1,
-                    EdgeBuckets::Afl => bucket(u64::from(c)),
-                },
-            })
-    });
-    probes.chain(edges).collect()
+    out.extend(cov.syscalls.entries.iter().map(|entry| Feature {
+        node,
+        point: Point::Syscall {
+            nr: entry.nr,
+            outcome: entry.outcome,
+            kind: entry.kind,
+            val: entry.val,
+        },
+        bucket: 1,
+    }));
+    out
 }
 
 /// The features a node's coverage sets: its probes', in hash order, then
@@ -466,5 +515,57 @@ mod tests {
         let mut bad = elf.clone();
         bad[0x28..0x30].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(sites_in_elf(&bad).is_err());
+    }
+
+    #[test]
+    fn syscall_features_are_presence_only_node_scoped_and_survive_edge_filtering() {
+        use std::collections::BTreeSet;
+        use rewind_vmm::coverage::{SC_KIND_BASE, SC_KIND_ENUM0, SYSCALL_ARCH_X86_64, SyscallCoverage};
+
+        let sc_base = SyscallEntry {
+            nr: 257,
+            outcome: 2,
+            kind: SC_KIND_BASE,
+            val: 0,
+        };
+        let sc_enum = SyscallEntry {
+            nr: 16,
+            outcome: 0,
+            kind: SC_KIND_ENUM0,
+            val: 0x5401,
+        };
+        let cov0 = Coverage {
+            edges: BTreeMap::from([(7, vec![5])]),
+            syscalls: SyscallCoverage {
+                arch: SYSCALL_ARCH_X86_64,
+                entries: BTreeSet::from([sc_base, sc_enum]),
+                l1_dropped: 0,
+                l2_dropped: 0,
+            },
+            ..Coverage::default()
+        };
+        let cov1 = Coverage {
+            syscalls: SyscallCoverage {
+                arch: SYSCALL_ARCH_X86_64,
+                entries: BTreeSet::from([sc_base]),
+                l1_dropped: 0,
+                l2_dropped: 0,
+            },
+            ..Coverage::default()
+        };
+
+        // Even with SanCov edges masked off and AFL edge bucketing enabled,
+        // syscall features stay present, node-scoped, and bucket == 1.
+        let feats = cluster_features_with(
+            &[Some(cov0), Some(cov1)],
+            EdgeBuckets::Afl,
+            Some(&[false, false]),
+        );
+        assert_eq!(feats.len(), 3);
+        assert!(feats.iter().all(|f| f.bucket == 1));
+        let mut virgin = Virgin::default();
+        let nov = virgin.add(&feats);
+        assert_eq!(nov.points.len(), 3);
+        assert_eq!(virgin.points(), 3);
     }
 }

@@ -911,6 +911,8 @@ enum WorkerReq {
     },
     ReadFramebuffer,
     ReadCoverage,
+    ReadSyscallCoverage,
+    ClearSyscallCoverage,
     WriteCoverage {
         offset: usize,
         bytes: Vec<u8>,
@@ -1448,6 +1450,20 @@ fn worker_loop(
                 };
                 WorkerResp::Coverage(Box::new(res))
             }
+            WorkerReq::ReadSyscallCoverage => {
+                let res = match machine.as_ref() {
+                    Some(m) => m.read_syscall_coverage_raw(),
+                    None => Ok(None),
+                };
+                WorkerResp::Coverage(Box::new(res))
+            }
+            WorkerReq::ClearSyscallCoverage => {
+                let res = match machine.as_mut() {
+                    Some(m) => m.clear_syscall_coverage(),
+                    None => Ok(()),
+                };
+                WorkerResp::CoverageWritten(res)
+            }
             WorkerReq::WriteCoverage { offset, bytes } => {
                 let res = match machine.as_mut() {
                     Some(m) => m.write_coverage_region(offset, &bytes),
@@ -1978,6 +1994,8 @@ mod proc_worker {
         },
         ReadFramebuffer,
         ReadCoverage,
+        ReadSyscallCoverage,
+        ClearSyscallCoverage,
         WriteCoverage {
             offset: usize,
             bytes: Vec<u8>,
@@ -2350,6 +2368,8 @@ mod proc_worker {
                 WorkerReq::SendHid { events } => WireReq::SendHid { events },
                 WorkerReq::ReadFramebuffer => WireReq::ReadFramebuffer,
                 WorkerReq::ReadCoverage => WireReq::ReadCoverage,
+                WorkerReq::ReadSyscallCoverage => WireReq::ReadSyscallCoverage,
+                WorkerReq::ClearSyscallCoverage => WireReq::ClearSyscallCoverage,
                 WorkerReq::WriteCoverage { offset, bytes } => {
                     WireReq::WriteCoverage { offset, bytes }
                 }
@@ -2863,6 +2883,20 @@ mod proc_worker {
                         None => Ok(None),
                     };
                     WireResp::Coverage(Box::new(res.map_err(|e| format!("{e:#}"))))
+                }
+                WireReq::ReadSyscallCoverage => {
+                    let res = match if vm_live { machine.as_ref() } else { None } {
+                        Some(m) => m.read_syscall_coverage_raw(),
+                        None => Ok(None),
+                    };
+                    WireResp::Coverage(Box::new(res.map_err(|e| format!("{e:#}"))))
+                }
+                WireReq::ClearSyscallCoverage => {
+                    let res = match if vm_live { machine.as_mut() } else { None } {
+                        Some(m) => m.clear_syscall_coverage(),
+                        None => Ok(()),
+                    };
+                    WireResp::CoverageWritten(res.map_err(|e| format!("{e:#}")))
                 }
                 WireReq::WriteCoverage { offset, bytes } => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
@@ -3936,12 +3970,62 @@ impl LiveNode {
         }
     }
 
+    /// The node's raw guest kernel syscall coverage table bytes, None when
+    /// it has no live VM or the kernel does not publish one.
+    fn read_syscall_coverage_raw(&self) -> Result<Option<Vec<u8>>> {
+        match &self.backend {
+            NodeBackend::Local(opt) => match opt.as_deref() {
+                Some(m) => m.read_syscall_coverage_raw(),
+                None => Ok(None),
+            },
+            NodeBackend::Worker(w) => {
+                if self.meta.is_none() {
+                    return Ok(None);
+                }
+                w.send(WorkerReq::ReadSyscallCoverage)?;
+                match w.recv()? {
+                    WorkerResp::Coverage(res) => *res,
+                    _ => bail!(
+                        "unexpected response to ReadSyscallCoverage from node {}",
+                        self.cfg.name
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Resets the node's guest kernel syscall coverage table in place.
+    fn clear_syscall_coverage(&mut self) -> Result<()> {
+        match &mut self.backend {
+            NodeBackend::Local(opt) => match opt.as_deref_mut() {
+                Some(m) => m.clear_syscall_coverage(),
+                None => Ok(()),
+            },
+            NodeBackend::Worker(w) => {
+                if self.meta.is_none() {
+                    return Ok(());
+                }
+                w.send(WorkerReq::ClearSyscallCoverage)?;
+                match w.recv()? {
+                    WorkerResp::CoverageWritten(res) => res,
+                    _ => bail!(
+                        "unexpected response to ClearSyscallCoverage from node {}",
+                        self.cfg.name
+                    ),
+                }
+            }
+        }
+    }
+
     /// The node's coverage for its current live boot only, without absorbing
     /// carried coverage from earlier crashed boots.
     fn live_coverage(&self) -> Result<Option<Coverage>> {
-        Ok(self
-            .read_coverage_region()?
-            .and_then(|bytes| Coverage::parse(&bytes)))
+        let region = self.read_coverage_region()?;
+        let syscalls = self.read_syscall_coverage_raw()?;
+        Ok(Coverage::parse_with_syscalls(
+            region.as_deref(),
+            syscalls.as_deref(),
+        ))
     }
 
     /// The node's coverage over all its boots: its region now, with what
@@ -8087,6 +8171,29 @@ impl Cluster {
         Ok(())
     }
 
+    /// Resets every live node's guest kernel syscall coverage table and clears
+    /// carried pre-crash syscalls so subsequent runs (e.g. exploration branches
+    /// after a warm root checkpoint) observe only post-reset syscalls.
+    pub fn clear_syscall_coverage(&mut self) -> Result<()> {
+        self.ensure_not_poisoned()?;
+        for node in &mut self.nodes {
+            if let Err(err) = node.clear_syscall_coverage() {
+                self.poisoned = Some(format!(
+                    "mid-commit clear_syscall_coverage failure: {err:#}"
+                ));
+                return Err(err);
+            }
+        }
+        for node in &mut self.nodes {
+            if let Some(carry) = node.coverage_carry.as_deref_mut() {
+                carry.syscalls.entries.clear();
+                carry.syscalls.l1_dropped = 0;
+                carry.syscalls.l2_dropped = 0;
+            }
+        }
+        Ok(())
+    }
+
     /// Zeroes active sanitizer edge counters in every live node's coverage
     /// region and clears carried pre-fork edges so a post-fork divergence trace
     /// detects every subsequent hit even on wrapping 8-bit or already-set
@@ -8114,10 +8221,19 @@ impl Cluster {
                     return Err(err);
                 }
             }
+            if let Err(err) = node.clear_syscall_coverage() {
+                self.poisoned = Some(format!(
+                    "mid-commit clear_edge_counters_for_trace syscall clear failure: {err:#}"
+                ));
+                return Err(err);
+            }
         }
         for node in &mut self.nodes {
             if let Some(carry) = node.coverage_carry.as_deref_mut() {
                 carry.edges.clear();
+                carry.syscalls.entries.clear();
+                carry.syscalls.l1_dropped = 0;
+                carry.syscalls.l2_dropped = 0;
             }
         }
         Ok(())

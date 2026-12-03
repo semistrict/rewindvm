@@ -1326,6 +1326,9 @@ fn handle_worker_op(
                         "features": crate::coverage::features(0, &cov).len(),
                         "edges_taken": cov.edges_reached(),
                         "modules": modules,
+                        "syscalls_reached": cov.syscalls_reached(),
+                        "syscalls": cov.syscalls.formatted(),
+                        "syscalls_dropped": cov.syscalls.total_dropped(),
                         "stats": cov.stats,
                     }),
                 );

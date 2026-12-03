@@ -20,6 +20,7 @@ pub mod checkpoint;
 pub mod cluster;
 pub mod control;
 pub mod coverage;
+pub mod syscall_names;
 pub mod virtio_blk;
 pub mod virtio_console;
 pub mod virtio_fs;
