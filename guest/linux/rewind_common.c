@@ -12,6 +12,7 @@
  * Interactive console I/O uses standard virtio-console (/dev/hvc0).
  */
 
+#include <linux/atomic.h>
 #include <linux/binfmts.h>
 #include <linux/bitops.h>
 #include <linux/clockchips.h>
@@ -1134,35 +1135,32 @@ static inline u32 rewind_sc_hash(u64 key)
 /*
  * Inserts a packed presence key into an open-addressed power-of-two table.
  * Already-present keys return without writing so repeated syscalls dirty no
- * guest pages. Once `max_used` (75% load) is reached, new keys stop inserting
- * and increment `*dropped_ptr` while lookups remain O(1).
+ * guest pages. Bounded linear probing keeps worst-case lookups O(1) without
+ * maintaining a mutable occupancy counter that a host clear could race with.
  */
-static void rewind_sc_insert(u64 *table, u32 cap, u32 max_used,
-			     u32 *used_ptr, u32 *dropped_ptr, u64 key)
+static void rewind_sc_insert(u64 *table, u32 cap, atomic_t *dropped_ptr,
+			     u64 key)
 {
 	u32 mask = cap - 1;
 	u32 idx = rewind_sc_hash(key) & mask;
-	u32 step, used;
+	u32 limit = cap < REWIND_SYSCALL_MAX_PROBE ? cap : REWIND_SYSCALL_MAX_PROBE;
+	u32 step;
 
-	for (step = 0; step < cap; step++) {
+	for (step = 0; step < limit; step++) {
 		u32 slot = (idx + step) & mask;
 		u64 cur = READ_ONCE(table[slot]);
 
 		if (cur == key)
 			return;
 		if (cur == 0) {
-			used = READ_ONCE(*used_ptr);
-			if (used >= max_used) {
-				WRITE_ONCE(*dropped_ptr,
-					   READ_ONCE(*dropped_ptr) + 1);
+			u64 prev = cmpxchg64(&table[slot], 0, key);
+
+			if (prev == 0 || prev == key)
 				return;
-			}
-			WRITE_ONCE(table[slot], key);
-			WRITE_ONCE(*used_ptr, used + 1);
-			return;
 		}
 	}
-	WRITE_ONCE(*dropped_ptr, READ_ONCE(*dropped_ptr) + 1);
+	if (READ_ONCE(table[idx]) != 0)
+		atomic_inc(dropped_ptr);
 }
 
 static void rewind_syscall_cov_enter(struct pt_regs *regs, long id)
@@ -1277,7 +1275,6 @@ static void rewind_syscall_cov_enter(struct pt_regs *regs, long id)
 
 static void rewind_syscall_cov_exit(long id, long ret)
 {
-	unsigned long irqflags;
 	u16 nr, outcome;
 	u8 count, i;
 	bool match;
@@ -1294,10 +1291,7 @@ static void rewind_syscall_cov_exit(long id, long ret)
 	match = (current->rewind_sc_nr == (s32)id);
 	count = match ? min_t(u8, current->rewind_sc_count, 2) : 0;
 
-	local_irq_save(irqflags);
 	rewind_sc_insert(rewind_syscall_cov.l1, REWIND_SYSCALL_L1_CAP,
-			 REWIND_SYSCALL_L1_MAX_USED,
-			 &rewind_syscall_cov.hdr.l1_used,
 			 &rewind_syscall_cov.hdr.l1_dropped,
 			 rewind_sc_key(nr, outcome, REWIND_SC_KIND_BASE, 0));
 
@@ -1312,21 +1306,16 @@ static void rewind_syscall_cov_exit(long id, long ret)
 				val &= val - 1;
 				rewind_sc_insert(rewind_syscall_cov.l2,
 						 REWIND_SYSCALL_L2_CAP,
-						 REWIND_SYSCALL_L2_MAX_USED,
-						 &rewind_syscall_cov.hdr.l2_used,
 						 &rewind_syscall_cov.hdr.l2_dropped,
 						 rewind_sc_key(nr, outcome, kind, bit));
 			}
 		} else if (kind != 0) {
 			rewind_sc_insert(rewind_syscall_cov.l2,
 					 REWIND_SYSCALL_L2_CAP,
-					 REWIND_SYSCALL_L2_MAX_USED,
-					 &rewind_syscall_cov.hdr.l2_used,
 					 &rewind_syscall_cov.hdr.l2_dropped,
 					 rewind_sc_key(nr, outcome, kind, (u32)val));
 		}
 	}
-	local_irq_restore(irqflags);
 
 	current->rewind_sc_nr = -1;
 	current->rewind_sc_count = 0;

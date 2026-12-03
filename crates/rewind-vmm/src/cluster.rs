@@ -8173,10 +8173,21 @@ impl Cluster {
 
     /// Resets every live node's guest kernel syscall coverage table and clears
     /// carried pre-crash syscalls so subsequent runs (e.g. exploration branches
-    /// after a warm root checkpoint) observe only post-reset syscalls.
+    /// after a warm root checkpoint) observe only post-reset syscalls. Stages
+    /// validated ranges for every node before clearing any node.
     pub fn clear_syscall_coverage(&mut self) -> Result<()> {
         self.ensure_not_poisoned()?;
-        for node in &mut self.nodes {
+        let mut plan: Vec<bool> = Vec::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            let valid = node
+                .read_syscall_coverage_raw()?
+                .is_some_and(|raw| crate::coverage::validate_syscall_cov_bytes(&raw));
+            plan.push(valid);
+        }
+        for (node, clear) in self.nodes.iter_mut().zip(plan) {
+            if !clear {
+                continue;
+            }
             if let Err(err) = node.clear_syscall_coverage() {
                 self.poisoned = Some(format!(
                     "mid-commit clear_syscall_coverage failure: {err:#}"
@@ -8201,15 +8212,18 @@ impl Cluster {
     /// fail-closed if a write fails mid-commit (#1588).
     pub fn clear_edge_counters_for_trace(&mut self) -> Result<()> {
         self.ensure_not_poisoned()?;
-        let mut plan: Vec<usize> = Vec::with_capacity(self.nodes.len());
+        let mut plan: Vec<(usize, bool)> = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
             let len = match node.read_coverage_region()? {
                 Some(region) => crate::coverage::active_counters_len(&region),
                 None => 0,
             };
-            plan.push(len);
+            let clear_sc = node
+                .read_syscall_coverage_raw()?
+                .is_some_and(|raw| crate::coverage::validate_syscall_cov_bytes(&raw));
+            plan.push((len, clear_sc));
         }
-        for (node, len) in self.nodes.iter_mut().zip(plan) {
+        for (node, (len, clear_sc)) in self.nodes.iter_mut().zip(plan) {
             if len > 0 {
                 let zeros = vec![0u8; len];
                 if let Err(err) =
@@ -8221,7 +8235,9 @@ impl Cluster {
                     return Err(err);
                 }
             }
-            if let Err(err) = node.clear_syscall_coverage() {
+            if clear_sc
+                && let Err(err) = node.clear_syscall_coverage()
+            {
                 self.poisoned = Some(format!(
                     "mid-commit clear_edge_counters_for_trace syscall clear failure: {err:#}"
                 ));

@@ -9,6 +9,7 @@
 #ifndef _REWIND_COMMON_H
 #define _REWIND_COMMON_H
 
+#include <linux/atomic.h>
 #include <linux/bits.h>
 #include <linux/build_bug.h>
 #include <linux/stddef.h>
@@ -172,9 +173,8 @@ static_assert(offsetof(struct rewind_shared, syscall_cov_arch) == 3660);
 #define REWIND_SYSCALL_ARCH_ARM64	2U
 
 #define REWIND_SYSCALL_L1_CAP		1024U
-#define REWIND_SYSCALL_L1_MAX_USED	768U
 #define REWIND_SYSCALL_L2_CAP		4096U
-#define REWIND_SYSCALL_L2_MAX_USED	3072U
+#define REWIND_SYSCALL_MAX_PROBE	64U
 
 /*
  * Packed 64-bit syscall coverage key (0 == empty slot):
@@ -196,13 +196,14 @@ struct rewind_syscall_cov_hdr {
 	u32 arch;
 	u32 l1_cap;
 	u32 l2_cap;
-	u32 l1_used;
-	u32 l1_dropped;
-	u32 l2_used;
-	u32 l2_dropped;
-	u32 reserved[7];
+	atomic_t l1_dropped;
+	atomic_t l2_dropped;
+	u32 reserved[9];
 };
 static_assert(sizeof(struct rewind_syscall_cov_hdr) == 64);
+static_assert(sizeof(atomic_t) == sizeof(u32));
+static_assert(offsetof(struct rewind_syscall_cov_hdr, l1_dropped) == 20);
+static_assert(offsetof(struct rewind_syscall_cov_hdr, l2_dropped) == 24);
 
 struct rewind_syscall_cov {
 	struct rewind_syscall_cov_hdr hdr;

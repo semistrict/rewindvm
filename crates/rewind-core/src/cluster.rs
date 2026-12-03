@@ -26,7 +26,7 @@ use rewind_trace::schedule::StallMax;
 use rewind_trace::stop::Stop as TraceStop;
 use rewind_trace::verdict::{FailedAssertion, Reason, Verdict};
 use rewind_trace::{Event, EventKind, Trace, TraceWriter};
-use rewind_vmm::coverage::Coverage;
+use rewind_vmm::coverage::{Coverage, LegacyCoverageV11};
 use rewind_vmm::cluster::{
     Cluster, ClusterConfig, ClusterKeyframe, ClusterNodeConfig, ClusterObserver, ClusterStop,
     DEFAULT_SLICE_NS, NodeRole, StopWhen,
@@ -63,6 +63,7 @@ const CKF_VERSION_V7: u32 = 7;
 const CKF_VERSION_V8: u32 = 8;
 const CKF_VERSION_V9: u32 = 9;
 const CKF_VERSION_V10: u32 = 10;
+const CKF_VERSION_V11: u32 = 11;
 /// The layout after the header. 3: pre-CoW-disk keyframe bincode. 4: CoW-disk
 /// keyframe bincode, before coverage. 7: CoW-disk keyframe bincode followed by
 /// each node's coverage carried from earlier boots in the v3 coverage layout
@@ -75,8 +76,10 @@ const CKF_VERSION_V10: u32 = 10;
 /// `virtio-rng` snapshots. 11: v10 followed by [`ClusterBranchExtension`]
 /// preserving active per-node schedules, per-node reboot base seeds, and
 /// pending delayed branch faults across keyframe and snapshot restores.
-/// Unshipped dev versions 5 and 6 are rejected fail-closed.
-const CKF_VERSION: u32 = 11;
+/// 12: v11 with [`Coverage`] carries including presence-only guest syscall
+/// coverage (`syscalls`); v7..v11 decode pre-syscall [`LegacyCoverageV11`]
+/// carries explicitly. Unshipped dev versions 5 and 6 are rejected fail-closed.
+const CKF_VERSION: u32 = 12;
 
 /// Historical `.ckf` v9 / saved snapshot v9 extension carrying the 6-device
 /// [`rewind_vmm::virtio_mmio::VirtioDevicesSnapshotV1`] layout.
@@ -323,6 +326,16 @@ pub(crate) fn keyframe_carries(ckf: &ClusterKeyframe) -> Vec<Option<Box<Coverage
     ckf.nodes.iter().map(|n| n.coverage_carry.clone()).collect()
 }
 
+/// Converts pre-v12 positional bincode crash carries into [`Coverage`].
+pub(crate) fn convert_legacy_carries(
+    carries: Vec<Option<Box<LegacyCoverageV11>>>,
+) -> Vec<Option<Box<Coverage>>> {
+    carries
+        .into_iter()
+        .map(|c| c.map(|old| Box::new(Coverage::from(*old))))
+        .collect()
+}
+
 /// Puts `carries` back into `ckf`'s nodes.
 pub(crate) fn restore_carries(
     ckf: &mut ClusterKeyframe,
@@ -388,10 +401,16 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             .expect("four bytes"),
     );
     match version {
-        CKF_VERSION => {
+        CKF_VERSION | CKF_VERSION_V11 => {
             let mut rest = &bytes[header_len..];
             let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
-            let carries: Vec<Option<Box<Coverage>>> = bincode::deserialize_from(&mut rest)?;
+            let carries: Vec<Option<Box<Coverage>>> = if version == CKF_VERSION {
+                bincode::deserialize_from(&mut rest)?
+            } else {
+                let legacy: Vec<Option<Box<LegacyCoverageV11>>> =
+                    bincode::deserialize_from(&mut rest)?;
+                convert_legacy_carries(legacy)
+            };
             let switch_cfg_json: Option<String> = bincode::deserialize_from(&mut rest)?;
             let virtio_ext: ClusterVirtioExtension = bincode::deserialize_from(&mut rest)?;
             let branch_ext: ClusterBranchExtension = bincode_deserialize_exact(rest)?;
@@ -410,7 +429,9 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
         CKF_VERSION_V10 | CKF_VERSION_V9 => {
             let mut rest = &bytes[header_len..];
             let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
-            let carries: Vec<Option<Box<Coverage>>> = bincode::deserialize_from(&mut rest)?;
+            let legacy_carries: Vec<Option<Box<LegacyCoverageV11>>> =
+                bincode::deserialize_from(&mut rest)?;
+            let carries = convert_legacy_carries(legacy_carries);
             let switch_cfg_json: Option<String> = bincode::deserialize_from(&mut rest)?;
             let virtio_ext: ClusterVirtioExtension = if version == CKF_VERSION_V9 {
                 let v9: ClusterVirtioExtensionV9 = bincode_deserialize_exact(rest)?;
@@ -432,7 +453,9 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
         CKF_VERSION_V8 => {
             let mut rest = &bytes[header_len..];
             let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
-            let carries: Vec<Option<Box<Coverage>>> = bincode::deserialize_from(&mut rest)?;
+            let legacy_carries: Vec<Option<Box<LegacyCoverageV11>>> =
+                bincode::deserialize_from(&mut rest)?;
+            let carries = convert_legacy_carries(legacy_carries);
             let switch_cfg_json: Option<String> = bincode_deserialize_exact(rest)?;
             ckf.switch_config = switch_cfg_json
                 .map(|json| {
@@ -447,7 +470,9 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
         CKF_VERSION_V7 => {
             let mut rest = &bytes[header_len..];
             let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
-            let carries: Vec<Option<Box<Coverage>>> = bincode_deserialize_exact(rest)?;
+            let legacy_carries: Vec<Option<Box<LegacyCoverageV11>>> =
+                bincode_deserialize_exact(rest)?;
+            let carries = convert_legacy_carries(legacy_carries);
             restore_carries(&mut ckf, carries)?;
             validate_keyframe(&ckf)?;
             Ok(DecodedKeyframeFile::Current(Box::new(ckf)))
@@ -5455,16 +5480,57 @@ mod keyframe_file_tests {
         }
     }
 
-    /// A node's coverage carried from earlier boots survives the v7 file.
+    /// A node's coverage carried from earlier boots (including syscall
+    /// coverage) survives v12 round-trip, and pre-v12 keyframes with non-empty
+    /// legacy carries decode cleanly in both restore and GC.
     #[test]
     fn a_keyframe_file_keeps_the_coverage_carry() {
         let mut carry = Coverage::default();
         carry.edges.insert(0xa, vec![0, 0, 0, 5]);
+        carry.syscalls.arch = rewind_vmm::coverage::SYSCALL_ARCH_X86_64;
+        carry.syscalls.entries.insert(rewind_vmm::coverage::SyscallEntry {
+            nr: 257,
+            outcome: 2,
+            kind: rewind_vmm::coverage::SC_KIND_BASE,
+            val: 0,
+        });
         let bytes = encode_keyframe(&keyframe(Some(Box::new(carry.clone())))).expect("encoding");
         let back = decode_keyframe(&bytes).expect("decoding");
         assert_eq!(back.nodes[0].coverage_carry.as_deref(), Some(&carry));
         assert_eq!(back.nodes[0].boot_count, 2);
-        decode_keyframe_live_assets(&bytes).expect("gc accepts valid v7");
+        decode_keyframe_live_assets(&bytes).expect("gc accepts valid v12");
+
+        // Legacy v7..v11 keyframes with a non-empty pre-syscall crash carry
+        // decode without misreading trailing metadata as syscall coverage.
+        let mut legacy = LegacyCoverageV11::default();
+        legacy.edges.insert(0xa, vec![1, 2, 3]);
+        let expected_legacy = Coverage::from(legacy.clone());
+        let legacy_carries = vec![Some(Box::new(legacy))];
+        let kf = keyframe(None);
+
+        let mut v7 = CKF_MAGIC.to_vec();
+        v7.extend_from_slice(&CKF_VERSION_V7.to_le_bytes());
+        v7.extend_from_slice(&bincode::serialize(&kf).expect("v7 body"));
+        v7.extend_from_slice(&bincode::serialize(&legacy_carries).expect("v7 carry"));
+        let back_v7 = decode_keyframe(&v7).expect("decode legacy v7 carry");
+        assert_eq!(back_v7.nodes[0].coverage_carry.as_deref(), Some(&expected_legacy));
+        decode_keyframe_live_assets(&v7).expect("gc accepts legacy v7 carry");
+
+        let mut v11 = CKF_MAGIC.to_vec();
+        v11.extend_from_slice(&CKF_VERSION_V11.to_le_bytes());
+        v11.extend_from_slice(&bincode::serialize(&kf).expect("v11 body"));
+        v11.extend_from_slice(&bincode::serialize(&legacy_carries).expect("v11 carry"));
+        v11.extend_from_slice(&bincode::serialize(&None::<String>).expect("v11 sc"));
+        v11.extend_from_slice(&bincode::serialize(&extract_virtio_ext(&kf)).expect("v11 virtio"));
+        v11.extend_from_slice(
+            &bincode::serialize(&extract_branch_ext(&kf).expect("v11 branch")).expect("bincode"),
+        );
+        let back_v11 = decode_keyframe(&v11).expect("decode legacy v11 carry");
+        assert_eq!(
+            back_v11.nodes[0].coverage_carry.as_deref(),
+            Some(&expected_legacy)
+        );
+        decode_keyframe_live_assets(&v11).expect("gc accepts legacy v11 carry");
     }
 
     /// A file written before coverage regions, version 4, is the keyframe's

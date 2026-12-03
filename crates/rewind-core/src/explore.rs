@@ -819,6 +819,24 @@ impl SancovSampling {
     }
 }
 
+fn effective_branch_sample_ns(
+    has_syscall_cov: bool,
+    any_edge_enabled: bool,
+    sancov_sampling: &mut SancovSampling,
+    sample_ns: Option<u64>,
+    sancov_seen: bool,
+) -> Option<u64> {
+    if has_syscall_cov {
+        sample_ns
+    } else if any_edge_enabled {
+        sancov_sampling.effective_sample_ns(sample_ns, sancov_seen)
+    } else if sancov_sampling.runs_since_check == 0 {
+        sample_ns
+    } else {
+        None
+    }
+}
+
 /// Runs `cluster` until `until_ns` (or its end), pausing at every multiple
 /// of `sample_ns` to sample its coverage. Pausing changes nothing about the
 /// run: a cluster run in pieces is the same run.
@@ -870,10 +888,11 @@ struct WarmCluster {
     forks: ForkCache<ClusterCheckpointId>,
     /// Tracks whether any guest has registered sancov edge counters.
     sancov_sampling: SancovSampling,
-    /// True once a run has observed syscall coverage without explicit probes,
-    /// keeping periodic sampling on so uninstrumented workloads capture
-    /// accurate cluster-virtual discovery times for syscall targets.
-    syscall_only_sampling: bool,
+    /// Immutable boot-time flag set when the guest kernel exposes
+    /// `rewind_syscall_cov`. Because syscall entries have no guest-logged
+    /// timestamps, periodic sampling stays unconditionally enabled on every
+    /// branch rather than depending on prior runs on this worker.
+    has_syscall_cov: bool,
     /// How SanCov (`Point::Edge`) hit counts are bucketed inside this worker.
     edge_buckets: EdgeBuckets,
     /// Per-node mask enabling SanCov edge scoring (`empty` = all nodes).
@@ -1221,16 +1240,13 @@ impl WarmCluster {
         };
         let any_edge_enabled =
             self.edge_node_mask.is_empty() || self.edge_node_mask.iter().any(|&on| on);
-        let effective_sample_ns = if self.syscall_only_sampling {
-            sample_ns
-        } else if any_edge_enabled {
-            self.sancov_sampling
-                .effective_sample_ns(sample_ns, sancov_seen)
-        } else if self.sancov_sampling.runs_since_check == 0 {
-            sample_ns
-        } else {
-            None
-        };
+        let effective_sample_ns = effective_branch_sample_ns(
+            self.has_syscall_cov,
+            any_edge_enabled,
+            &mut self.sancov_sampling,
+            sample_ns,
+            sancov_seen,
+        );
         let rewind_us = t_rewind.elapsed().as_micros() as u64;
         let mut trace_enabled = false;
         let mut actual_fork_ns = capture_trace_from_ns.unwrap_or(0);
@@ -1408,16 +1424,6 @@ impl WarmCluster {
         };
         let coverage = sampler.finish(&self.cluster, &observer.lifecycle_resets)?;
         self.sancov_sampling.record_run(&coverage.stats);
-        let has_explicit_probes = coverage
-            .features
-            .iter()
-            .any(|(f, _)| matches!(f.point, Point::Probe(_)))
-            || !coverage.max_values.is_empty();
-        let has_syscalls = coverage
-            .features
-            .iter()
-            .any(|(f, _)| matches!(f.point, Point::Syscall { .. }));
-        self.syscall_only_sampling = has_syscalls && !has_explicit_probes;
         let (seed, schedule) = steps.last().map_or((0, 0), |(_, b)| (b.seed, b.schedule));
         Ok(RunResult {
             outcome: BranchOutcome {
@@ -1482,6 +1488,10 @@ impl WarmCluster {
         // clean post-root baseline.
         cluster.enable_switch_coverage();
         cluster.clear_syscall_coverage()?;
+        let has_syscall_cov = cluster
+            .coverage()?
+            .iter()
+            .any(|cov| cov.as_ref().is_some_and(|c| c.syscalls.arch != 0));
         let root = cluster.checkpoint()?;
         let root_ns = cluster.cluster_ns();
         let root_vm_gens = cluster.node_vm_gens();
@@ -1496,7 +1506,7 @@ impl WarmCluster {
                 stop_when,
                 forks: ForkCache::default(),
                 sancov_sampling: SancovSampling::default(),
-                syscall_only_sampling: false,
+                has_syscall_cov,
                 edge_buckets,
                 edge_node_mask,
             },
@@ -6636,6 +6646,24 @@ mod tests {
         worker2.record_run(&probe_only);
         assert_eq!(worker2.effective_sample_ns(sample_ns, true), sample_ns);
         assert_eq!(worker2.effective_sample_ns(sample_ns, false), sample_ns);
+
+        // With guest syscall coverage active at boot, sampling cadence never
+        // backs off after a probe-only branch on a worker regardless of prior
+        // worker history or edge masks.
+        let mut sc_worker = SancovSampling::default();
+        assert_eq!(
+            effective_branch_sample_ns(true, true, &mut sc_worker, sample_ns, false),
+            sample_ns
+        );
+        sc_worker.record_run(&probe_only);
+        assert_eq!(
+            effective_branch_sample_ns(true, true, &mut sc_worker, sample_ns, false),
+            sample_ns
+        );
+        assert_eq!(
+            effective_branch_sample_ns(true, false, &mut sc_worker, sample_ns, false),
+            sample_ns
+        );
     }
 
     /// Finding #1294: organic rarity checks a point's earliest hit time

@@ -408,7 +408,7 @@ pub const SYSCALL_ARCH_ARM64: u32 = 2;
 
 /// Byte length of `struct rewind_syscall_cov_hdr`.
 pub const SYSCALL_COV_HDR_LEN: usize = 64;
-/// Byte offset where mutable counters and hash tables start (`l1_used` onward),
+/// Byte offset where mutable counters and hash tables start (`l1_dropped` onward),
 /// preserved across monitor-side resets while keeping `magic`/`version`/`arch`/`l1_cap`/`l2_cap`.
 pub const SYSCALL_COV_CLEAR_OFFSET: usize = 20;
 /// Upper bound on guest-advertised `syscall_cov_size` (256 KiB).
@@ -427,10 +427,63 @@ const SYSCALL_HDR_VERSION: usize = 4;
 const SYSCALL_HDR_ARCH: usize = 8;
 const SYSCALL_HDR_L1_CAP: usize = 12;
 const SYSCALL_HDR_L2_CAP: usize = 16;
-const SYSCALL_HDR_L1_USED: usize = 20;
-const SYSCALL_HDR_L1_DROPPED: usize = 24;
-const SYSCALL_HDR_L2_USED: usize = 28;
-const SYSCALL_HDR_L2_DROPPED: usize = 32;
+const SYSCALL_HDR_L1_DROPPED: usize = 20;
+const SYSCALL_HDR_L2_DROPPED: usize = 24;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ValidatedSyscallCovHeader {
+    arch: u32,
+    l1_cap: usize,
+    l2_cap: usize,
+    l1_bytes: usize,
+    expected_len: usize,
+}
+
+/// Single authoritative validator for `struct rewind_syscall_cov_hdr`, shared
+/// by [`SyscallCoverage::parse`], [`crate::Machine::read_syscall_coverage_raw`],
+/// and [`crate::Machine::clear_syscall_coverage`].
+fn validate_syscall_cov_header(
+    hdr: &[u8],
+    advertised_size: usize,
+) -> Option<ValidatedSyscallCovHeader> {
+    if hdr.len() < SYSCALL_COV_HDR_LEN
+        || !(SYSCALL_COV_HDR_LEN..=SYSCALL_COV_MAX_SIZE).contains(&advertised_size)
+    {
+        return None;
+    }
+    if u32_at(hdr, SYSCALL_HDR_MAGIC) != SYSCALL_COV_MAGIC
+        || u32_at(hdr, SYSCALL_HDR_VERSION) != SYSCALL_COV_VERSION
+    {
+        return None;
+    }
+    let arch = u32_at(hdr, SYSCALL_HDR_ARCH);
+    let l1_cap = u32_at(hdr, SYSCALL_HDR_L1_CAP) as usize;
+    let l2_cap = u32_at(hdr, SYSCALL_HDR_L2_CAP) as usize;
+    if !l1_cap.is_power_of_two() || !l2_cap.is_power_of_two() {
+        return None;
+    }
+    let l1_bytes = l1_cap.checked_mul(8)?;
+    let l2_bytes = l2_cap.checked_mul(8)?;
+    let expected_len = SYSCALL_COV_HDR_LEN
+        .checked_add(l1_bytes)?
+        .checked_add(l2_bytes)?;
+    if advertised_size != expected_len {
+        return None;
+    }
+    Some(ValidatedSyscallCovHeader {
+        arch,
+        l1_cap,
+        l2_cap,
+        l1_bytes,
+        expected_len,
+    })
+}
+
+/// Returns `true` when `bytes` holds a valid `struct rewind_syscall_cov` header
+/// whose capacity-derived byte length matches `bytes.len()`.
+pub(crate) fn validate_syscall_cov_bytes(bytes: &[u8]) -> bool {
+    validate_syscall_cov_header(bytes, bytes.len()).is_some()
+}
 
 /// One presence-only syscall coverage target decoded from the guest kernel's
 /// `rewind_syscall_cov` table.
@@ -535,50 +588,24 @@ impl SyscallCoverage {
     /// missing/bad header, unsupported version, non-power-of-two capacity, or
     /// truncated/trailing-mismatch buffer length.
     pub fn parse(bytes: &[u8]) -> Option<Self> {
-        if !(SYSCALL_COV_HDR_LEN..=SYSCALL_COV_MAX_SIZE).contains(&bytes.len()) {
-            return None;
-        }
-        if u32_at(bytes, SYSCALL_HDR_MAGIC) != SYSCALL_COV_MAGIC
-            || u32_at(bytes, SYSCALL_HDR_VERSION) != SYSCALL_COV_VERSION
-        {
-            return None;
-        }
-        let arch = u32_at(bytes, SYSCALL_HDR_ARCH);
-        let l1_cap = u32_at(bytes, SYSCALL_HDR_L1_CAP) as usize;
-        let l2_cap = u32_at(bytes, SYSCALL_HDR_L2_CAP) as usize;
-        if !l1_cap.is_power_of_two() || !l2_cap.is_power_of_two() {
-            return None;
-        }
-        let l1_bytes = l1_cap.checked_mul(8)?;
-        let l2_bytes = l2_cap.checked_mul(8)?;
-        let expected_len = SYSCALL_COV_HDR_LEN
-            .checked_add(l1_bytes)?
-            .checked_add(l2_bytes)?;
-        if bytes.len() != expected_len {
-            return None;
-        }
-        let l1_used = u32_at(bytes, SYSCALL_HDR_L1_USED) as usize;
-        let l2_used = u32_at(bytes, SYSCALL_HDR_L2_USED) as usize;
-        if l1_used > l1_cap || l2_used > l2_cap {
-            return None;
-        }
+        let hdr = validate_syscall_cov_header(bytes, bytes.len())?;
         let mut entries = BTreeSet::new();
         let l1_off = SYSCALL_COV_HDR_LEN;
-        for i in 0..l1_cap {
+        for i in 0..hdr.l1_cap {
             let raw = u64_at(bytes, l1_off + i * 8);
             if raw != 0 {
                 entries.insert(SyscallEntry::unpack(raw)?);
             }
         }
-        let l2_off = l1_off + l1_bytes;
-        for i in 0..l2_cap {
+        let l2_off = l1_off + hdr.l1_bytes;
+        for i in 0..hdr.l2_cap {
             let raw = u64_at(bytes, l2_off + i * 8);
             if raw != 0 {
                 entries.insert(SyscallEntry::unpack(raw)?);
             }
         }
         Some(Self {
-            arch,
+            arch: hdr.arch,
             entries,
             l1_dropped: u32_at(bytes, SYSCALL_HDR_L1_DROPPED),
             l2_dropped: u32_at(bytes, SYSCALL_HDR_L2_DROPPED),
@@ -610,6 +637,30 @@ impl SyscallCoverage {
     /// Total dropped insertions across L1 and L2 tables.
     pub fn total_dropped(&self) -> u64 {
         u64::from(self.l1_dropped) + u64::from(self.l2_dropped)
+    }
+}
+
+/// Pre-syscall-coverage positional bincode layout of [`Coverage`] used to
+/// decode legacy v7..v11 keyframe and cluster-snapshot crash carries.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyCoverageV11 {
+    pub edges: BTreeMap<u64, Vec<u8>>,
+    pub sites: BTreeMap<u64, Site>,
+    pub stats: RegionStats,
+    pub buggify: BuggifyConfig,
+    pub events: Vec<Event>,
+}
+
+impl From<LegacyCoverageV11> for Coverage {
+    fn from(old: LegacyCoverageV11) -> Self {
+        Self {
+            edges: old.edges,
+            sites: old.sites,
+            stats: old.stats,
+            buggify: old.buggify,
+            events: old.events,
+            syscalls: SyscallCoverage::default(),
+        }
     }
 }
 
@@ -1040,10 +1091,11 @@ impl crate::Machine {
         Ok(Some(bytes))
     }
 
-    /// Reads the raw `struct rewind_syscall_cov` bytes from guest RAM when the
-    /// guest kernel published a valid address and size in `rewind_shared`.
-    /// Returns `Ok(None)` before `PORT_SETUP` or on older kernels.
-    pub fn read_syscall_coverage_raw(&self) -> anyhow::Result<Option<Vec<u8>>> {
+    /// Validates the guest-advertised `rewind_syscall_cov` descriptor and
+    /// header, returning `Ok(Some((addr, expected_len)))` only when `magic`,
+    /// `version`, power-of-two `l1_cap`/`l2_cap`, advertised `size`, and guest
+    /// RAM bounds all match.
+    fn validated_syscall_cov_range(&self) -> anyhow::Result<Option<(u64, usize)>> {
         let Some(shared) = self.dev.shared else {
             return Ok(None);
         };
@@ -1058,7 +1110,28 @@ impl crate::Machine {
         if addr == 0 || !(SYSCALL_COV_HDR_LEN..=SYSCALL_COV_MAX_SIZE).contains(&size) {
             return Ok(None);
         }
-        let mut bytes = vec![0u8; size];
+        let Some(end) = addr.checked_add(size as u64) else {
+            return Ok(None);
+        };
+        let mut hdr = [0u8; SYSCALL_COV_HDR_LEN];
+        self.dev.ram_read(addr, &mut hdr)?;
+        let Some(validated) = validate_syscall_cov_header(&hdr, size) else {
+            return Ok(None);
+        };
+        let mut tail = [0u8; 1];
+        self.dev.ram_read(end - 1, &mut tail)?;
+        Ok(Some((addr, validated.expected_len)))
+    }
+
+    /// Reads the raw `struct rewind_syscall_cov` bytes from guest RAM when the
+    /// guest kernel published a valid address, size, and header in
+    /// `rewind_shared`. Returns `Ok(None)` before `PORT_SETUP`, on older
+    /// kernels, or on a malformed header/size descriptor.
+    pub fn read_syscall_coverage_raw(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        let Some((addr, len)) = self.validated_syscall_cov_range()? else {
+            return Ok(None);
+        };
+        let mut bytes = vec![0u8; len];
         self.dev.ram_read(addr, &mut bytes)?;
         Ok(Some(bytes))
     }
@@ -1073,30 +1146,14 @@ impl crate::Machine {
 
     /// Resets the mutable counters and L1/L2 hash tables of `rewind_syscall_cov`
     /// in guest RAM while preserving its immutable header (`magic`, `version`,
-    /// `arch`, `l1_cap`, `l2_cap`). No-op before setup or on older kernels.
+    /// `arch`, `l1_cap`, `l2_cap`). Uses the shared capacity-derived length
+    /// validator so a corrupted size descriptor can never zero adjacent guest
+    /// RAM. No-op before setup or on older kernels.
     pub fn clear_syscall_coverage(&mut self) -> anyhow::Result<()> {
-        let Some(shared) = self.dev.shared else {
+        let Some((addr, expected_len)) = self.validated_syscall_cov_range()? else {
             return Ok(());
         };
-        let mut addr_b = [0u8; 8];
-        let mut size_b = [0u8; 4];
-        self.dev
-            .ram_read(shared + crate::pv::SHARED_SYSCALL_COV_ADDR, &mut addr_b)?;
-        self.dev
-            .ram_read(shared + crate::pv::SHARED_SYSCALL_COV_SIZE, &mut size_b)?;
-        let addr = u64::from_le_bytes(addr_b);
-        let size = u32::from_le_bytes(size_b) as usize;
-        if addr == 0 || !(SYSCALL_COV_HDR_LEN..=SYSCALL_COV_MAX_SIZE).contains(&size) {
-            return Ok(());
-        }
-        let mut hdr = [0u8; SYSCALL_COV_HDR_LEN];
-        self.dev.ram_read(addr, &mut hdr)?;
-        if u32_at(&hdr, SYSCALL_HDR_MAGIC) != SYSCALL_COV_MAGIC
-            || u32_at(&hdr, SYSCALL_HDR_VERSION) != SYSCALL_COV_VERSION
-        {
-            return Ok(());
-        }
-        let clear_len = size.saturating_sub(SYSCALL_COV_CLEAR_OFFSET);
+        let clear_len = expected_len.saturating_sub(SYSCALL_COV_CLEAR_OFFSET);
         if clear_len > 0 {
             let zeros = vec![0u8; clear_len];
             self.dev
@@ -1638,12 +1695,8 @@ mod tests {
         buf[SYSCALL_HDR_ARCH..SYSCALL_HDR_ARCH + 4].copy_from_slice(&arch.to_le_bytes());
         buf[SYSCALL_HDR_L1_CAP..SYSCALL_HDR_L1_CAP + 4].copy_from_slice(&l1_cap.to_le_bytes());
         buf[SYSCALL_HDR_L2_CAP..SYSCALL_HDR_L2_CAP + 4].copy_from_slice(&l2_cap.to_le_bytes());
-        buf[SYSCALL_HDR_L1_USED..SYSCALL_HDR_L1_USED + 4]
-            .copy_from_slice(&(l1_entries.len() as u32).to_le_bytes());
         buf[SYSCALL_HDR_L1_DROPPED..SYSCALL_HDR_L1_DROPPED + 4]
             .copy_from_slice(&l1_dropped.to_le_bytes());
-        buf[SYSCALL_HDR_L2_USED..SYSCALL_HDR_L2_USED + 4]
-            .copy_from_slice(&(l2_entries.len() as u32).to_le_bytes());
         buf[SYSCALL_HDR_L2_DROPPED..SYSCALL_HDR_L2_DROPPED + 4]
             .copy_from_slice(&l2_dropped.to_le_bytes());
         for (i, e) in l1_entries.iter().enumerate() {
@@ -1753,10 +1806,15 @@ mod tests {
         let mut bad_cap = buf1.clone();
         bad_cap[SYSCALL_HDR_L1_CAP..SYSCALL_HDR_L1_CAP + 4].copy_from_slice(&15u32.to_le_bytes());
         assert_eq!(SyscallCoverage::parse(&bad_cap), None);
-        let mut bad_used = buf1.clone();
-        bad_used[SYSCALL_HDR_L1_USED..SYSCALL_HDR_L1_USED + 4]
-            .copy_from_slice(&17u32.to_le_bytes());
-        assert_eq!(SyscallCoverage::parse(&bad_used), None);
+        assert_eq!(validate_syscall_cov_header(&bad_cap, bad_cap.len()), None);
+        // Oversized or undersized advertised length is rejected by the shared header validator.
+        assert_eq!(validate_syscall_cov_header(&buf1, buf1.len() + 8), None);
+        assert_eq!(
+            validate_syscall_cov_header(&buf1, SYSCALL_COV_MAX_SIZE),
+            None
+        );
+        assert_eq!(validate_syscall_cov_header(&buf1, buf1.len() - 8), None);
+        assert!(validate_syscall_cov_header(&buf1, buf1.len()).is_some());
         let mut bad_base_val = buf1.clone();
         let corrupt = (openat_ok.pack()) | 1;
         bad_base_val[SYSCALL_COV_HDR_LEN..SYSCALL_COV_HDR_LEN + 8]
