@@ -9217,6 +9217,10 @@ impl Cluster {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "local cluster slice execution parameters"
+    )]
     fn run_local_node_slice(
         m: &mut Machine,
         horizon_local: u64,
