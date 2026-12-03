@@ -120,10 +120,10 @@ GITHUB_FLAKE = re.compile(r"github:fzakaria/rewindvm(\?[^#\s'\"]*)?")
 # A page's clone of the repository, and the directory it clones into.
 GITHUB_CLONE = re.compile(r"git clone https://github\.com/fzakaria/rewindvm(?: (\S+))?")
 
-# The flake outputs a recording runs: the command and the app, the
-# release tarballs the container tutorial installs, and the guest every
-# run boots, which RECORDED_WITH names.
-OUTPUTS = ["rewind", "app", "release", "release-debug", "initrd", "kernel"]
+# The flake outputs a recording runs: the command, the release tarballs
+# the container tutorial installs, and the guest every run boots, which
+# RECORDED_WITH names.
+OUTPUTS = ["rewind", "release", "release-debug", "initrd", "kernel"]
 
 
 class Kind(enum.Enum):
@@ -377,14 +377,12 @@ class Recording:
         # a development shell exported would boot every run on that shell's
         # guest rather than the recorded commit's.
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("REWIND_")}
-        self.env["PATH"] = (
-            f"{paths['rewind']}/bin:{paths['app']}/bin:{self.env['PATH']}"
-        )
+        self.env["PATH"] = f"{paths['rewind']}/bin:{self.env['PATH']}"
         # A fresh debuginfod cache, so gdb downloads what a reader's does.
         self.env["DEBUGINFOD_CACHE_PATH"] = str(work / "debuginfod")
         self.env["TERM"] = "dumb"
         self.env["REWIND_HOME"] = str(home)
-        self.app = f"{paths['app']}/bin/rewind-app"
+        self.app = os.environ.get("REWIND_APP") or shutil.which("rewind-app")
         self.last = ""
         self.out = []
         # Each shown block's colored stretches, for the site.
@@ -596,6 +594,8 @@ class Recording:
     def screenshot(self, path, args, steps):
         """The app opened with `args` on a virtual screen, driven by
         `steps`, saved as a PNG and a WebP."""
+        if not self.app:
+            raise Failed("screenshot requires REWIND_APP or rewind-app on PATH")
         png = path.with_suffix(".png")
         actions = []
         for step in steps:

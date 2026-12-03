@@ -320,8 +320,7 @@ impl Carried {
     }
 }
 
-/// One mark of the desktop app's `bookmarks.json`, as far as answering
-/// reads it (crates/rewind-app/src/bookmarks.rs has the format).
+/// One mark in `bookmarks.json`, as far as answering reads it.
 #[derive(Deserialize)]
 struct Bookmark {
     step: u64,

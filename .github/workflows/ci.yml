@@ -13,10 +13,10 @@
 #     makes another run. It boots the guest, so it needs /dev/kvm, which
 #     GitHub's Linux runners have but do not open to the build user.
 #   checks.formatting: `nix fmt` would change no file
-#   checks.package-*: every package builds: the command, the desktop app,
-#     the three release assets, the site and the debuginfod server `rewind
-#     gdb` fetches. The command's and the app's builds run clippy as they
-#     compile and fail on any warning (nix/crane.nix).
+#   checks.package-*: every package builds: the command, the two release
+#     assets, the site and the debuginfod server `rewind gdb` fetches. The
+#     command's build runs clippy as it compiles and fails on any warning
+#     (nix/crane.nix).
 #
 # Everything built is pushed to rewindvm.cachix.org, and on main the
 # packages are pinned there. To turn the workflow back on, restore the
@@ -37,8 +37,8 @@ jobs:
       - uses: actions/checkout@v4
 
       # A runner starts with about 14 GB free, and the guest kernel's build
-      # tree, the app and the static toolchain together need more. The
-      # preinstalled SDKs this workflow never uses are most of the disk.
+      # tree and the static toolchain together need more. The preinstalled
+      # SDKs this workflow never uses are most of the disk.
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
@@ -59,10 +59,10 @@ jobs:
             system-features = kvm nixos-test benchmark big-parallel
 
       # Pulls what earlier runs built and pushes what this one builds, so
-      # the guest kernel and the app compile once per change, and users of
-      # the flake download them (flake.nix's nixConfig). The Rust
-      # dependencies are derivations of their own (nix/crane.nix), so they
-      # compile once per Cargo.lock and come from here otherwise.
+      # the guest kernel compiles once per change, and users of the flake
+      # download it (flake.nix's nixConfig). The Rust dependencies are
+      # derivations of their own (nix/crane.nix), so they compile once per
+      # Cargo.lock and come from here otherwise.
       - uses: cachix/cachix-action@v16
         with:
           name: rewindvm
@@ -83,7 +83,7 @@ jobs:
       - name: Pin main's packages
         if: github.ref == 'refs/heads/main'
         run: |
-          for attr in rewind app kernel kernel-debug; do
+          for attr in rewind kernel kernel-debug; do
             path=$(nix build --no-link --print-out-paths ".#$attr")
             cachix push rewindvm "$path"
             cachix pin rewindvm "main-$attr" "$path" --keep-revisions 5

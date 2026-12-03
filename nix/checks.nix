@@ -1,14 +1,10 @@
 # `nix flake check`: everything CI asserts, offline.
 {
   pkgs,
-  rust,
   rewind,
-  app,
-  releaseDate,
   kernel,
   guest,
   gdb,
-  site,
   module,
   rewindLib,
 }:
@@ -23,7 +19,6 @@ let
         programs.rewind.enable = true;
         programs.rewind.amdBranchCounterWorkaround = true;
         programs.rewind.systemFeature = "amd";
-        programs.rewind.app.enable = true;
         boot.loader.grub.enable = false;
         fileSystems."/" = {
           device = "none";
@@ -787,10 +782,9 @@ let
     function = "worker";
   };
 
-  # What checks.answers checks, `rewind export --with-answers`, and the
-  # export checks.answers-app reads. The program in answersRoot writes a
-  # report, prints from a thread and exits 3; a bookmark marks the
-  # thread's write. The export with answers answers
+  # What checks.answers checks: `rewind export --with-answers`. The program
+  # in answersRoot writes a report, prints from a thread and exits 3; a
+  # bookmark marks the thread's write. The export with answers answers
   # at the failing step and at the bookmark: the thread at the bookmark
   # is located in its function, as `rewind where` locates it, and the
   # report reads back from its member whole at the failing step. An
@@ -798,9 +792,8 @@ let
   # comes from a debuginfod server into the client's cache under the home
   # directory; the export, and `rewind where --json`, name it as its
   # DWARF does and name no path under the home directories. The answers
-  # are the same worked on one at a time as four at a time. The output
-  # holds the export, for checks.answers-app. Boots the VM, so it needs
-  # /dev/kvm.
+  # are the same worked on one at a time as four at a time. Boots the VM,
+  # so it needs /dev/kvm.
   answersExport =
     pkgs.runCommand "rewind-answers"
       {
@@ -1561,39 +1554,6 @@ in
         touch $out
       '';
 
-  # checks.viewer-firefox: the viewer shows the app in Firefox, which on
-  # Linux has no WebGPU, so the app draws through WebGL2 on a second
-  # canvas after taking its first one off the page. Serves the built site
-  # on a loopback port, opens an example in Firefox, and fails unless the
-  # viewer's frame holds one canvas that fills the frame
-  # (tools/check-viewer-firefox.py). Firefox runs in a window on Xvfb and
-  # draws WebGL2 in software through Mesa: headless Firefox finds no
-  # WebGL2 in the sandbox, which has no GPU driver. The sandbox has no
-  # driver directory either, so the check names Mesa's.
-  viewer-firefox =
-    pkgs.runCommand "rewind-viewer-firefox"
-      {
-        nativeBuildInputs = [
-          pkgs.firefox
-          pkgs.geckodriver
-          pkgs.xvfb-run
-          (pkgs.python3.withPackages (p: [ p.selenium ]))
-        ];
-        LIBGL_ALWAYS_SOFTWARE = "1";
-        LIBGL_DRIVERS_PATH = "${pkgs.mesa}/lib/dri";
-        __EGL_VENDOR_LIBRARY_FILENAMES = "${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json";
-        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
-          pkgs.mesa
-          pkgs.libglvnd
-        ];
-      }
-      ''
-        export HOME=$TMPDIR
-        xvfb-run -a -s "-screen 0 1600x1000x24" \
-          python3 ${../tools/check-viewer-firefox.py} --window ${site}
-        touch $out
-      '';
-
   # The benchmark refuses records at another clock than its history's
   # and keeps to the NUMA nodes it is told to (tools/bench.py).
   bench-guards = pkgs.runCommand "rewind-bench-guards" { nativeBuildInputs = [ pkgs.python3 ]; } ''
@@ -1602,9 +1562,8 @@ in
     touch $out
   '';
 
-  # The installer the site serves leaves the installed command and app a
-  # pair from one release when a download fails part way through an
-  # upgrade (site/install).
+  # The installer the site serves leaves the installed command from one
+  # release when a download fails part way through an upgrade (site/install).
   install-script =
     pkgs.runCommand "rewind-install-script"
       {
@@ -5339,26 +5298,6 @@ in
         touch $out
       '';
 
-  # checks.answers-app: the export checks.answers wrote, read as the
-  # browser viewer reads one, through the app's own code: the run opened
-  # from the export's bytes, and the engine the scrubber gives its panes
-  # asked for the report at the step the app marks as the failure and for
-  # the thread at the bookmark. The app's test that does so is ignored in
-  # the app's own build, which has no such export.
-  answers-app = rust.craneLib.cargoTest (
-    rust.app
-    // {
-      pname = "rewind-app-answers";
-      inherit (app) cargoArtifacts;
-      REWIND_RELEASE_DATE = releaseDate;
-      REWIND_ANSWERS_EXPORT = "${answersExport}/report.rwd";
-      REWIND_ANSWERS_PATH = answersReport.path;
-      REWIND_ANSWERS_BYTES = answersReport.bytes;
-      REWIND_ANSWERS_FUNCTION = answersReport.function;
-      cargoTestExtraArgs = "--lib -- --ignored --exact packed::tests::an_engines_export_with_answers_reads_back_through_the_app";
-    }
-  );
-
   # checks.trace-properties: the properties `rewind check --property`
   # decides from the trace alone, each on a shell job in the busybox root
   # that breaks it, and on one that does not: a child killed by SIGSEGV
@@ -6089,22 +6028,17 @@ in
       '';
 
   # checks.version: VERSION is the release's version, and Cargo cannot read
-  # it, so the two Cargo.toml files that name it must agree with it;
-  # tools/set-version changes all three.
+  # it, so Cargo.toml must agree with it; tools/set-version changes both.
   version =
     let
       inherit (pkgs) lib;
       release = lib.fileContents ../VERSION;
       engine = (lib.importTOML ../Cargo.toml).workspace.package.version;
-      app = (lib.importTOML ../crates/rewind-app/Cargo.toml).package.version;
     in
     assert lib.assertMsg (engine == release) "Cargo.toml says ${engine}, VERSION says ${release}";
-    assert lib.assertMsg (
-      app == release
-    ) "crates/rewind-app/Cargo.toml says ${app}, VERSION says ${release}";
     pkgs.writeText "rewind-version" release;
 
-  # checks.module: the NixOS module installs both packages, adds Rewind's
+  # checks.module: the NixOS module installs rewind, adds Rewind's
   # binary cache, sets the AMD workaround at boot with its marker in the
   # Nix sandbox, and adds the `rewind-amd` system feature beside NixOS's
   # own, which it must not replace. Only evaluates, so it needs no KVM.
@@ -6114,7 +6048,6 @@ in
       installed = map (p: p.name) config.environment.systemPackages;
     in
     assert builtins.elem rewind.name installed;
-    assert builtins.any (name: pkgs.lib.hasPrefix "rewind-app-" name) installed;
     assert builtins.elem "msr" config.boot.kernelModules;
     assert builtins.elem "https://rewindvm.cachix.org" config.nix.settings.extra-substituters;
     assert config.nix.settings.extra-system-features == [ "rewind-amd" ];

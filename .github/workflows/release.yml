@@ -4,7 +4,6 @@
 #   rewind-x86_64-linux.tar.gz        the command, for people without Nix
 #   rewind-debug-x86_64-linux.tar.gz  the kernel's DWARF and sources, for
 #                                     the command's `rewind gdb`
-#   rewind-app-x86_64-linux.tar.gz    the desktop app, for any distribution
 #
 # The tag must match VERSION. Nix users need
 # none of this: `nix run github:fzakaria/rewindvm/v0.1.0` builds the same
@@ -26,7 +25,7 @@ jobs:
       - uses: actions/checkout@v4
 
       # A runner starts with about 14 GB free, and a cold build of the
-      # guest kernel, the app and the static toolchain needs more.
+      # guest kernel and the static toolchain needs more.
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
@@ -70,7 +69,6 @@ jobs:
         run: |
           nix build -L .#release -o cli
           nix build -L .#release-debug -o debug
-          nix build -L .#app-release -o app
 
       # Cachix evicts the paths used least when the cache is full, and
       # never a pinned one. A release's packages are what its `nix run` and
@@ -86,7 +84,7 @@ jobs:
       # the cache, so each package is pushed before its pin.
       - name: Pin the release in the cache
         run: |
-          for attr in rewind app kernel kernel-debug; do
+          for attr in rewind kernel kernel-debug; do
             path=$(nix build --no-link --print-out-paths ".#$attr")
             cachix push rewindvm "$path"
             cachix pin rewindvm "$attr-$GITHUB_REF_NAME" "$path" --keep-forever
@@ -97,5 +95,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-            cli/rewind-x86_64-linux.tar.gz debug/rewind-debug-x86_64-linux.tar.gz \
-            app/rewind-app-x86_64-linux.tar.gz
+            cli/rewind-x86_64-linux.tar.gz debug/rewind-debug-x86_64-linux.tar.gz
