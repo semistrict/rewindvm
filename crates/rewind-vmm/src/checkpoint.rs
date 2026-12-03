@@ -402,14 +402,23 @@ impl Machine {
     /// completed, to rewind to later. The memory a debugger's int3 holds
     /// is kept as the guest wrote it.
     pub fn checkpoint(&mut self) -> Result<CheckpointId> {
+        let prof = crate::profile_stats::enabled();
         self.complete_pending_exit()?;
         // Retain drained dirty pages in `monitor_dirty_pages` so taking an
         // in-memory checkpoint never hides dirty RAM from a later delta keyframe.
+        let t_dirty = prof.then(std::time::Instant::now);
         let drained = self.dirty_pages()?;
         self.dev.monitor_dirty_pages.extend(drained);
         let mut written = std::mem::take(&mut self.checkpoints.since);
         written.extend(self.shared_page());
+        if let Some(t) = t_dirty {
+            crate::profile_stats::add(
+                &crate::profile_stats::STATS.ckpt_dirty_log_ns,
+                t.elapsed().as_nanos() as u64,
+            );
+        }
 
+        let t_copy = prof.then(std::time::Instant::now);
         let mut pages = KeptPages::with_capacity(written.len());
         let mut bytes = [0u8; PAGE_SIZE];
         for &page in &written {
@@ -417,7 +426,22 @@ impl Machine {
             self.read_physical(at, &mut bytes)?;
             pages.insert(page, &bytes);
         }
+        if let Some(t) = t_copy {
+            crate::profile_stats::add(&crate::profile_stats::STATS.ckpt_calls, 1);
+            crate::profile_stats::add(&crate::profile_stats::STATS.ckpt_pages, written.len() as u64);
+            crate::profile_stats::add(
+                &crate::profile_stats::STATS.ckpt_copy_ns,
+                t.elapsed().as_nanos() as u64,
+            );
+        }
+        let t_state = prof.then(std::time::Instant::now);
         let (cpu, irqchips, devices) = self.state()?;
+        if let Some(t) = t_state {
+            crate::profile_stats::add(
+                &crate::profile_stats::STATS.ckpt_state_ns,
+                t.elapsed().as_nanos() as u64,
+            );
+        }
         let parent = self.checkpoints.anchor;
         let id = self.checkpoints.tree.add(parent, written);
         self.checkpoints.taken.insert(
@@ -573,14 +597,23 @@ impl Machine {
             target.devices.shared
         };
         self.complete_pending_exit()?;
+        let prof = crate::profile_stats::enabled();
         // Drain the hypervisor dirty log into `checkpoints.since`, while
         // keeping the drained pages in `monitor_dirty_pages` until commit so
         // a preflight or apply failure never drops delta pages.
+        let t_dirty = prof.then(std::time::Instant::now);
         let drained = self.dirty_pages()?;
         self.dev.monitor_dirty_pages.extend(drained);
+        if let Some(t) = t_dirty {
+            crate::profile_stats::add(
+                &crate::profile_stats::STATS.rewind_dirty_log_ns,
+                t.elapsed().as_nanos() as u64,
+            );
+        }
 
         // The pages that can differ, the shared page among them, now and
         // at the checkpoint, each with the checkpoint's contents.
+        let t_plan = prof.then(std::time::Instant::now);
         let mut back = self.checkpoints.tree.to_write_back(
             self.checkpoints.anchor,
             &self.checkpoints.since,
@@ -604,6 +637,12 @@ impl Machine {
                 self.read_origin_page(page, pages)?;
             }
             planned.push((page, source));
+        }
+        if let Some(t) = t_plan {
+            crate::profile_stats::add(
+                &crate::profile_stats::STATS.rewind_plan_ns,
+                t.elapsed().as_nanos() as u64,
+            );
         }
 
         // Validate the target checkpoint's shared PV interface against the
@@ -658,6 +697,7 @@ impl Machine {
 
         // Snapshot the O(dirty) pages about to be overwritten so a fallible
         // `apply_state` restores guest RAM cleanly with zero partial mutation.
+        let t_save = prof.then(std::time::Instant::now);
         let mut saved_ram = vec![0u8; planned.len() * PAGE_SIZE];
         {
             let ram = self.dev.ram.as_slice();
@@ -667,7 +707,14 @@ impl Machine {
                     .copy_from_slice(&ram[at..at + PAGE_SIZE]);
             }
         }
+        if let Some(t) = t_save {
+            crate::profile_stats::add(
+                &crate::profile_stats::STATS.rewind_saved_ram_ns,
+                t.elapsed().as_nanos() as u64,
+            );
+        }
 
+        let t_copy = prof.then(std::time::Instant::now);
         for &(page, source) in &planned {
             let at = page as usize * PAGE_SIZE;
             if source == Source::Origin && self.is_zero_origin_page(page) {
@@ -692,6 +739,14 @@ impl Machine {
             self.dev.ram.as_mut_slice()[at..at + PAGE_SIZE].copy_from_slice(contents);
             self.dev.ram.mark_page(page as usize);
         }
+        if let Some(t) = t_copy {
+            crate::profile_stats::add(&crate::profile_stats::STATS.rewind_calls, 1);
+            crate::profile_stats::add(&crate::profile_stats::STATS.rewind_pages, rewritten as u64);
+            crate::profile_stats::add(
+                &crate::profile_stats::STATS.rewind_copy_ns,
+                t.elapsed().as_nanos() as u64,
+            );
+        }
 
         // The vCPU, the interrupt controllers and the monitor's state. The
         // dirty log was already drained and re-armed above; host userspace
@@ -713,6 +768,7 @@ impl Machine {
             checkpoint.net_rx_pending,
             checkpoint.stop,
         );
+        let t_apply = prof.then(std::time::Instant::now);
         if let Err(e) = self.apply_state(&cpu, &irqchips, &devices) {
             for (i, &(page, _)) in planned.iter().enumerate() {
                 let at = page as usize * PAGE_SIZE;
@@ -721,6 +777,12 @@ impl Machine {
                 self.dev.ram.mark_page(page as usize);
             }
             return Err(e);
+        }
+        if let Some(t) = t_apply {
+            crate::profile_stats::add(
+                &crate::profile_stats::STATS.rewind_apply_state_ns,
+                t.elapsed().as_nanos() as u64,
+            );
         }
         self.dev.io = io;
         self.dev.switches = switches;

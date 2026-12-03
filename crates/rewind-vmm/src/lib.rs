@@ -48,6 +48,7 @@ pub mod memory;
 pub mod net;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod pmu;
+pub mod profile_stats;
 pub mod pv;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod snapshot;
@@ -1898,24 +1899,111 @@ impl Machine {
             // The port of a counted exit; MMIO exits count under MMIO_PORT.
             const MMIO_PORT: u16 = 0xffff;
             let mut debug_stop = None;
-            let counted = match self.vcpu.run() {
+            let prof = profile_stats::enabled();
+            let t_vcpu = prof.then(std::time::Instant::now);
+            let run_res = self.vcpu.run();
+            if let Some(t) = t_vcpu {
+                profile_stats::add(&profile_stats::STATS.vcpu_run_calls, 1);
+                profile_stats::add(
+                    &profile_stats::STATS.vcpu_run_ns,
+                    t.elapsed().as_nanos() as u64,
+                );
+            }
+            let t_exit = prof.then(std::time::Instant::now);
+            let counted = match run_res {
                 // Each step takes the read and write records the guest
                 // buffered before it, ahead of what the step itself
                 // records.
                 Ok(exit) => match exit {
                     VcpuExit::IoOut(port, data) => {
+                        if prof {
+                            match port {
+                                pv::PORT_EMIT => {
+                                    profile_stats::add(&profile_stats::STATS.exit_port_emit, 1)
+                                }
+                                pv::PORT_TIMER => {
+                                    profile_stats::add(&profile_stats::STATS.exit_port_timer, 1)
+                                }
+                                pv::PORT_IDLE => {
+                                    profile_stats::add(&profile_stats::STATS.exit_port_idle, 1)
+                                }
+                                _ => {
+                                    profile_stats::add(&profile_stats::STATS.exit_port_other_io, 1)
+                                }
+                            }
+                        }
                         self.dev.step += 1;
                         self.dev.drain_io(obs)?;
+                        let t_hdl = prof.then(std::time::Instant::now);
                         self.dev.io_out(port, data, obs)?;
+                        if let Some(t) = t_hdl {
+                            profile_stats::add(
+                                &profile_stats::STATS.io_handler_ns,
+                                t.elapsed().as_nanos() as u64,
+                            );
+                        }
                         Some(port)
                     }
                     VcpuExit::IoIn(port, data) => {
+                        if prof {
+                            match port {
+                                pv::PORT_CLOCK => {
+                                    profile_stats::add(&profile_stats::STATS.exit_port_clock, 1)
+                                }
+                                _ => {
+                                    profile_stats::add(&profile_stats::STATS.exit_port_other_io, 1)
+                                }
+                            }
+                        }
                         self.dev.step += 1;
                         self.dev.drain_io(obs)?;
+                        let t_hdl = prof.then(std::time::Instant::now);
                         self.dev.io_in(port, data)?;
+                        if let Some(t) = t_hdl {
+                            profile_stats::add(
+                                &profile_stats::STATS.io_handler_ns,
+                                t.elapsed().as_nanos() as u64,
+                            );
+                        }
                         Some(port)
                     }
                     VcpuExit::MmioRead(addr, data) => {
+                        if prof {
+                            let c = if (VIRTIO_FS_MMIO_BASE
+                                ..VIRTIO_FS_MMIO_BASE + VIRTIO_FS_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_fs
+                            } else if (VIRTIO_VSOCK_MMIO_BASE
+                                ..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_vsock
+                            } else if (VIRTIO_NET_MMIO_BASE
+                                ..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_net
+                            } else if (VIRTIO_BLK_MMIO_BASE
+                                ..VIRTIO_BLK_MMIO_BASE + VIRTIO_BLK_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_blk
+                            } else if (VIRTIO_CONSOLE_MMIO_BASE
+                                ..VIRTIO_CONSOLE_MMIO_BASE + VIRTIO_CONSOLE_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_console
+                            } else if (VIRTIO_RNG_MMIO_BASE
+                                ..VIRTIO_RNG_MMIO_BASE + VIRTIO_RNG_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_rng
+                            } else {
+                                &profile_stats::STATS.exit_mmio_other
+                            };
+                            profile_stats::add(c, 1);
+                        }
                         if (VIRTIO_FS_MMIO_BASE..VIRTIO_FS_MMIO_BASE + VIRTIO_FS_MMIO_SIZE)
                             .contains(&addr)
                             && let Some(vfs) = self.virtio_fs.as_ref()
@@ -2022,6 +2110,42 @@ impl Machine {
                         }
                     }
                     VcpuExit::MmioWrite(addr, data) => {
+                        if prof {
+                            let c = if (VIRTIO_FS_MMIO_BASE
+                                ..VIRTIO_FS_MMIO_BASE + VIRTIO_FS_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_fs
+                            } else if (VIRTIO_VSOCK_MMIO_BASE
+                                ..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_vsock
+                            } else if (VIRTIO_NET_MMIO_BASE
+                                ..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_net
+                            } else if (VIRTIO_BLK_MMIO_BASE
+                                ..VIRTIO_BLK_MMIO_BASE + VIRTIO_BLK_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_blk
+                            } else if (VIRTIO_CONSOLE_MMIO_BASE
+                                ..VIRTIO_CONSOLE_MMIO_BASE + VIRTIO_CONSOLE_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_console
+                            } else if (VIRTIO_RNG_MMIO_BASE
+                                ..VIRTIO_RNG_MMIO_BASE + VIRTIO_RNG_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_rng
+                            } else {
+                                &profile_stats::STATS.exit_mmio_other
+                            };
+                            profile_stats::add(c, 1);
+                        }
                         if (VIRTIO_FS_MMIO_BASE..VIRTIO_FS_MMIO_BASE + VIRTIO_FS_MMIO_SIZE)
                             .contains(&addr)
                             && self.virtio_fs.is_some()
@@ -2271,7 +2395,12 @@ impl Machine {
                         debug_stop = self.debug_exit(arch.exception, arch.pc, arch.dr6)?;
                         None
                     }
-                    VcpuExit::Intr => None,
+                    VcpuExit::Intr => {
+                        if prof {
+                            profile_stats::add(&profile_stats::STATS.exit_intr, 1);
+                        }
+                        None
+                    }
                     VcpuExit::Hlt => bail!("the VM executed HLT; is its kernel built for Rewind?"),
                     other => bail!("unexpected exit at step {}: {other:?}", self.dev.step),
                 },
@@ -2282,6 +2411,14 @@ impl Machine {
             // A machine that stopped ends its trace here, whether a step
             // stopped it, as an exit or a stall does, or no step did, as a
             // triple fault.
+            if counted.is_none()
+                && let Some(t) = t_exit
+            {
+                profile_stats::add(
+                    &profile_stats::STATS.virtio_mmio_ns,
+                    t.elapsed().as_nanos() as u64,
+                );
+            }
             if let Some(stop) = self.dev.stop {
                 self.dev.end_trace(stop, obs)?;
                 return Ok(Outcome::Stopped(stop));
@@ -2336,8 +2473,22 @@ impl Machine {
                 let count = counter.read()?;
                 *hash = (*hash ^ count).wrapping_mul(0x100_0000_01b3);
             }
+            let t_after = prof.then(std::time::Instant::now);
             self.after_step(Quantum::Add)?;
+            if let Some(t) = t_after {
+                profile_stats::add(
+                    &profile_stats::STATS.after_step_ns,
+                    t.elapsed().as_nanos() as u64,
+                );
+            }
+            let t_we = prof.then(std::time::Instant::now);
             self.dev.write_event(obs);
+            if let Some(t) = t_we {
+                profile_stats::add(
+                    &profile_stats::STATS.write_event_ns,
+                    t.elapsed().as_nanos() as u64,
+                );
+            }
             if let Some(frame) = self.dev.tx_pending.take() {
                 self.dev.tx_queue.push_back((self.dev.clock.now, frame));
             }
@@ -2795,6 +2946,11 @@ impl Devices {
                 self.record_buffer.resize(len, 0);
                 self.ram.read_gpa(value, &mut self.record_buffer)?;
                 let record = &self.record_buffer;
+                if profile_stats::enabled() && record.len() >= 6 {
+                    let kind = u16::from_le_bytes([record[4], record[5]]) as usize;
+                    let idx = kind.min(profile_stats::EV_KINDS - 1);
+                    profile_stats::add(&profile_stats::STATS.emit_by_kind[idx], 1);
+                }
                 // A switch joins the pending batch, which is written first
                 // when it had no room for the switch.
                 if rewind_trace::switches::is_switch(record)
@@ -3066,8 +3222,19 @@ impl Devices {
     /// the switches an earlier window left pending. Nothing for a guest
     /// kernel that buffers none.
     pub(crate) fn drain_io(&mut self, obs: &mut dyn Observer) -> Result<()> {
+        let prof = profile_stats::enabled();
+        let t0 = prof.then(std::time::Instant::now);
+        if prof {
+            profile_stats::add(&profile_stats::STATS.drain_io_calls, 1);
+        }
         self.flush_switches(obs);
         let (Some(shared), Some(encoder)) = (self.shared, self.io.as_mut()) else {
+            if let Some(t) = t0 {
+                profile_stats::add(
+                    &profile_stats::STATS.drain_io_ns,
+                    t.elapsed().as_nanos() as u64,
+                );
+            }
             return Ok(());
         };
         let read_u32 = |ram: &Mapping, at: u64| -> Result<u32> {
@@ -3078,7 +3245,16 @@ impl Devices {
         let head = read_u32(&self.ram, shared + pv::SHARED_IO_HEAD)?;
         let lost = read_u32(&self.ram, shared + pv::SHARED_IO_LOST)?;
         if head == 0 && lost == 0 {
+            if let Some(t) = t0 {
+                profile_stats::add(
+                    &profile_stats::STATS.drain_io_ns,
+                    t.elapsed().as_nanos() as u64,
+                );
+            }
             return Ok(());
+        }
+        if prof {
+            profile_stats::add(&profile_stats::STATS.drain_io_nonempty, 1);
         }
 
         // The buffer, up to its fill, which the guest never sets past its
@@ -3108,6 +3284,12 @@ impl Devices {
                     obs.record(self.step, &batch);
                 }
             }
+        }
+        if let Some(t) = t0 {
+            profile_stats::add(
+                &profile_stats::STATS.drain_io_ns,
+                t.elapsed().as_nanos() as u64,
+            );
         }
         Ok(())
     }

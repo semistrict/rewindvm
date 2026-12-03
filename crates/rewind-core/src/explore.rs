@@ -649,6 +649,7 @@ impl Sampler {
     }
 
     fn sample(&mut self, cluster: &Cluster) -> Result<()> {
+        let t0 = rewind_vmm::profile_stats::enabled().then(Instant::now);
         let now = cluster.cluster_ns();
         let coverage = cluster.coverage()?;
         for f in cluster_features_with(&coverage, self.edge_buckets, self.edge_mask()) {
@@ -657,6 +658,13 @@ impl Sampler {
         let live = cluster.live_coverage()?;
         let vm_gens = cluster.node_vm_gens();
         self.record_live_buggify(now, &vm_gens, &live);
+        if let Some(t) = t0 {
+            rewind_vmm::profile_stats::add(&rewind_vmm::profile_stats::STATS.sample_calls, 1);
+            rewind_vmm::profile_stats::add(
+                &rewind_vmm::profile_stats::STATS.sample_ns,
+                t.elapsed().as_nanos() as u64,
+            );
+        }
         Ok(())
     }
 
@@ -1435,7 +1443,14 @@ impl WarmCluster {
             )?),
             None => None,
         };
+        let t_finish = rewind_vmm::profile_stats::enabled().then(Instant::now);
         let coverage = sampler.finish(&self.cluster, &observer.lifecycle_resets)?;
+        if let Some(t) = t_finish {
+            rewind_vmm::profile_stats::add(
+                &rewind_vmm::profile_stats::STATS.finish_ns,
+                t.elapsed().as_nanos() as u64,
+            );
+        }
         self.sancov_sampling.record_run(&coverage.stats);
         let (seed, schedule) = steps.last().map_or((0, 0), |(_, b)| (b.seed, b.schedule));
         Ok(RunResult {
@@ -1505,6 +1520,18 @@ impl WarmCluster {
         let root = cluster.checkpoint()?;
         let root_ns = cluster.cluster_ns();
         let root_vm_gens = cluster.node_vm_gens();
+        let boot_ms = boot_started.elapsed().as_millis() as u64;
+        if rewind_vmm::profile_stats::enabled() {
+            eprintln!(
+                "{} wall={}ms",
+                rewind_vmm::profile_stats::STATS.format_summary(&format!(
+                    "worker-pid={} BOOT",
+                    std::process::id()
+                )),
+                boot_ms
+            );
+            rewind_vmm::profile_stats::STATS.reset();
+        }
         Ok((
             WarmCluster {
                 cluster,
@@ -1520,7 +1547,7 @@ impl WarmCluster {
                 edge_buckets,
                 edge_node_mask,
             },
-            boot_started.elapsed().as_millis() as u64,
+            boot_ms,
         ))
     }
 
@@ -1643,6 +1670,27 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                         capture_trace_from_ns,
                     )
                     .map_err(|e| format!("{e:#}"));
+                if rewind_vmm::profile_stats::enabled() {
+                    let meta = match &res {
+                        Ok(r) => format!(
+                            "wall={}ms vns={:.1}ms step={} rew={}us pg={}",
+                            r.outcome.wall_ms,
+                            r.outcome.cluster_ns as f64 / 1e6,
+                            r.outcome.cluster_step,
+                            r.outcome.rewind_us,
+                            r.outcome.pages_rewritten
+                        ),
+                        Err(e) => format!("err={e}"),
+                    };
+                    eprintln!(
+                        "{} {meta}",
+                        rewind_vmm::profile_stats::STATS.format_summary(&format!(
+                            "worker-pid={} BRANCH",
+                            std::process::id()
+                        )),
+                    );
+                    rewind_vmm::profile_stats::STATS.reset();
+                }
                 write_frame(&mut stdout, &ExploreResp::Run(Box::new(res)))?;
             }
             ExploreReq::Shutdown => break,
