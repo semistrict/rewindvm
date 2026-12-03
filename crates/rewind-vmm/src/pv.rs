@@ -302,6 +302,19 @@ const _: () = assert!(SHARED_COV_ADDR == 3632 && SHARED_COV_ADDR.is_multiple_of(
 const _: () = assert!(SHARED_COV_SIZE == 3640);
 const _: () = assert!(SHARED_COV_SIZE + 8 <= crate::layout::PAGE_SIZE as u64);
 
+/// Presence-only guest syscall coverage table (`rewind_syscall_cov` in
+/// `guest/linux/rewind_common.c`): guest physical address, byte size, and
+/// architecture tag (`1 = x86_64`, `2 = aarch64`), written by the guest
+/// kernel before `PORT_SETUP` (all zero on kernels before syscall coverage).
+pub const SHARED_SYSCALL_COV_ADDR: u64 = SHARED_COV_SIZE + 8;
+pub const SHARED_SYSCALL_COV_SIZE: u64 = SHARED_SYSCALL_COV_ADDR + 8;
+pub const SHARED_SYSCALL_COV_ARCH: u64 = SHARED_SYSCALL_COV_SIZE + 4;
+
+const _: () = assert!(SHARED_SYSCALL_COV_ADDR == 3648 && SHARED_SYSCALL_COV_ADDR.is_multiple_of(8));
+const _: () = assert!(SHARED_SYSCALL_COV_SIZE == 3656);
+const _: () = assert!(SHARED_SYSCALL_COV_ARCH == 3660);
+const _: () = assert!(SHARED_SYSCALL_COV_ARCH + 4 <= crate::layout::PAGE_SIZE as u64);
+
 /// Whether a guest kernel that names interface `version` is one this
 /// monitor runs: its own, and no other.
 pub fn check_interface(version: u32) -> anyhow::Result<()> {

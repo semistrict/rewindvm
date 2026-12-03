@@ -12,15 +12,19 @@
  * Interactive console I/O uses standard virtio-console (/dev/hvc0).
  */
 
+#include <linux/atomic.h>
 #include <linux/binfmts.h>
+#include <linux/bitops.h>
 #include <linux/clockchips.h>
 #include <linux/console.h>
 #include <linux/cpumask.h>
 #include <linux/delay.h>
+#include <linux/err.h>
 #include <linux/fcntl.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/fs_struct.h>
+#include <linux/futex.h>
 #include <linux/hardirq.h>
 #include <linux/init.h>
 #include <linux/kstrtox.h>
@@ -28,6 +32,7 @@
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/namei.h>
+#include <linux/net.h>
 #include <linux/poll.h>
 #include <linux/random.h>
 #include <linux/reboot.h>
@@ -44,6 +49,8 @@
 #include <linux/umh.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+
+#include <uapi/linux/sched/types.h>
 
 #include <trace/events/sched.h>
 #include <trace/events/signal.h>
@@ -63,9 +70,35 @@
 struct rewind_shared rewind_shared __aligned(PAGE_SIZE);
 static u8 rewind_buf[REWIND_RECORD_MAX] __aligned(PAGE_SIZE);
 u8 rewind_io_buf[REWIND_IO_BUF_SIZE] __aligned(PAGE_SIZE);
+struct rewind_syscall_cov rewind_syscall_cov __aligned(PAGE_SIZE);
 
 /* Set once the platform is initialized, and read where tracing is off. */
 bool rewind_running __ro_after_init;
+
+void __init rewind_common_init_shared(void)
+{
+	u32 arch = 0;
+
+#ifdef CONFIG_X86
+	arch = REWIND_SYSCALL_ARCH_X86_64;
+#elif defined(CONFIG_ARM64)
+	arch = REWIND_SYSCALL_ARCH_ARM64;
+#endif
+
+	rewind_shared.interface = REWIND_INTERFACE;
+	rewind_shared.io_buf = __pa_symbol(rewind_io_buf);
+	rewind_shared.io_size = REWIND_IO_BUF_SIZE;
+
+	rewind_syscall_cov.hdr.magic = REWIND_SYSCALL_COV_MAGIC;
+	rewind_syscall_cov.hdr.version = REWIND_SYSCALL_COV_VERSION;
+	rewind_syscall_cov.hdr.arch = arch;
+	rewind_syscall_cov.hdr.l1_cap = REWIND_SYSCALL_L1_CAP;
+	rewind_syscall_cov.hdr.l2_cap = REWIND_SYSCALL_L2_CAP;
+
+	rewind_shared.syscall_cov_buf = __pa_symbol(&rewind_syscall_cov);
+	rewind_shared.syscall_cov_size = sizeof(rewind_syscall_cov);
+	rewind_shared.syscall_cov_arch = arch;
+}
 
 enum rewind_io_kind {
 	REWIND_IO_WRITE = 1,		/* data: u64 pos, u32 count */
@@ -474,6 +507,8 @@ static void rewind_probe_fork(void *data, struct task_struct *parent,
 {
 	u16 flags = child->tgid == parent->tgid ? REWIND_FLAG_THREAD : 0;
 
+	child->rewind_sc_nr = -1;
+	child->rewind_sc_count = 0;
 	rewind_emit(REWIND_EV_FORK, flags, parent->tgid, parent->pid,
 		    child->pid, NULL, 0, NULL, 0);
 }
@@ -740,6 +775,552 @@ static void rewind_report_close(unsigned int fd)
 	fput(file);
 }
 
+/*
+ * Zero-exit presence-only syscall coverage (Level 1 + Level 2).
+ *
+ * Level 1 records (nr, outcome) where outcome is 0 for success or 1..4095 for
+ * -errno. Level 2 adds structured argument selectors for multiplexed syscalls:
+ *
+ * - Pure enums / sub-op selectors (ioctl cmd, fcntl cmd, futex op, madvise,
+ *   prctl, epoll_ctl, socket domain/type, setsockopt/getsockopt level/optname,
+ *   clock_gettime, lseek, flock, shutdown, rt_sigaction, waitid, sched_setattr,
+ *   etc.) are stored as exact masked values in the bounded L2 hash table.
+ * - Bitmask-like flag arguments (fallocate mode, openat/openat2 flags, mmap
+ *   flags, mremap, userfaultfd, clone/clone3, renameat2, send/recv flags, etc.)
+ *   are decomposed per set bit (0..63), avoiding 2^N combinatorial corpus
+ *   explosion while still rewarding each newly exercised semantic flag bit
+ *   paired with ok or -errno. For open/openat/openat2, O_ACCMODE (the 2-bit
+ *   access-mode enum) is extracted separately from the remaining flag bits.
+ */
+enum rewind_sc_spec_mode {
+	REWIND_SC_SPEC_NONE = 0,
+	REWIND_SC_SPEC_ENUM,		/* args[a] & mask -> ENUM0/ENUM1 */
+	REWIND_SC_SPEC_PAIR,		/* (args[a] << 16) | (args[b] & mask) -> PAIR */
+	REWIND_SC_SPEC_BITMASK,		/* args[a] & mask -> BIT0/BIT1 */
+	REWIND_SC_SPEC_USER_U64_OPEN,	/* *(u64 __user *)args[a]: O_ACCMODE + bits */
+	REWIND_SC_SPEC_USER_U64_BITS,	/* *(u64 __user *)args[a] & mask -> BIT0/BIT1 */
+	REWIND_SC_SPEC_USER_U32_ENUM,	/* *(u32 __user *)(args[a] + b) & mask -> ENUM */
+};
+
+struct rewind_sc_arg_spec {
+	u8 mode;
+	u8 arg_a;
+	u8 arg_b;
+	u64 mask;
+};
+
+struct rewind_sc_rule {
+	u16 nr;
+	struct rewind_sc_arg_spec slot[2];
+};
+
+#define SC_NONE \
+	{ .mode = REWIND_SC_SPEC_NONE }
+#define SC_ENUM(arg, m) \
+	{ .mode = REWIND_SC_SPEC_ENUM, .arg_a = (arg), .mask = (m) }
+#define SC_PAIR(a, b, m) \
+	{ .mode = REWIND_SC_SPEC_PAIR, .arg_a = (a), .arg_b = (b), .mask = (m) }
+#define SC_BITS(arg, m) \
+	{ .mode = REWIND_SC_SPEC_BITMASK, .arg_a = (arg), .mask = (m) }
+#define SC_USER_OPEN(arg) \
+	{ .mode = REWIND_SC_SPEC_USER_U64_OPEN, .arg_a = (arg), .mask = ~0ULL }
+#define SC_USER_BITS(arg, m) \
+	{ .mode = REWIND_SC_SPEC_USER_U64_BITS, .arg_a = (arg), .mask = (m) }
+#define SC_USER_U32_ENUM(arg, off, m) \
+	{ .mode = REWIND_SC_SPEC_USER_U32_ENUM, .arg_a = (arg), .arg_b = (off), .mask = (m) }
+
+static const struct rewind_sc_rule rewind_sc_rules[] = {
+	/* Pure enums and sub-op multiplexers */
+#ifdef __NR_ioctl
+	{ __NR_ioctl, { SC_ENUM(1, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_fcntl
+	{ __NR_fcntl, { SC_ENUM(1, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_futex
+	{ __NR_futex, { SC_ENUM(1, FUTEX_CMD_MASK), SC_NONE } },
+#endif
+#ifdef __NR_futex_waitv
+	{ __NR_futex_waitv, { SC_BITS(2, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_madvise
+	{ __NR_madvise, { SC_ENUM(2, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_fadvise64
+	{ __NR_fadvise64, { SC_ENUM(3, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_prctl
+	{ __NR_prctl, { SC_ENUM(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_epoll_ctl
+	{ __NR_epoll_ctl, { SC_ENUM(1, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_epoll_create1
+	{ __NR_epoll_create1, { SC_BITS(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_socket
+	{ __NR_socket, {
+		SC_PAIR(0, 1, ~(u64)(SOCK_NONBLOCK | SOCK_CLOEXEC)),
+		SC_BITS(1, (u64)(SOCK_NONBLOCK | SOCK_CLOEXEC))
+	} },
+#endif
+#ifdef __NR_socketpair
+	{ __NR_socketpair, {
+		SC_PAIR(0, 1, ~(u64)(SOCK_NONBLOCK | SOCK_CLOEXEC)),
+		SC_BITS(1, (u64)(SOCK_NONBLOCK | SOCK_CLOEXEC))
+	} },
+#endif
+#ifdef __NR_setsockopt
+	{ __NR_setsockopt, { SC_PAIR(1, 2, 0xffffULL), SC_NONE } },
+#endif
+#ifdef __NR_getsockopt
+	{ __NR_getsockopt, { SC_PAIR(1, 2, 0xffffULL), SC_NONE } },
+#endif
+#ifdef __NR_shutdown
+	{ __NR_shutdown, { SC_ENUM(1, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_clock_gettime
+	{ __NR_clock_gettime, { SC_ENUM(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_clock_getres
+	{ __NR_clock_getres, { SC_ENUM(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_clock_nanosleep
+	{ __NR_clock_nanosleep, { SC_ENUM(0, 0xffffffffULL), SC_BITS(1, 0xffffffffULL) } },
+#endif
+#ifdef __NR_timerfd_create
+	{ __NR_timerfd_create, { SC_ENUM(0, 0xffffffffULL), SC_BITS(1, 0xffffffffULL) } },
+#endif
+#ifdef __NR_timerfd_settime
+	{ __NR_timerfd_settime, { SC_BITS(1, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_sched_setattr
+	{ __NR_sched_setattr, {
+		SC_USER_U32_ENUM(1, offsetof(struct sched_attr, sched_policy), 0xffffffffULL),
+		SC_BITS(2, 0xffffffffULL)
+	} },
+#endif
+#ifdef __NR_sched_setscheduler
+	{ __NR_sched_setscheduler, { SC_ENUM(1, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_waitid
+	{ __NR_waitid, { SC_ENUM(0, 0xffffffffULL), SC_BITS(3, 0xffffffffULL) } },
+#endif
+#ifdef __NR_wait4
+	{ __NR_wait4, { SC_BITS(2, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_rt_sigaction
+	{ __NR_rt_sigaction, { SC_ENUM(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_rt_sigprocmask
+	{ __NR_rt_sigprocmask, { SC_ENUM(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_kill
+	{ __NR_kill, { SC_ENUM(1, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_tgkill
+	{ __NR_tgkill, { SC_ENUM(2, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_tkill
+	{ __NR_tkill, { SC_ENUM(1, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_lseek
+	{ __NR_lseek, { SC_ENUM(2, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_flock
+	{ __NR_flock, { SC_ENUM(1, 0xffULL), SC_NONE } },
+#endif
+#ifdef __NR_getrlimit
+	{ __NR_getrlimit, { SC_ENUM(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_setrlimit
+	{ __NR_setrlimit, { SC_ENUM(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_prlimit64
+	{ __NR_prlimit64, { SC_ENUM(1, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_bpf
+	{ __NR_bpf, { SC_ENUM(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_keyctl
+	{ __NR_keyctl, { SC_ENUM(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_seccomp
+	{ __NR_seccomp, { SC_ENUM(0, 0xffffffffULL), SC_BITS(1, 0xffffffffULL) } },
+#endif
+#ifdef __NR_ptrace
+	{ __NR_ptrace, { SC_ENUM(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_membarrier
+	{ __NR_membarrier, { SC_ENUM(0, 0xffffffffULL), SC_BITS(1, 0xffffffffULL) } },
+#endif
+#ifdef __NR_io_uring_register
+	{ __NR_io_uring_register, { SC_ENUM(1, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_io_uring_enter
+	{ __NR_io_uring_enter, { SC_BITS(3, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_quotactl
+	{ __NR_quotactl, { SC_ENUM(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_syslog
+	{ __NR_syslog, { SC_ENUM(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_kcmp
+	{ __NR_kcmp, { SC_ENUM(2, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_ioprio_set
+	{ __NR_ioprio_set, { SC_ENUM(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_ioprio_get
+	{ __NR_ioprio_get, { SC_ENUM(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_getpriority
+	{ __NR_getpriority, { SC_ENUM(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_setpriority
+	{ __NR_setpriority, { SC_ENUM(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_mbind
+	{ __NR_mbind, { SC_ENUM(2, 0xffffffffULL), SC_BITS(5, 0xffffffffULL) } },
+#endif
+#ifdef __NR_set_mempolicy
+	{ __NR_set_mempolicy, { SC_ENUM(0, 0xffffffffULL), SC_NONE } },
+#endif
+	/* Bitmask flag arguments (per-bit decomposition) */
+#ifdef __NR_fallocate
+	{ __NR_fallocate, { SC_BITS(1, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_open
+	{ __NR_open, { SC_ENUM(1, O_ACCMODE), SC_BITS(1, 0xffffffffULL & ~(u64)O_ACCMODE) } },
+#endif
+#ifdef __NR_openat
+	{ __NR_openat, { SC_ENUM(2, O_ACCMODE), SC_BITS(2, 0xffffffffULL & ~(u64)O_ACCMODE) } },
+#endif
+#ifdef __NR_openat2
+	{ __NR_openat2, { SC_USER_OPEN(2), SC_NONE } },
+#endif
+#ifdef __NR_mmap
+	{ __NR_mmap, { SC_ENUM(2, 0x7ULL), SC_BITS(3, 0xffffffffULL) } },
+#endif
+#ifdef __NR_mprotect
+	{ __NR_mprotect, { SC_ENUM(2, 0x7ULL), SC_NONE } },
+#endif
+#ifdef __NR_mremap
+	{ __NR_mremap, { SC_BITS(3, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_msync
+	{ __NR_msync, { SC_BITS(2, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_userfaultfd
+	{ __NR_userfaultfd, { SC_BITS(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_clone
+	{ __NR_clone, { SC_BITS(0, 0xffffffffULL & ~(u64)CSIGNAL), SC_NONE } },
+#endif
+#ifdef __NR_clone3
+	{ __NR_clone3, { SC_USER_BITS(0, ~0ULL), SC_NONE } },
+#endif
+#ifdef __NR_unshare
+	{ __NR_unshare, { SC_BITS(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_renameat2
+	{ __NR_renameat2, { SC_BITS(4, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_sendto
+	{ __NR_sendto, { SC_BITS(3, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_recvfrom
+	{ __NR_recvfrom, { SC_BITS(3, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_sendmsg
+	{ __NR_sendmsg, { SC_BITS(2, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_recvmsg
+	{ __NR_recvmsg, { SC_BITS(2, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_sendmmsg
+	{ __NR_sendmmsg, { SC_BITS(3, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_recvmmsg
+	{ __NR_recvmmsg, { SC_BITS(3, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_accept4
+	{ __NR_accept4, { SC_BITS(3, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_pipe2
+	{ __NR_pipe2, { SC_BITS(1, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_dup3
+	{ __NR_dup3, { SC_BITS(2, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_eventfd2
+	{ __NR_eventfd2, { SC_BITS(1, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_signalfd4
+	{ __NR_signalfd4, { SC_BITS(3, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_inotify_init1
+	{ __NR_inotify_init1, { SC_BITS(0, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_memfd_create
+	{ __NR_memfd_create, { SC_BITS(1, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_getrandom
+	{ __NR_getrandom, { SC_BITS(2, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_statx
+	{ __NR_statx, { SC_BITS(2, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_unlinkat
+	{ __NR_unlinkat, { SC_BITS(2, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_sync_file_range
+	{ __NR_sync_file_range, { SC_BITS(3, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_preadv2
+	{ __NR_preadv2, { SC_BITS(5, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_pwritev2
+	{ __NR_pwritev2, { SC_BITS(5, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_mount
+	{ __NR_mount, { SC_BITS(3, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_umount2
+	{ __NR_umount2, { SC_BITS(1, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_splice
+	{ __NR_splice, { SC_BITS(5, 0xffffffffULL), SC_NONE } },
+#endif
+#ifdef __NR_pidfd_open
+	{ __NR_pidfd_open, { SC_BITS(1, 0xffffffffULL), SC_NONE } },
+#endif
+};
+
+#define REWIND_SC_RULE_MAP_LEN	1024U
+static u8 rewind_sc_rule_index[REWIND_SC_RULE_MAP_LEN] __ro_after_init;
+
+static void __init rewind_syscall_cov_build_index(void)
+{
+	size_t i;
+
+	BUILD_BUG_ON(ARRAY_SIZE(rewind_sc_rules) >= 255);
+	for (i = 0; i < ARRAY_SIZE(rewind_sc_rules); i++) {
+		u16 nr = rewind_sc_rules[i].nr;
+
+		if (WARN_ON(nr >= REWIND_SC_RULE_MAP_LEN))
+			continue;
+		rewind_sc_rule_index[nr] = (u8)(i + 1);
+	}
+}
+
+static inline u64 rewind_sc_key(u16 nr, u16 outcome, u8 kind, u32 val)
+{
+	return ((u64)(nr & 0xfffU) << 52) |
+	       ((u64)(outcome & 0xfffU) << 40) |
+	       ((u64)kind << 32) |
+	       (u64)val;
+}
+
+static inline u32 rewind_sc_hash(u64 key)
+{
+	u64 z = key;
+
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+	return (u32)(z ^ (z >> 31));
+}
+
+/*
+ * Inserts a packed presence key into an open-addressed power-of-two table.
+ * Already-present keys return without writing so repeated syscalls dirty no
+ * guest pages. Bounded linear probing keeps worst-case lookups O(1) without
+ * maintaining a mutable occupancy counter that a host clear could race with.
+ */
+static void rewind_sc_insert(u64 *table, u32 cap, atomic_t *dropped_ptr,
+			     u64 key)
+{
+	u32 mask = cap - 1;
+	u32 idx = rewind_sc_hash(key) & mask;
+	u32 limit = cap < REWIND_SYSCALL_MAX_PROBE ? cap : REWIND_SYSCALL_MAX_PROBE;
+	u32 step;
+
+	for (step = 0; step < limit; step++) {
+		u32 slot = (idx + step) & mask;
+		u64 cur = READ_ONCE(table[slot]);
+
+		if (cur == key)
+			return;
+		if (cur == 0) {
+			u64 prev = cmpxchg64(&table[slot], 0, key);
+
+			if (prev == 0 || prev == key)
+				return;
+		}
+	}
+	if (READ_ONCE(table[idx]) != 0)
+		atomic_inc(dropped_ptr);
+}
+
+static void rewind_syscall_cov_enter(struct pt_regs *regs, long id)
+{
+	unsigned long args[6];
+	const struct rewind_sc_rule *rule;
+	u8 ridx;
+	int i;
+
+	current->rewind_sc_count = 0;
+	if (unlikely(id < 0 || is_global_init(current) ||
+		     READ_ONCE(rewind_inspecting))) {
+		current->rewind_sc_nr = -1;
+		return;
+	}
+
+	current->rewind_sc_nr = (s32)id;
+	if (unlikely(id >= REWIND_SC_RULE_MAP_LEN))
+		return;
+	ridx = rewind_sc_rule_index[id];
+	if (!ridx)
+		return;
+
+	rule = &rewind_sc_rules[ridx - 1];
+	syscall_get_arguments(current, regs, args);
+	for (i = 0; i < 2; i++) {
+		const struct rewind_sc_arg_spec *s = &rule->slot[i];
+		u8 count = current->rewind_sc_count;
+
+		if (s->mode == REWIND_SC_SPEC_NONE || count >= 2)
+			break;
+		switch (s->mode) {
+		case REWIND_SC_SPEC_ENUM:
+			current->rewind_sc_kind[count] =
+				i == 0 ? REWIND_SC_KIND_ENUM0 : REWIND_SC_KIND_ENUM1;
+			current->rewind_sc_val[count] =
+				(u32)(args[s->arg_a] & s->mask);
+			current->rewind_sc_count = count + 1;
+			break;
+		case REWIND_SC_SPEC_PAIR:
+			current->rewind_sc_kind[count] = REWIND_SC_KIND_PAIR;
+			current->rewind_sc_val[count] =
+				(((u32)args[s->arg_a] & 0xffffU) << 16) |
+				((u32)(args[s->arg_b] & s->mask) & 0xffffU);
+			current->rewind_sc_count = count + 1;
+			break;
+		case REWIND_SC_SPEC_BITMASK: {
+			u64 bits = (u64)args[s->arg_a] & s->mask;
+
+			if (bits) {
+				current->rewind_sc_kind[count] =
+					i == 0 ? REWIND_SC_KIND_BIT0 : REWIND_SC_KIND_BIT1;
+				current->rewind_sc_val[count] = bits;
+				current->rewind_sc_count = count + 1;
+			}
+			break;
+		}
+		case REWIND_SC_SPEC_USER_U64_OPEN: {
+			u64 flags = 0;
+
+			if (args[s->arg_a] &&
+			    !copy_from_user_nofault(&flags,
+						    (const u64 __user *)args[s->arg_a],
+						    sizeof(flags))) {
+				current->rewind_sc_kind[0] = REWIND_SC_KIND_ENUM0;
+				current->rewind_sc_val[0] = (u32)(flags & O_ACCMODE);
+				current->rewind_sc_count = 1;
+				flags &= ~(u64)O_ACCMODE;
+				if (flags) {
+					current->rewind_sc_kind[1] = REWIND_SC_KIND_BIT1;
+					current->rewind_sc_val[1] = flags;
+					current->rewind_sc_count = 2;
+				}
+			}
+			break;
+		}
+		case REWIND_SC_SPEC_USER_U64_BITS: {
+			u64 flags = 0;
+
+			if (args[s->arg_a] &&
+			    !copy_from_user_nofault(&flags,
+						    (const u64 __user *)args[s->arg_a],
+						    sizeof(flags))) {
+				flags &= s->mask;
+				if (flags) {
+					current->rewind_sc_kind[count] =
+						i == 0 ? REWIND_SC_KIND_BIT0 : REWIND_SC_KIND_BIT1;
+					current->rewind_sc_val[count] = flags;
+					current->rewind_sc_count = count + 1;
+				}
+			}
+			break;
+		}
+		case REWIND_SC_SPEC_USER_U32_ENUM: {
+			u32 val = 0;
+
+			if (args[s->arg_a] &&
+			    !copy_from_user_nofault(&val,
+						    (const u32 __user *)((const u8 __user *)args[s->arg_a] + s->arg_b),
+						    sizeof(val))) {
+				current->rewind_sc_kind[count] =
+					i == 0 ? REWIND_SC_KIND_ENUM0 : REWIND_SC_KIND_ENUM1;
+				current->rewind_sc_val[count] =
+					(u32)((u64)val & s->mask);
+				current->rewind_sc_count = count + 1;
+			}
+			break;
+		}
+		}
+	}
+}
+
+static void rewind_syscall_cov_exit(long id, long ret)
+{
+	u16 nr, outcome;
+	u8 count, i;
+	bool match;
+
+	if (unlikely(id < 0 || is_global_init(current) ||
+		     READ_ONCE(rewind_inspecting))) {
+		current->rewind_sc_nr = -1;
+		current->rewind_sc_count = 0;
+		return;
+	}
+
+	nr = id >= 4095 ? 4095U : (u16)id;
+	outcome = IS_ERR_VALUE((unsigned long)ret) ? (u16)(-ret) : 0U;
+	match = (current->rewind_sc_nr == (s32)id);
+	count = match ? min_t(u8, current->rewind_sc_count, 2) : 0;
+
+	rewind_sc_insert(rewind_syscall_cov.l1, REWIND_SYSCALL_L1_CAP,
+			 &rewind_syscall_cov.hdr.l1_dropped,
+			 rewind_sc_key(nr, outcome, REWIND_SC_KIND_BASE, 0));
+
+	for (i = 0; i < count; i++) {
+		u8 kind = current->rewind_sc_kind[i];
+		u64 val = current->rewind_sc_val[i];
+
+		if (kind == REWIND_SC_KIND_BIT0 || kind == REWIND_SC_KIND_BIT1) {
+			while (val) {
+				u32 bit = __ffs64(val);
+
+				val &= val - 1;
+				rewind_sc_insert(rewind_syscall_cov.l2,
+						 REWIND_SYSCALL_L2_CAP,
+						 &rewind_syscall_cov.hdr.l2_dropped,
+						 rewind_sc_key(nr, outcome, kind, bit));
+			}
+		} else if (kind != 0) {
+			rewind_sc_insert(rewind_syscall_cov.l2,
+					 REWIND_SYSCALL_L2_CAP,
+					 &rewind_syscall_cov.hdr.l2_dropped,
+					 rewind_sc_key(nr, outcome, kind, (u32)val));
+		}
+	}
+
+	current->rewind_sc_nr = -1;
+	current->rewind_sc_count = 0;
+}
+
 static void rewind_probe_sys_enter(void *data, struct pt_regs *regs, long id)
 {
 	unsigned long args[6];
@@ -749,6 +1330,8 @@ static void rewind_probe_sys_enter(void *data, struct pt_regs *regs, long id)
 
 	if (rewind_arch_is_compat_syscall())
 		return;
+
+	rewind_syscall_cov_enter(regs, id);
 
 	if (id == __NR_close) {
 		syscall_get_arguments(current, regs, args);
@@ -928,7 +1511,12 @@ static void rewind_probe_sys_exit(void *data, struct pt_regs *regs, long ret)
 	struct file *file;
 	char *path;
 
-	if (ret < 0 || rewind_arch_is_compat_syscall())
+	if (rewind_arch_is_compat_syscall())
+		return;
+
+	rewind_syscall_cov_exit(id, ret);
+
+	if (ret < 0)
 		return;
 	rewind_report_changes(regs, id, ret);
 	if (ret > 0)
@@ -1274,6 +1862,7 @@ static int __init rewind_events_init(void)
 		return 0;
 
 	rewind_arch_events_init();
+	rewind_syscall_cov_build_index();
 
 	for (i = 0; i < ARRAY_SIZE(rewind_devices); i++) {
 		err = misc_register(&rewind_devices[i]);

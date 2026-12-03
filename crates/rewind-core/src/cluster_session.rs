@@ -522,6 +522,7 @@ const SAVED_SNAP_VERSION_V7: u32 = 7;
 const SAVED_SNAP_VERSION_V8: u32 = 8;
 const SAVED_SNAP_VERSION_V9: u32 = 9;
 const SAVED_SNAP_VERSION_V10: u32 = 10;
+const SAVED_SNAP_VERSION_V11: u32 = 11;
 /// 3: pre-CoW-disk snapshot bincode. 4: CoW-disk snapshot bincode, before
 /// coverage. 7: CoW-disk snapshot bincode followed by each keyframe's nodes'
 /// coverage carried from earlier boots in the v3 coverage layout. 8: v7
@@ -532,9 +533,12 @@ const SAVED_SNAP_VERSION_V10: u32 = 10;
 /// per-keyframe [`crate::cluster::ClusterVirtioExtension`] adding `virtio-blk`,
 /// `virtio-console`, and `virtio-rng`. 11: v10 followed by per-keyframe
 /// [`crate::cluster::ClusterBranchExtension`] preserving active per-node
-/// schedules, reboot base seeds, and pending delayed branch faults. Unshipped
+/// schedules, reboot base seeds, and pending delayed branch faults. 12: v11
+/// with [`rewind_vmm::coverage::Coverage`] carries including guest syscall
+/// coverage (`syscalls`); v7..v11 decode pre-syscall
+/// [`rewind_vmm::coverage::LegacyCoverageV11`] carries explicitly. Unshipped
 /// dev versions 5 and 6 are rejected fail-closed.
-const SAVED_SNAP_VERSION: u32 = 11;
+const SAVED_SNAP_VERSION: u32 = 12;
 
 /// Portable on-disk cluster snapshot metadata referencing content-addressed
 /// guest RAM pages in `home.store()`. Multiple independent worker processes can
@@ -779,11 +783,20 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
             .expect("four bytes"),
     );
     let raw = match version {
-        SAVED_SNAP_VERSION => {
+        SAVED_SNAP_VERSION | SAVED_SNAP_VERSION_V11 => {
             let mut rest = &bytes[hdr..];
             let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
             let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> =
-                bincode::deserialize_from(&mut rest)?;
+                if version == SAVED_SNAP_VERSION {
+                    bincode::deserialize_from(&mut rest)?
+                } else {
+                    let legacy: Vec<Vec<Option<Box<rewind_vmm::coverage::LegacyCoverageV11>>>> =
+                        bincode::deserialize_from(&mut rest)?;
+                    legacy
+                        .into_iter()
+                        .map(crate::cluster::convert_legacy_carries)
+                        .collect()
+                };
             let switch_configs_json: Vec<Option<String>> =
                 bincode::deserialize_from(&mut rest)?;
             let virtio_exts: Vec<crate::cluster::ClusterVirtioExtension> =
@@ -855,8 +868,12 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
         SAVED_SNAP_VERSION_V10 | SAVED_SNAP_VERSION_V9 => {
             let mut rest = &bytes[hdr..];
             let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
-            let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> =
+            let legacy_carries: Vec<Vec<Option<Box<rewind_vmm::coverage::LegacyCoverageV11>>>> =
                 bincode::deserialize_from(&mut rest)?;
+            let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> = legacy_carries
+                .into_iter()
+                .map(crate::cluster::convert_legacy_carries)
+                .collect();
             let switch_configs_json: Vec<Option<String>> =
                 bincode::deserialize_from(&mut rest)?;
             let virtio_exts: Vec<crate::cluster::ClusterVirtioExtension> =
@@ -923,8 +940,12 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
         SAVED_SNAP_VERSION_V8 => {
             let mut rest = &bytes[hdr..];
             let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
-            let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> =
+            let legacy_carries: Vec<Vec<Option<Box<rewind_vmm::coverage::LegacyCoverageV11>>>> =
                 bincode::deserialize_from(&mut rest)?;
+            let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> = legacy_carries
+                .into_iter()
+                .map(crate::cluster::convert_legacy_carries)
+                .collect();
             let switch_configs_json: Vec<Option<String>> =
                 crate::cluster::bincode_deserialize_exact(rest)?;
             if carries.len() != snap.keyframes.len() {
@@ -974,8 +995,12 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
         SAVED_SNAP_VERSION_V7 => {
             let mut rest = &bytes[hdr..];
             let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
-            let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> =
+            let legacy_carries: Vec<Vec<Option<Box<rewind_vmm::coverage::LegacyCoverageV11>>>> =
                 crate::cluster::bincode_deserialize_exact(rest)?;
+            let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> = legacy_carries
+                .into_iter()
+                .map(crate::cluster::convert_legacy_carries)
+                .collect();
             if carries.len() != snap.keyframes.len() {
                 bail!(
                     "cluster snapshot carries coverage for {} keyframes, has {}",
@@ -3712,20 +3737,57 @@ mod saved_snapshot_tests {
 
         let mut carry = Coverage::default();
         carry.edges.insert(0x42, vec![1, 2]);
+        carry.syscalls.arch = rewind_vmm::coverage::SYSCALL_ARCH_X86_64;
+        carry.syscalls.entries.insert(rewind_vmm::coverage::SyscallEntry {
+            nr: 257,
+            outcome: 0,
+            kind: rewind_vmm::coverage::SC_KIND_BASE,
+            val: 0,
+        });
         let snap = sample_snapshot(vec![
             sample_node_kf(Some(Box::new(carry.clone()))),
             sample_node_kf(None),
         ]);
 
-        // Valid v7 round-trips through both restore and GC.
-        let good = encode_saved_snapshot(&snap).expect("encode v7");
-        let decoded = decode_saved_snapshot(&good, &mut store).expect("decode v7");
+        // Valid v12 round-trips (including syscall carry) through both restore and GC.
+        let good = encode_saved_snapshot(&snap).expect("encode v12");
+        let decoded = decode_saved_snapshot(&good, &mut store).expect("decode v12");
         assert_eq!(
             decoded.keyframes[0].nodes[0].coverage_carry.as_deref(),
             Some(&carry)
         );
         assert_eq!(decoded.manifest.nodes.len(), 2);
-        decode_saved_snapshot_live_assets(&good).expect("gc accepts v7");
+        decode_saved_snapshot_live_assets(&good).expect("gc accepts v12");
+
+        // Legacy v11 snapshot carrying non-empty LegacyCoverageV11 decodes in both restore and GC.
+        let mut legacy_carry = rewind_vmm::coverage::LegacyCoverageV11::default();
+        legacy_carry.edges.insert(0x42, vec![1, 2]);
+        let expected_legacy = Coverage::from(legacy_carry.clone());
+        let legacy_carries: Vec<Vec<Option<Box<rewind_vmm::coverage::LegacyCoverageV11>>>> =
+            vec![vec![Some(Box::new(legacy_carry)), None]];
+        let mut v11 = SAVED_SNAP_MAGIC.to_vec();
+        v11.extend_from_slice(&SAVED_SNAP_VERSION_V11.to_le_bytes());
+        v11.extend_from_slice(&bincode::serialize(&snap).expect("serialize v11"));
+        v11.extend_from_slice(&bincode::serialize(&legacy_carries).expect("v11 carries"));
+        v11.extend_from_slice(&bincode::serialize(&vec![None::<String>]).expect("v11 sc"));
+        v11.extend_from_slice(
+            &bincode::serialize(&vec![crate::cluster::extract_virtio_ext(
+                &snap.keyframes[0],
+            )])
+            .expect("v11 virtio"),
+        );
+        v11.extend_from_slice(
+            &bincode::serialize(&vec![
+                crate::cluster::extract_branch_ext(&snap.keyframes[0]).expect("v11 branch"),
+            ])
+            .expect("v11 branch bincode"),
+        );
+        let decoded_v11 = decode_saved_snapshot(&v11, &mut store).expect("decode legacy v11 carry");
+        assert_eq!(
+            decoded_v11.keyframes[0].nodes[0].coverage_carry.as_deref(),
+            Some(&expected_legacy)
+        );
+        decode_saved_snapshot_live_assets(&v11).expect("gc accepts legacy v11 carry");
 
         // Valid v4 (pre-coverage) decodes in both restore and GC.
         let mut v4 = SAVED_SNAP_MAGIC.to_vec();
@@ -3746,7 +3808,11 @@ mod saved_snapshot_tests {
         let mut v8 = SAVED_SNAP_MAGIC.to_vec();
         v8.extend_from_slice(&SAVED_SNAP_VERSION_V8.to_le_bytes());
         v8.extend_from_slice(&bincode::serialize(&legacy_snap).expect("serialize v8"));
-        let v8_carries: Vec<Vec<Option<Box<Coverage>>>> = vec![vec![None, None]];
+        let v8_carries: Vec<Vec<Option<Box<rewind_vmm::coverage::LegacyCoverageV11>>>> =
+            vec![vec![Some(Box::new(rewind_vmm::coverage::LegacyCoverageV11 {
+                edges: [(0x99, vec![3, 4])].into_iter().collect(),
+                ..Default::default()
+            })), None]];
         let v8_sc: Vec<Option<String>> = vec![None];
         v8.extend_from_slice(&bincode::serialize(&v8_carries).expect("carries"));
         v8.extend_from_slice(&bincode::serialize(&v8_sc).expect("sc"));

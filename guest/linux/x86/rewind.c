@@ -233,9 +233,7 @@ static void __init rewind_init_platform(void)
 {
 	rewind_running = true;
 	rewind_publish_tasks();
-	rewind_shared.interface = REWIND_INTERFACE;
-	rewind_shared.io_buf = __pa_symbol(rewind_io_buf);
-	rewind_shared.io_size = REWIND_IO_BUF_SIZE;
+	rewind_common_init_shared();
 	outl(__pa_symbol(&rewind_shared), REWIND_PORT_SETUP);
 
 	/*

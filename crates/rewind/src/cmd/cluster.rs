@@ -1153,12 +1153,19 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
             report.failed
         );
         println!(
-            "  coverage: {} features at {} points (probes and edges), {} corpus entries, {} probes reached",
+            "  coverage: {} features at {} points (probes, edges, syscalls), {} corpus entries, {} probes reached, {} syscall targets",
             report.features,
             report.points,
             report.corpus_size,
-            report.probes.len()
+            report.probes.len(),
+            report.syscall_features
         );
+        if report.syscalls_dropped > 0 {
+            println!(
+                "  warning: {} guest syscall coverage insertion(s) dropped because the syscall table reached capacity",
+                report.syscalls_dropped
+            );
+        }
         if let Some(last) = report.growth.last() {
             let half = report
                 .growth

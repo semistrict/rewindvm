@@ -120,7 +120,7 @@ diff -ruN a/include/linux/random.h b/include/linux/random.h
 diff -ruN a/include/linux/sched.h b/include/linux/sched.h
 --- a/include/linux/sched.h	2026-09-25 07:37:14.000000000 -0700
 +++ b/include/linux/sched.h	2026-10-26 00:00:00.000000000 -0700
-@@ -932,6 +932,13 @@
+@@ -932,6 +932,22 @@
  	const cpumask_t			*cpus_ptr;
  	cpumask_t			*user_cpus_ptr;
  	cpumask_t			cpus_mask;
@@ -130,6 +130,15 @@ diff -ruN a/include/linux/sched.h b/include/linux/sched.h
 +	 * tells it of, or 0 for all of them. A child inherits them.
 +	 */
 +	unsigned long			rewind_pinned;
++	/*
++	 * Scratch state captured on sys_enter for zero-exit presence-only
++	 * syscall coverage in rewind_common.c, consumed on sys_exit so
++	 * blocking syscalls and arch register clobbering never lose arguments.
++	 */
++	s32				rewind_sc_nr;
++	u8				rewind_sc_count;
++	u8				rewind_sc_kind[2];
++	u64				rewind_sc_val[2];
 +#endif
  	void				*migration_pending;
  	unsigned short			migration_disabled;

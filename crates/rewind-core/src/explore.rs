@@ -209,27 +209,40 @@ struct DrawnSite {
     until_ns: u64,
 }
 
+/// Node-scoped probe identifier `(node, probe_hash)`.
+type NodeProbe = (u16, u64);
+/// Observed concurrent cross-node probe pair:
+/// `(lo_node, lo_hash, hi_node, hi_hash, first_ns, focus_node)`.
+type CrossNodePairObs = (u16, u64, u16, u64, u64, u16);
+
 /// What a worker reports of one run besides how it ended.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct RunCoverage {
     /// Each feature the run set, with the virtual time its final bucket was reached.
     features: Vec<(Feature, u64)>,
-    /// Earliest virtual time each reached point was first hit (bucket-0 /
-    /// earliest crossing for probes; earliest sampled time across all buckets
-    /// for edges).
-    point_first_ns: Vec<(Point, u64)>,
+    /// Earliest virtual time each reached `(node, point)` was first hit
+    /// (bucket-0 / earliest crossing for probes; earliest sampled time across
+    /// all buckets for edges and syscalls).
+    point_first_ns: Vec<((u16, Point), u64)>,
     /// Continuous progress probes recorded: `(node, hash, peak_value, at_ns)`.
     max_values: Vec<(u16, u64, u64, u64)>,
     /// Concurrent cross-node probe pairs observed within [`CONCURRENT_PAIR_WINDOW_NS`]:
-    /// canonical `(lo_hash, hi_hash, first_ns, focus_node)`.
+    /// canonical `(lo_node, lo_hash, hi_node, hi_hash, first_ns, focus_node)`
+    /// ordered by `(lo_node, lo_hash) <= (hi_node, hi_hash)`.
     #[serde(default)]
-    cross_node_pairs: Vec<(u64, u64, u64, u16)>,
+    cross_node_pairs: Vec<CrossNodePairObs>,
     /// Black-box [`NetSwitch`] exchange/topology signatures: `(sig_hash, first_ns, focus_node)`.
     #[serde(default)]
     switch_sigs: Vec<(u64, u64, u16)>,
     /// Site names by hash.
     names: Vec<(u64, String)>,
     buggify_sites: Vec<DrawnSite>,
+    /// Guest architecture tags per node (`(node, arch)`) for formatting syscall names.
+    #[serde(default)]
+    syscall_arches: Vec<(u16, u32)>,
+    /// Total L1 + L2 guest syscall insertions dropped when a node's table filled.
+    #[serde(default)]
+    syscalls_dropped: u64,
     /// The region stats, summed over nodes.
     stats: RegionStats,
 }
@@ -252,18 +265,18 @@ enum PairTimelineEvent {
 
 /// Merges probe-crossing events and node crash/restart boundaries across nodes
 /// and pairs each live node's latest probe with every other live node's probe
-/// active within `window_ns`, returning canonical unordered
-/// `(lo_hash, hi_hash, first_ns, focus_node)` tuples at zero extra VM exit
-/// cost. Preserves per-node emission order on equal timestamps (#1559),
-/// orders equal-time crashes after pre-crash probes and restarts before
-/// post-restart probes, and merges fresh current-boot `live_coverage` events
-/// after restarts so repeated probes in a new boot still pair (#1560, #1574).
+/// active within `window_ns`, returning node-scoped canonical unordered
+/// `(lo_node, lo_hash, hi_node, hi_hash, first_ns, focus_node)` tuples at zero
+/// extra VM exit cost. Preserves per-node emission order on equal timestamps
+/// (#1559), orders equal-time crashes after pre-crash probes and restarts
+/// before post-restart probes, and merges fresh current-boot `live_coverage`
+/// events after restarts so repeated probes in a new boot still pair (#1560, #1574).
 fn extract_cross_node_pairs(
     coverage: &[Option<Coverage>],
     live_coverage: &[Option<Coverage>],
     lifecycle_resets: &[(u64, usize, LifecycleResetKind)],
     window_ns: u64,
-) -> Vec<(u64, u64, u64, u16)> {
+) -> Vec<CrossNodePairObs> {
     if coverage.len() < 2 {
         return Vec::new();
     }
@@ -375,12 +388,13 @@ fn extract_cross_node_pairs(
         PairTimelineEvent::Crash => (t, phase, 2u8, node, usize::MAX),
     });
     let mut last_on_node: Vec<Option<(u64, u64)>> = vec![None; node_count];
-    let mut pairs: BTreeMap<(u64, u64), (u64, u16)> = BTreeMap::new();
+    let mut pairs: BTreeMap<(NodeProbe, NodeProbe), (u64, u16)> = BTreeMap::new();
     for (t, _epoch, node, ev) in timeline {
         let PairTimelineEvent::Probe { hash, .. } = ev else {
             last_on_node[node] = None;
             continue;
         };
+        let a = (node as u16, hash);
         for (other, prev) in last_on_node.iter().enumerate() {
             if other == node {
                 continue;
@@ -389,11 +403,8 @@ fn extract_cross_node_pairs(
                 continue;
             };
             if t.saturating_sub(other_t) <= window_ns {
-                let key = if hash <= other_hash {
-                    (hash, other_hash)
-                } else {
-                    (other_hash, hash)
-                };
+                let b = (other as u16, other_hash);
+                let key = if a <= b { (a, b) } else { (b, a) };
                 if let Some((first_ns, _)) = pairs.get_mut(&key) {
                     if t < *first_ns {
                         *first_ns = t;
@@ -407,7 +418,9 @@ fn extract_cross_node_pairs(
     }
     pairs
         .into_iter()
-        .map(|((lo, hi), (t, focus))| (lo, hi, t, focus))
+        .map(|(((lo_node, lo_hash), (hi_node, hi_hash)), (t, focus))| {
+            (lo_node, lo_hash, hi_node, hi_hash, t, focus)
+        })
         .collect()
 }
 
@@ -666,19 +679,20 @@ impl Sampler {
             .iter()
             .map(|c| c.as_ref().map(|c| c.first_crossings()).unwrap_or_default())
             .collect();
-        let mut earliest_sampled_by_point: HashMap<Point, u64> = HashMap::new();
+        let mut earliest_sampled_by_point: HashMap<(u16, Point), u64> = HashMap::new();
         for (&f, &t) in &self.first_seen {
-            let e = earliest_sampled_by_point.entry(f.point).or_insert(t);
+            let e = earliest_sampled_by_point.entry((f.node, f.point)).or_insert(t);
             *e = (*e).min(t);
         }
-        let mut earliest_logged_probe: HashMap<u64, u64> = HashMap::new();
-        for node_crossings in &crossings {
+        let mut earliest_logged_probe: HashMap<(u16, u64), u64> = HashMap::new();
+        for (node_idx, node_crossings) in crossings.iter().enumerate() {
+            let node16 = node_idx as u16;
             for (&(hash, _bucket), &t) in node_crossings {
-                let e = earliest_logged_probe.entry(hash).or_insert(t);
+                let e = earliest_logged_probe.entry((node16, hash)).or_insert(t);
                 *e = (*e).min(t);
             }
         }
-        let mut point_first: BTreeMap<Point, u64> = BTreeMap::new();
+        let mut point_first: BTreeMap<(u16, Point), u64> = BTreeMap::new();
         let mut features: Vec<(Feature, u64)> =
             cluster_features_with(&coverage, self.edge_buckets, self.edge_mask())
                 .into_iter()
@@ -688,19 +702,20 @@ impl Sampler {
                         Point::Probe(hash) => crossings
                             .get(f.node as usize)
                             .and_then(|c| c.get(&(hash, f.bucket)).copied()),
-                        Point::Edge { .. } => None,
+                        Point::Edge { .. } | Point::Syscall { .. } => None,
                     };
                     let ft = logged.map_or(sampled, |t| t.min(sampled));
+                    let key = (f.node, f.point);
                     let mut pt_t = ft;
-                    if let Some(&st) = earliest_sampled_by_point.get(&f.point) {
+                    if let Some(&st) = earliest_sampled_by_point.get(&key) {
                         pt_t = pt_t.min(st);
                     }
                     if let Point::Probe(hash) = f.point
-                        && let Some(&lt) = earliest_logged_probe.get(&hash)
+                        && let Some(&lt) = earliest_logged_probe.get(&(f.node, hash))
                     {
                         pt_t = pt_t.min(lt);
                     }
-                    let e = point_first.entry(f.point).or_insert(pt_t);
+                    let e = point_first.entry(key).or_insert(pt_t);
                     *e = (*e).min(pt_t);
                     (f, ft)
                 })
@@ -708,11 +723,17 @@ impl Sampler {
         features.sort_unstable();
         let mut names = BTreeMap::new();
         let mut max_values = Vec::new();
+        let mut syscall_arches = Vec::new();
+        let mut syscalls_dropped = 0u64;
         let mut stats = RegionStats::default();
         for (node, cov) in coverage.iter().enumerate() {
             let Some(cov) = cov else {
                 continue;
             };
+            if cov.syscalls.arch != 0 {
+                syscall_arches.push((node as u16, cov.syscalls.arch));
+            }
+            syscalls_dropped = syscalls_dropped.saturating_add(cov.syscalls.total_dropped());
             for site in cov.sites.values() {
                 if site.kind & (KIND_PROBE | KIND_MAX) != 0
                     && let Some(name) = &site.name
@@ -751,6 +772,8 @@ impl Sampler {
             switch_sigs,
             names: names.into_iter().collect(),
             buggify_sites,
+            syscall_arches,
+            syscalls_dropped,
             stats,
         })
     }
@@ -793,6 +816,36 @@ impl SancovSampling {
         } else if !self.observed {
             self.runs_since_check = (self.runs_since_check + 1) % Self::RECHECK_INTERVAL;
         }
+    }
+}
+
+/// Decides once at warm-root boot whether periodic mid-run sampling must stay
+/// unconditionally enabled for every branch on this worker. True when the root
+/// checkpoint precedes guest setup (`root_until_ns == 0` or any node lacks a
+/// parsed coverage snapshot yet) or when any node already exposes guest kernel
+/// syscall coverage (`syscalls.arch != 0`).
+fn should_always_sample(root_until_ns: u64, root_coverage: &[Option<Coverage>]) -> bool {
+    root_until_ns == 0
+        || root_coverage
+            .iter()
+            .any(|cov| cov.is_none() || cov.as_ref().is_some_and(|c| c.syscalls.arch != 0))
+}
+
+fn effective_branch_sample_ns(
+    always_sample: bool,
+    any_edge_enabled: bool,
+    sancov_sampling: &mut SancovSampling,
+    sample_ns: Option<u64>,
+    sancov_seen: bool,
+) -> Option<u64> {
+    if always_sample {
+        sample_ns
+    } else if any_edge_enabled {
+        sancov_sampling.effective_sample_ns(sample_ns, sancov_seen)
+    } else if sancov_sampling.runs_since_check == 0 {
+        sample_ns
+    } else {
+        None
     }
 }
 
@@ -847,6 +900,12 @@ struct WarmCluster {
     forks: ForkCache<ClusterCheckpointId>,
     /// Tracks whether any guest has registered sancov edge counters.
     sancov_sampling: SancovSampling,
+    /// Immutable boot-time flag keeping periodic sampling unconditionally
+    /// enabled whenever the root precedes guest setup (e.g. `--warm-ms 0`) or
+    /// any node advertises guest kernel syscall coverage. Because syscall
+    /// entries carry no guest-logged timestamps, sampling cadence must never
+    /// depend on prior runs executed on this worker.
+    always_sample: bool,
     /// How SanCov (`Point::Edge`) hit counts are bucketed inside this worker.
     edge_buckets: EdgeBuckets,
     /// Per-node mask enabling SanCov edge scoring (`empty` = all nodes).
@@ -1194,12 +1253,13 @@ impl WarmCluster {
         };
         let any_edge_enabled =
             self.edge_node_mask.is_empty() || self.edge_node_mask.iter().any(|&on| on);
-        let effective_sample_ns = if any_edge_enabled {
-            self.sancov_sampling
-                .effective_sample_ns(sample_ns, sancov_seen)
-        } else {
-            None
-        };
+        let effective_sample_ns = effective_branch_sample_ns(
+            self.always_sample,
+            any_edge_enabled,
+            &mut self.sancov_sampling,
+            sample_ns,
+            sancov_seen,
+        );
         let rewind_us = t_rewind.elapsed().as_micros() as u64;
         let mut trace_enabled = false;
         let mut actual_fork_ns = capture_trace_from_ns.unwrap_or(0);
@@ -1436,9 +1496,12 @@ impl WarmCluster {
                 );
             }
         }
-        // Enable black-box NetSwitch coverage right before the warm root
-        // checkpoint so every branch starts from a clean post-root switch map.
+        // Enable black-box NetSwitch coverage and reset guest syscall coverage
+        // right before the warm root checkpoint so every branch starts from a
+        // clean post-root baseline.
         cluster.enable_switch_coverage();
+        cluster.clear_syscall_coverage()?;
+        let always_sample = should_always_sample(root_until_ns, &cluster.coverage()?);
         let root = cluster.checkpoint()?;
         let root_ns = cluster.cluster_ns();
         let root_vm_gens = cluster.node_vm_gens();
@@ -1453,6 +1516,7 @@ impl WarmCluster {
                 stop_when,
                 forks: ForkCache::default(),
                 sancov_sampling: SancovSampling::default(),
+                always_sample,
                 edge_buckets,
                 edge_node_mask,
             },
@@ -1841,6 +1905,9 @@ pub struct CorpusEntry {
     /// Edges it was the first run to take, as (node, module key, index in
     /// the module's counter section, which is its index in the pc-table).
     pub new_edges: Vec<(u16, u64, u32)>,
+    /// Guest syscall targets it was the first run to reach, as `(node, label)`.
+    #[serde(default)]
+    pub new_syscalls: Vec<(u16, String)>,
     pub picks: u32,
 }
 
@@ -1863,6 +1930,12 @@ pub struct SearchResult {
     /// Distinct black-box `NetSwitch` exchange/topology signatures observed.
     #[serde(default)]
     pub switch_features: usize,
+    /// Distinct node-scoped guest syscall targets observed across the search.
+    #[serde(default)]
+    pub syscall_features: usize,
+    /// Maximum dropped guest syscall coverage insertions observed in any run.
+    #[serde(default)]
+    pub syscalls_dropped: u64,
     /// The guests' sanitizer stats, from the run with the most modules.
     pub sancov: RegionStats,
 }
@@ -1871,9 +1944,10 @@ struct Entry {
     report: CorpusEntry,
     /// The virtual time its run ended at.
     end_ns: u64,
-    /// Earliest virtual time this entry reached each point (across any node),
-    /// so children can tell inherited points from organically discovered ones.
-    points: HashMap<Point, u64>,
+    /// Earliest virtual time this entry reached each `(node, point)`, so
+    /// children can tell inherited per-node points from organically discovered
+    /// ones.
+    points: HashMap<(u16, Point), u64>,
     /// BUGGIFY sites drawn in this entry with their active state and first-seen
     /// timestamp, so children only force or preserve sites already present in
     /// the parent's coverage region table at `fork_at`.
@@ -1887,9 +1961,14 @@ struct Entry {
 /// and black-box `NetSwitch` exchange/topology signatures).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 enum SecondaryKey {
-    /// Two probes active on different nodes within [`CONCURRENT_PAIR_WINDOW_NS`]
-    /// (canonicalized with `lo <= hi`).
-    CrossNodePair { lo: u64, hi: u64 },
+    /// Two probes active on different nodes within [`CONCURRENT_PAIR_WINDOW_NS`],
+    /// node-scoped and canonicalized with `(lo_node, lo_hash) <= (hi_node, hi_hash)`.
+    CrossNodePair {
+        lo_node: u16,
+        lo_hash: u64,
+        hi_node: u16,
+        hi_hash: u64,
+    },
     /// Black-box `NetSwitch` exchange or 2-gram transition under active fault
     /// topology.
     SwitchSig(u64),
@@ -1913,7 +1992,7 @@ const MAX_SECONDARY_FRONTIER_BLACKBOX: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
     Feature(Feature),
-    Max { hash: u64, value: u64 },
+    Max { node: u16, hash: u64, value: u64 },
     Secondary(SecondaryKey),
 }
 
@@ -2099,34 +2178,35 @@ struct Search<'a> {
     /// For each feature, the corpus entry whose run reached it earliest,
     /// and when: where a child forks to try again from it.
     earliest: BTreeMap<Feature, (usize, u64)>,
-    /// For each continuous progress probe (`probe_max`), the corpus entry
-    /// holding the highest value observed so far.
-    max_frontier: BTreeMap<u64, MaxFrontier>,
+    /// For each `(node, probe_max hash)`, the corpus skyline holding the
+    /// highest values observed on that node so far.
+    max_frontier: BTreeMap<(u16, u64), MaxFrontier>,
     /// Capped secondary frontier of concurrent cross-node probe pairs and
     /// black-box `NetSwitch` signatures (`<= MAX_SECONDARY_FRONTIER`).
     secondary_frontier: BTreeMap<SecondaryKey, SecondaryPoint>,
     /// Total runs that observed each secondary key (tracks uniqueness & rarity).
     secondary_runs: HashMap<SecondaryKey, u64>,
-    /// Organic discovery counts per point (excluding runs whose parent
-    /// already reached that point before the fork) and inherited run counts,
-    /// giving an empirical discovery probability `organic / eligible` that
-    /// focuses the search on genuinely rare frontier states without
-    /// penalising a rare milestone for being forked repeatedly.
-    organic_point_runs: HashMap<Point, u64>,
-    inherited_point_runs: HashMap<Point, u64>,
+    /// Organic discovery counts per `(node, point)` (excluding runs whose
+    /// parent already reached that `(node, point)` before the fork) and
+    /// inherited run counts, giving an empirical discovery probability
+    /// `organic / eligible` that focuses the search on genuinely rare per-node
+    /// frontier states without penalising a rare milestone for being forked
+    /// repeatedly.
+    organic_point_runs: HashMap<(u16, Point), u64>,
+    inherited_point_runs: HashMap<(u16, Point), u64>,
     feature_runs: HashMap<Feature, u64>,
-    /// Incremented whenever any run reaches a point no run had seen before,
-    /// so workers preempt older bursts and jump to the new frontier.
+    /// Incremented whenever any run reaches a `(node, point)` no run had seen
+    /// before, so workers preempt older bursts and jump to the new frontier.
     novel_point_epoch: u64,
-    /// Runs completed since the last cluster-wide brand-new point was found:
+    /// Runs completed since the last brand-new per-node point was found:
     /// low while climbing a productive frontier (stay focused on forks),
     /// higher during a plateau (mix in more fresh roots to reach new basins).
     runs_since_new_point: u64,
     /// How often each feature was picked to fork at, and how many children
-    /// forked from it reached a probe or edge no run had reached before.
+    /// forked from it reached a probe, edge, or syscall no run had reached before.
     feature_picks: HashMap<Feature, u32>,
     feature_wins: HashMap<Feature, f64>,
-    max_wins: HashMap<u64, f64>,
+    max_wins: HashMap<(u16, u64), f64>,
     secondary_wins: HashMap<SecondaryKey, f64>,
     /// MOpt-style adaptive mutation operator stats (attempts and wins with
     /// periodic sliding-window decay).
@@ -2136,6 +2216,8 @@ struct Search<'a> {
     /// RAM (`KEPT_FORKS` capacity), used to discount replay cost on cache hits.
     worker_cache: Vec<Vec<(usize, u64)>>,
     names: BTreeMap<u64, String>,
+    syscall_arches: BTreeMap<u16, u32>,
+    syscalls_dropped: u64,
     outcomes: Vec<BranchOutcome>,
     growth: Vec<GrowthPoint>,
     sancov: RegionStats,
@@ -2179,6 +2261,8 @@ impl<'a> Search<'a> {
             op_wins: HashMap::new(),
             worker_cache: (0..first_wave.max(1)).map(|_| Vec::new()).collect(),
             names: BTreeMap::new(),
+            syscall_arches: BTreeMap::new(),
+            syscalls_dropped: 0,
             outcomes: Vec::new(),
             growth: Vec::new(),
             sancov: RegionStats::default(),
@@ -2266,9 +2350,9 @@ impl<'a> Search<'a> {
         let depth = self.corpus[parent].report.lineage.len().saturating_sub(1);
         let picks = match target {
             Target::Feature(f) => self.feature_picks.get(&f).copied().unwrap_or(0),
-            Target::Max { hash, value } => self
+            Target::Max { node, hash, value } => self
                 .max_frontier
-                .get(&hash)
+                .get(&(node, hash))
                 .and_then(|mf| mf.skyline.iter().find(|p| p.value == value))
                 .map_or(0, |p| p.picks),
             Target::Secondary(key) => self
@@ -2359,8 +2443,8 @@ impl<'a> Search<'a> {
                     Target::Feature(f) => {
                         *self.feature_picks.entry(f).or_insert(0) += 1;
                     }
-                    Target::Max { hash, value } => {
-                        if let Some(mf) = self.max_frontier.get_mut(&hash) {
+                    Target::Max { node, hash, value } => {
+                        if let Some(mf) = self.max_frontier.get_mut(&(node, hash)) {
                             mf.note_pick(value);
                         }
                     }
@@ -2385,7 +2469,7 @@ impl<'a> Search<'a> {
         // frontier, spend ~98% of runs forking it; during a coverage plateau,
         // mix in fresh root runs (~25% of runs) to reach new rare basins, then
         // immediately snap back to pure climbing when a new point appears.
-        let want_fresh_root = if self.corpus.len() > 1 && burst_len > 1 {
+        let want_fresh_root = if !self.corpus.is_empty() && burst_len > 1 {
             if self.runs_since_new_point >= 24 {
                 !self.chance(3)
             } else if self.runs_since_new_point >= 12 {
@@ -2470,16 +2554,24 @@ impl<'a> Search<'a> {
             .earliest
             .keys()
             .any(|f| matches!(f.point, Point::Probe(_)));
+        let has_edge = self
+            .earliest
+            .keys()
+            .any(|f| matches!(f.point, Point::Edge { .. }));
         let has_rare_feature = self.earliest.keys().any(|f| {
             if has_explicit_probe && !matches!(f.point, Point::Probe(_)) {
                 return false;
             }
+            if !has_explicit_probe && has_edge && !matches!(f.point, Point::Edge { .. }) {
+                return false;
+            }
+            let key = (f.node, f.point);
             let inherited = self
                 .inherited_point_runs
-                .get(&f.point)
+                .get(&key)
                 .copied()
                 .unwrap_or(0);
-            let organic = self.organic_point_runs.get(&f.point).copied().unwrap_or(1);
+            let organic = self.organic_point_runs.get(&key).copied().unwrap_or(1);
             let eligible = completed.saturating_sub(inherited).max(organic);
             organic * 4 <= eligible.max(4)
         });
@@ -2569,20 +2661,21 @@ impl<'a> Search<'a> {
             return (Target::Secondary(chosen_key), entry, at, focus_node);
         }
         if pick_max {
-            // Stage 1: pick which max-probe to climb (one weight per probe so
-            // a probe with a larger skyline never outvotes one with fewer
-            // entries, and productive probes outpace random noise).
-            let probe_weights: Vec<(u64, f64)> = self
+            // Stage 1: pick which `(node, max_probe)` to climb (one weight per
+            // node-scoped max-probe so a probe with a larger skyline never
+            // outvotes one with fewer entries, and productive probes outpace
+            // random noise).
+            let probe_weights: Vec<((u16, u64), f64)> = self
                 .max_frontier
                 .iter()
-                .map(|(&hash, mf)| {
+                .map(|(&key, mf)| {
                     let noise_factor = if mf.is_trivial_counter(root_runs) {
                         0.05
                     } else {
                         1.0
                     };
                     let rarity = (completed as f64 + 1.0) / (mf.runs_at_best as f64 + 0.5);
-                    let wins = self.max_wins.get(&hash).copied().unwrap_or(0.0);
+                    let wins = self.max_wins.get(&key).copied().unwrap_or(0.0);
                     let min_picks = mf
                         .skyline
                         .iter()
@@ -2591,24 +2684,24 @@ impl<'a> Search<'a> {
                         .unwrap_or(0) as f64;
                     let decay = (1.0 + min_picks) * (1.0 + min_picks);
                     (
-                        hash,
+                        key,
                         rarity * noise_factor * (1.0 + wins) * (1.0 + wins) / decay,
                     )
                 })
                 .collect();
             let total: f64 = probe_weights.iter().map(|(_, w)| w).sum();
             let mut at = (self.next_u64() as f64 / u64::MAX as f64) * total;
-            let mut chosen_hash = probe_weights[probe_weights.len() - 1].0;
-            for (h, w) in &probe_weights {
+            let mut chosen_key = probe_weights[probe_weights.len() - 1].0;
+            for (k, w) in &probe_weights {
                 if at < *w {
-                    chosen_hash = *h;
+                    chosen_key = *k;
                     break;
                 }
                 at -= w;
             }
-            // Stage 2: pick a Pareto skyline point for `chosen_hash`, favoring
+            // Stage 2: pick a Pareto skyline point for `chosen_key`, favoring
             // high values with ample runway and low picks.
-            let mf = &self.max_frontier[&chosen_hash];
+            let mf = &self.max_frontier[&chosen_key];
             let best = mf.best_value().max(1) as f64;
             let pt_weights: Vec<(usize, f64)> = mf
                 .skyline
@@ -2646,7 +2739,7 @@ impl<'a> Search<'a> {
                 pt_at -= w;
             }
             let (entry, t, value, focus_node) = {
-                let mf = self.max_frontier.get_mut(&chosen_hash).expect("chosen max");
+                let mf = self.max_frontier.get_mut(&chosen_key).expect("chosen max");
                 let pt = &mut mf.skyline[chosen_idx];
                 pt.picks += 1;
                 (pt.entry, pt.at_ns, pt.value, pt.node)
@@ -2660,7 +2753,8 @@ impl<'a> Search<'a> {
             };
             return (
                 Target::Max {
-                    hash: chosen_hash,
+                    node: chosen_key.0,
+                    hash: chosen_key.1,
                     value,
                 },
                 entry,
@@ -2668,39 +2762,84 @@ impl<'a> Search<'a> {
                 focus_node,
             );
         }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PointTier {
+            Probe,
+            Edge,
+            Syscall,
+        }
+        let tier_of = |p: Point| match p {
+            Point::Probe(_) => PointTier::Probe,
+            Point::Edge { .. } => PointTier::Edge,
+            Point::Syscall { .. } => PointTier::Syscall,
+        };
         let mut lowest: HashMap<(u16, Point), u8> = HashMap::new();
         let mut has_probes = false;
         let mut has_edges = false;
+        let mut has_syscalls = false;
         for f in self.earliest.keys() {
             let b = lowest.entry((f.node, f.point)).or_insert(f.bucket);
             *b = (*b).min(f.bucket);
             match f.point {
                 Point::Probe(_) => has_probes = true,
                 Point::Edge { .. } => has_edges = true,
+                Point::Syscall { .. } => has_syscalls = true,
             }
         }
-        let want_edge = match (has_probes, has_edges) {
-            (true, true) => self.chance(4),
-            (false, true) => true,
-            _ => false,
+        let want_tier = match (has_probes, has_edges, has_syscalls) {
+            (true, true, true) => {
+                if !self.chance(4) {
+                    PointTier::Probe
+                } else if self.chance(4) {
+                    PointTier::Syscall
+                } else {
+                    PointTier::Edge
+                }
+            }
+            (true, true, false) => {
+                if self.chance(4) {
+                    PointTier::Edge
+                } else {
+                    PointTier::Probe
+                }
+            }
+            (true, false, true) => {
+                if self.chance(4) {
+                    PointTier::Syscall
+                } else {
+                    PointTier::Probe
+                }
+            }
+            (true, false, false) => PointTier::Probe,
+            (false, true, true) => {
+                if self.chance(4) {
+                    PointTier::Syscall
+                } else {
+                    PointTier::Edge
+                }
+            }
+            (false, true, false) => PointTier::Edge,
+            (false, false, true) => PointTier::Syscall,
+            (false, false, false) => PointTier::Probe,
         };
-        let mut point_picks: HashMap<Point, u32> = HashMap::new();
+        let mut point_picks: HashMap<(u16, Point), u32> = HashMap::new();
         for (f, &p) in &self.feature_picks {
-            *point_picks.entry(f.point).or_insert(0) += p;
+            *point_picks.entry((f.node, f.point)).or_insert(0) += p;
         }
         let weights: Vec<(Feature, f64)> = self
             .earliest
             .keys()
-            .filter(|f| matches!(f.point, Point::Edge { .. }) == want_edge)
+            .filter(|f| tier_of(f.point) == want_tier)
             .map(|f| {
-                let is_first = lowest[&(f.node, f.point)] == f.bucket;
+                let key = (f.node, f.point);
+                let is_first = lowest[&key] == f.bucket;
                 let (first, rarity) = if is_first {
                     let inherited = self
                         .inherited_point_runs
-                        .get(&f.point)
+                        .get(&key)
                         .copied()
                         .unwrap_or(0);
-                    let organic = self.organic_point_runs.get(&f.point).copied().unwrap_or(1);
+                    let organic = self.organic_point_runs.get(&key).copied().unwrap_or(1);
                     let eligible = completed.saturating_sub(inherited).max(organic);
                     let p_hat = (organic as f64 + 0.5) / (eligible as f64 + 1.0);
                     (1.0, 1.0 / p_hat)
@@ -2709,10 +2848,9 @@ impl<'a> Search<'a> {
                     let p_hat = (hits + 0.5) / (completed as f64 + 1.0);
                     (0.01, (1.0 / p_hat).sqrt())
                 };
-                // Collapse picks across symmetric nodes and buckets of the
-                // same point so a dead-end probe across 3 replicas doesn't
-                // receive 3x+ the bursts before decaying.
-                let picks = f64::from(point_picks.get(&f.point).copied().unwrap_or(0));
+                // Collapse picks across buckets of the same `(node, point)`
+                // while keeping distinct nodes independent.
+                let picks = f64::from(point_picks.get(&key).copied().unwrap_or(0));
                 let wins = self.feature_wins.get(f).copied().unwrap_or(0.0);
                 let (entry_idx, t) = self.earliest[f];
                 let entry = &self.corpus[entry_idx];
@@ -2746,7 +2884,22 @@ impl<'a> Search<'a> {
         let (entry, t) = self.earliest[&chosen];
         self.corpus[entry].report.picks += 1;
         let end = self.corpus[entry].end_ns.max(t);
-        let at = if self.chance(4) {
+        let at = if t >= end {
+            // Feature was only observed at run end (e.g. a run shorter than
+            // `sample_ns` or an exit-time syscall/probe): forking at `end`
+            // leaves zero runway for mutations, so back off into the parent's
+            // active prefix `[from, midpoint]`.
+            let from = self.corpus[entry]
+                .report
+                .lineage
+                .last()
+                .map_or(root_ns, |s| s.from_ns);
+            if self.chance(2) {
+                from
+            } else {
+                self.uniform(from, from + end.saturating_sub(from) / 2)
+            }
+        } else if self.chance(4) {
             self.uniform(t, t + (end - t) / 2)
         } else {
             t
@@ -3073,76 +3226,94 @@ impl<'a> Search<'a> {
         }
         let fork_at = job.lineage.last().map_or(0, |s| s.from_ns);
         if let Some(p) = job.parent {
-            for (&pt, &pt_ns) in &self.corpus[p].points {
+            for (&key, &pt_ns) in &self.corpus[p].points {
                 if pt_ns <= fork_at {
-                    *self.inherited_point_runs.entry(pt).or_insert(0) += 1;
+                    *self.inherited_point_runs.entry(key).or_insert(0) += 1;
                 }
             }
         }
+        for &(node, arch) in &coverage.syscall_arches {
+            if arch != 0 {
+                self.syscall_arches.entry(node).or_insert(arch);
+            }
+        }
+        self.syscalls_dropped = self.syscalls_dropped.max(coverage.syscalls_dropped);
         let mut organic_points = BTreeSet::new();
-        let mut run_points: HashMap<Point, u64> = HashMap::new();
-        for &(pt, t) in &coverage.point_first_ns {
-            let entry_t = run_points.entry(pt).or_insert(t);
+        let mut run_points: HashMap<(u16, Point), u64> = HashMap::new();
+        for &(key, t) in &coverage.point_first_ns {
+            let entry_t = run_points.entry(key).or_insert(t);
             *entry_t = (*entry_t).min(t);
         }
         for &(f, t) in &coverage.features {
             *self.feature_runs.entry(f).or_insert(0) += 1;
-            let entry_t = run_points.entry(f.point).or_insert(t);
+            let entry_t = run_points.entry((f.node, f.point)).or_insert(t);
             *entry_t = (*entry_t).min(t);
         }
-        for &pt in run_points.keys() {
+        for &key in run_points.keys() {
             let inherited = job.parent.is_some_and(|p| {
                 self.corpus[p]
                     .points
-                    .get(&pt)
+                    .get(&key)
                     .is_some_and(|&pt_ns| pt_ns <= fork_at)
             });
             if !inherited {
-                organic_points.insert(pt);
+                organic_points.insert(key);
             }
         }
         let mut brand_new_probe = false;
         let mut brand_new_edge = false;
-        for pt in organic_points {
-            let count = self.organic_point_runs.entry(pt).or_insert(0);
+        let mut brand_new_syscall = false;
+        for key in organic_points {
+            let count = self.organic_point_runs.entry(key).or_insert(0);
             if *count == 0 {
-                match pt {
+                match key.1 {
                     Point::Probe(_) => brand_new_probe = true,
                     Point::Edge { .. } => brand_new_edge = true,
+                    Point::Syscall { .. } => brand_new_syscall = true,
                 }
             }
             *count += 1;
         }
-        // When explicit `probe!` or `probe_max!` sites are present, do not let
-        // stray SanCov `Point::Edge` discoveries preempt active fork bursts or
-        // reset plateau tracking; pure-SanCov clusters without explicit probes
-        // keep full edge-driven burst preemption.
+        // Priority tiers for burst preemption:
+        // 1. Explicit `probe!` / `probe_max!` sites (when present, neither
+        //    edges nor syscalls preempt active probe fork bursts).
+        // 2. SanCov `Point::Edge` (when no explicit probes exist, edges drive
+        //    burst preemption while syscalls still enrich the corpus).
+        // 3. Guest kernel `Point::Syscall` (on uninstrumented binaries with no
+        //    explicit probes or SanCov edges, syscalls drive full burst
+        //    preemption).
         let has_explicit_probes = self
             .organic_point_runs
             .keys()
-            .any(|p| matches!(p, Point::Probe(_)))
+            .any(|(_, p)| matches!(p, Point::Probe(_)))
             || !self.max_frontier.is_empty();
-        let mut brand_new_point = brand_new_probe || (!has_explicit_probes && brand_new_edge);
-        // Collapse continuous max-probes across nodes to each probe's peak
+        let has_edges = self
+            .organic_point_runs
+            .keys()
+            .any(|(_, p)| matches!(p, Point::Edge { .. }));
+        let mut brand_new_point = brand_new_probe
+            || (!has_explicit_probes && brand_new_edge)
+            || (!has_explicit_probes && !has_edges && brand_new_syscall);
+        // Track continuous max-probes per `(node, hash)` to each node's peak
         // value and earliest timestamp in this run.
-        let mut run_max: BTreeMap<u64, (u64, u64, u16)> = BTreeMap::new();
+        let mut run_max: BTreeMap<(u16, u64), (u64, u64)> = BTreeMap::new();
         for &(node, hash, value, at_ns) in &coverage.max_values {
             run_max
-                .entry(hash)
+                .entry((node, hash))
                 .and_modify(|cur| {
                     if value > cur.0 || (value == cur.0 && at_ns < cur.1) {
-                        *cur = (value, at_ns, node);
+                        *cur = (value, at_ns);
                     }
                 })
-                .or_insert((value, at_ns, node));
+                .or_insert((value, at_ns));
         }
-        // (hash, value, at_ns, node, strict_improvement, preempt)
-        let mut max_updates: Vec<(u64, u64, u64, u16, bool, bool)> = Vec::new();
+        // (node, hash, value, at_ns, strict_improvement, preempt)
+        let mut max_updates: Vec<(u16, u64, u64, u64, bool, bool)> = Vec::new();
         let mut new_max_record = false;
-        for (hash, (val, at_ns, node)) in run_max {
-            match self.max_frontier.get_mut(&hash) {
+        for ((node, hash), (val, at_ns)) in run_max {
+            match self.max_frontier.get_mut(&(node, hash)) {
                 None => {
-                    max_updates.push((hash, val, at_ns, node, true, true));
+                    max_updates.push((node, hash, val, at_ns, true, true));
                     new_max_record = true;
                 }
                 Some(mf) => {
@@ -3154,7 +3325,7 @@ impl<'a> Search<'a> {
                     if admits {
                         let trivial = mf.is_trivial_counter(self.root_runs.max(1));
                         let milestone = MaxFrontier::is_milestone(old_best, val);
-                        max_updates.push((hash, val, at_ns, node, strict, milestone && !trivial));
+                        max_updates.push((node, hash, val, at_ns, strict, milestone && !trivial));
                         if strict {
                             new_max_record = true;
                         }
@@ -3167,41 +3338,55 @@ impl<'a> Search<'a> {
         }
         // Track concurrent cross-node probe pairs and black-box NetSwitch
         // signatures in the capped secondary frontier pool. On instrumented
-        // clusters (primary probes/edges present), only cross-node pairs where
-        // BOTH probes are genuinely rare enter `secondary_frontier`, avoiding
-        // corpus bloat from common background probes and noisy packet n-grams.
-        // On completely uninstrumented clusters, black-box `SwitchSig` features
-        // drive the entire frontier with full reactive burst preemption.
+        // clusters (explicit probes or SanCov edges present), only cross-node
+        // pairs where BOTH node-scoped probes are genuinely rare enter
+        // `secondary_frontier`, avoiding corpus bloat from common background
+        // probes and noisy packet n-grams. On uninstrumented clusters (no
+        // explicit probes or SanCov edges), black-box `SwitchSig` features stay
+        // eligible alongside guest syscall coverage.
+        let instrumented = has_explicit_probes
+            || has_edges
+            || !max_updates.is_empty()
+            || coverage
+                .features
+                .iter()
+                .any(|(f, _)| matches!(f.point, Point::Probe(_) | Point::Edge { .. }));
         let primary_absent = self.earliest.is_empty()
             && self.max_frontier.is_empty()
             && coverage.features.is_empty()
             && max_updates.is_empty();
         let completed_for_rarity = self.completed_runs.max(4);
         let min_rarity_denom = if self.completed_runs < 4 { 4 } else { 1 };
-        let probe_is_rare = |hash: u64,
-                             organic_runs: &HashMap<Point, u64>,
-                             inherited_runs: &HashMap<Point, u64>|
+        let probe_is_rare = |node: u16,
+                             hash: u64,
+                             organic_runs: &HashMap<(u16, Point), u64>,
+                             inherited_runs: &HashMap<(u16, Point), u64>|
          -> bool {
-            let pt = Point::Probe(hash);
-            let inherited = inherited_runs.get(&pt).copied().unwrap_or(0);
-            let organic = organic_runs.get(&pt).copied().unwrap_or(1);
+            let key = (node, Point::Probe(hash));
+            let inherited = inherited_runs.get(&key).copied().unwrap_or(0);
+            let organic = organic_runs.get(&key).copied().unwrap_or(1);
             let eligible = completed_for_rarity.saturating_sub(inherited).max(organic);
             organic * 4 <= eligible.max(min_rarity_denom)
         };
-        if !primary_absent {
+        if instrumented {
             // Reevaluate retained pairs as rarity evolves so common first-run
             // pairs never permanently occupy rare-pair slots (#1558).
             let organic_ref = &self.organic_point_runs;
             let inherited_ref = &self.inherited_point_runs;
             self.secondary_frontier.retain(|k, _| match *k {
                 SecondaryKey::SwitchSig(_) => false,
-                SecondaryKey::CrossNodePair { lo, hi } => {
-                    probe_is_rare(lo, organic_ref, inherited_ref)
-                        && probe_is_rare(hi, organic_ref, inherited_ref)
+                SecondaryKey::CrossNodePair {
+                    lo_node,
+                    lo_hash,
+                    hi_node,
+                    hi_hash,
+                } => {
+                    probe_is_rare(lo_node, lo_hash, organic_ref, inherited_ref)
+                        && probe_is_rare(hi_node, hi_hash, organic_ref, inherited_ref)
                 }
             });
         }
-        let secondary_cap = if primary_absent {
+        let secondary_cap = if !instrumented {
             MAX_SECONDARY_FRONTIER_BLACKBOX
         } else {
             MAX_SECONDARY_FRONTIER_INSTRUMENTED
@@ -3211,7 +3396,18 @@ impl<'a> Search<'a> {
         let run_secondary = coverage
             .cross_node_pairs
             .iter()
-            .map(|&(lo, hi, at_ns, node)| (SecondaryKey::CrossNodePair { lo, hi }, at_ns, node))
+            .map(|&(lo_node, lo_hash, hi_node, hi_hash, at_ns, node)| {
+                (
+                    SecondaryKey::CrossNodePair {
+                        lo_node,
+                        lo_hash,
+                        hi_node,
+                        hi_hash,
+                    },
+                    at_ns,
+                    node,
+                )
+            })
             .chain(
                 coverage
                     .switch_sigs
@@ -3223,15 +3419,25 @@ impl<'a> Search<'a> {
             let is_new = *count == 0;
             *count += 1;
             let frontier_eligible = match key {
-                SecondaryKey::SwitchSig(_) => primary_absent,
-                SecondaryKey::CrossNodePair { lo, hi } => {
-                    primary_absent
-                        || (probe_is_rare(lo, &self.organic_point_runs, &self.inherited_point_runs)
-                            && probe_is_rare(
-                                hi,
-                                &self.organic_point_runs,
-                                &self.inherited_point_runs,
-                            ))
+                SecondaryKey::SwitchSig(_) => !instrumented,
+                SecondaryKey::CrossNodePair {
+                    lo_node,
+                    lo_hash,
+                    hi_node,
+                    hi_hash,
+                } => {
+                    !instrumented
+                        || (probe_is_rare(
+                            lo_node,
+                            lo_hash,
+                            &self.organic_point_runs,
+                            &self.inherited_point_runs,
+                        ) && probe_is_rare(
+                            hi_node,
+                            hi_hash,
+                            &self.organic_point_runs,
+                            &self.inherited_point_runs,
+                        ))
                 }
             };
             if !frontier_eligible {
@@ -3303,10 +3509,10 @@ impl<'a> Search<'a> {
                     *self.feature_wins.entry(f).or_insert(0.0) += 1.0;
                 }
             }
-            Some(Target::Max { hash, .. }) => {
-                let raised_self = max_updates.iter().any(|u| u.0 == hash && u.4);
+            Some(Target::Max { node, hash, .. }) => {
+                let raised_self = max_updates.iter().any(|u| u.0 == node && u.1 == hash && u.4);
                 if !novelty.points.is_empty() || raised_self {
-                    *self.max_wins.entry(hash).or_insert(0.0) += 1.0;
+                    *self.max_wins.entry((node, hash)).or_insert(0.0) += 1.0;
                 }
             }
             Some(Target::Secondary(key))
@@ -3335,11 +3541,17 @@ impl<'a> Search<'a> {
         // from timing jitter on busy probes.
         let rare_earlier = earlier.iter().any(|&(f, _)| {
             self.earliest.contains_key(&f)
-                && self.organic_point_runs.get(&f.point).copied().unwrap_or(1) <= 8
+                && self
+                    .organic_point_runs
+                    .get(&(f.node, f.point))
+                    .copied()
+                    .unwrap_or(1)
+                    <= 8
         });
         if !novelty.is_empty() || rare_earlier || !max_updates.is_empty() || secondary_admits {
             let mut new_probes = BTreeSet::new();
             let mut new_edges = Vec::new();
+            let mut new_syscalls = Vec::new();
             for &(node, point) in &novelty.points {
                 match point {
                     Point::Probe(hash) => {
@@ -3351,6 +3563,12 @@ impl<'a> Search<'a> {
                         );
                     }
                     Point::Edge { module, index } => new_edges.push((node, module, index)),
+                    Point::Syscall { .. } => {
+                        if let Some(entry) = point.syscall_entry() {
+                            let arch = self.syscall_arches.get(&node).copied().unwrap_or(0);
+                            new_syscalls.push((node, entry.format(arch)));
+                        }
+                    }
                 }
             }
             let id = self.corpus.len();
@@ -3360,12 +3578,12 @@ impl<'a> Search<'a> {
                     self.earliest.insert(f, (id, t));
                 }
             }
-            for &(hash, val, at_ns, node, _, _) in &max_updates {
-                match self.max_frontier.get_mut(&hash) {
+            for &(node, hash, val, at_ns, _, _) in &max_updates {
+                match self.max_frontier.get_mut(&(node, hash)) {
                     Some(mf) => mf.insert(val, id, at_ns, node, is_root),
                     None => {
                         self.max_frontier.insert(
-                            hash,
+                            (node, hash),
                             MaxFrontier {
                                 skyline: vec![MaxPoint {
                                     value: val,
@@ -3429,6 +3647,7 @@ impl<'a> Search<'a> {
                     new_features: novelty.features.len(),
                     new_probes: new_probes.into_iter().collect(),
                     new_edges,
+                    new_syscalls,
                     picks: 0,
                 },
                 end_ns: outcome.cluster_ns,
@@ -3461,18 +3680,19 @@ impl<'a> Search<'a> {
     }
 
     fn finish(self) -> SearchResult {
-        let max_probes = self
-            .max_frontier
-            .iter()
-            .map(|(hash, mf)| {
-                let name = self
-                    .names
-                    .get(hash)
-                    .cloned()
-                    .unwrap_or_else(|| format!("#{hash:016x}"));
-                (name, mf.best_value())
-            })
-            .collect();
+        let mut max_probes: BTreeMap<String, u64> = BTreeMap::new();
+        for ((_, hash), mf) in &self.max_frontier {
+            let name = self
+                .names
+                .get(hash)
+                .cloned()
+                .unwrap_or_else(|| format!("#{hash:016x}"));
+            let best = mf.best_value();
+            max_probes
+                .entry(name)
+                .and_modify(|cur| *cur = (*cur).max(best))
+                .or_insert(best);
+        }
         let mut cross_node_pairs = 0usize;
         let mut switch_features = 0usize;
         for key in self.secondary_runs.keys() {
@@ -3481,6 +3701,11 @@ impl<'a> Search<'a> {
                 SecondaryKey::SwitchSig(_) => switch_features += 1,
             }
         }
+        let syscall_features = self
+            .earliest
+            .keys()
+            .filter(|f| matches!(f.point, Point::Syscall { .. }))
+            .count();
         SearchResult {
             outcomes: self.outcomes,
             corpus: self.corpus.into_iter().map(|e| e.report).collect(),
@@ -3496,6 +3721,8 @@ impl<'a> Search<'a> {
             max_probes,
             cross_node_pairs,
             switch_features,
+            syscall_features,
+            syscalls_dropped: self.syscalls_dropped,
             sancov: self.sancov,
         }
     }
@@ -5339,6 +5566,12 @@ pub struct ExploreReport {
     /// Distinct black-box `NetSwitch` exchange/topology signatures observed.
     #[serde(default)]
     pub switch_features: usize,
+    /// Distinct node-scoped guest syscall targets observed across the search.
+    #[serde(default)]
+    pub syscall_features: usize,
+    /// Maximum dropped guest syscall coverage insertions observed in any run.
+    #[serde(default)]
+    pub syscalls_dropped: u64,
     /// The probes the `sites_from` binaries have that no run reached.
     pub unreached_probes: Vec<String>,
     pub sancov: RegionStats,
@@ -5733,6 +5966,8 @@ pub fn explore_cluster_spec(
         max_probes: found.max_probes,
         cross_node_pairs: found.cross_node_pairs,
         switch_features: found.switch_features,
+        syscall_features: found.syscall_features,
+        syscalls_dropped: found.syscalls_dropped,
         sancov: found.sancov,
         avg_rewind_ms,
         first_failure_ms: first_failure.as_ref().map(|f| f.at_ms),
@@ -6421,6 +6656,38 @@ mod tests {
         worker2.record_run(&probe_only);
         assert_eq!(worker2.effective_sample_ns(sample_ns, true), sample_ns);
         assert_eq!(worker2.effective_sample_ns(sample_ns, false), sample_ns);
+
+        // Cold roots (`--warm-ms 0`), pre-setup warm roots (`None`), and
+        // syscall-capable kernels all keep unconditional sampling on.
+        assert!(should_always_sample(0, &[None]));
+        assert!(should_always_sample(1_000_000, &[None]));
+        let mut with_sc = Coverage::default();
+        with_sc.syscalls.arch = rewind_vmm::coverage::SYSCALL_ARCH_X86_64;
+        assert!(should_always_sample(10_000_000, &[Some(with_sc)]));
+        // Only a post-setup legacy kernel (valid region, syscall arch == 0)
+        // falls back to SancovSampling backoff.
+        assert!(!should_always_sample(
+            10_000_000,
+            &[Some(Coverage::default())]
+        ));
+
+        // With guest syscall coverage active (or cold root), sampling cadence
+        // never backs off after a probe-only branch on a worker regardless of
+        // prior worker history or edge masks.
+        let mut sc_worker = SancovSampling::default();
+        assert_eq!(
+            effective_branch_sample_ns(true, true, &mut sc_worker, sample_ns, false),
+            sample_ns
+        );
+        sc_worker.record_run(&probe_only);
+        assert_eq!(
+            effective_branch_sample_ns(true, true, &mut sc_worker, sample_ns, false),
+            sample_ns
+        );
+        assert_eq!(
+            effective_branch_sample_ns(true, false, &mut sc_worker, sample_ns, false),
+            sample_ns
+        );
     }
 
     /// Finding #1294: organic rarity checks a point's earliest hit time
@@ -6440,22 +6707,22 @@ mod tests {
             bucket: 1 << 7,
         };
         let mut parent_res = result(&[(final_bucket, 90_000_000)], 100_000_000);
-        parent_res.coverage.point_first_ns = vec![(p, 10_000_000)];
+        parent_res.coverage.point_first_ns = vec![((0, p), 10_000_000)];
         let out = s.take(parent_job, parent_res);
         assert_eq!(out.corpus_entry, Some(0));
-        assert_eq!(s.organic_point_runs.get(&p), Some(&1));
+        assert_eq!(s.organic_point_runs.get(&(0, p)), Some(&1));
 
         // Child forks parent at 50ms and also finishes with probe `p` in bucket 7.
         let child_job = s.fork_from(0, 50_000_000, 0);
         assert_eq!(child_job.lineage.last().unwrap().from_ns, 50_000_000);
         let mut child_res = result(&[(final_bucket, 90_000_000)], 100_000_000);
-        child_res.coverage.point_first_ns = vec![(p, 10_000_000)];
+        child_res.coverage.point_first_ns = vec![((0, p), 10_000_000)];
         s.take(child_job, child_res);
 
-        // `p` was already hit at 10ms <= 50ms, so the child inherited it and
-        // must NOT increment `organic_point_runs[p]`.
-        assert_eq!(s.inherited_point_runs.get(&p), Some(&1));
-        assert_eq!(s.organic_point_runs.get(&p), Some(&1));
+        // `(0, p)` was already hit at 10ms <= 50ms, so the child inherited it and
+        // must NOT increment `organic_point_runs[(0, p)]`.
+        assert_eq!(s.inherited_point_runs.get(&(0, p)), Some(&1));
+        assert_eq!(s.organic_point_runs.get(&(0, p)), Some(&1));
     }
 
     /// Finding #1295: forced BUGGIFY sites on a child forked at `fork_at` must
@@ -6645,9 +6912,9 @@ mod tests {
                     .into_iter()
                     .map(|f| (f, first_seen.get(&f).copied().unwrap_or(t)))
                     .collect();
-                let mut point_first: BTreeMap<Point, u64> = BTreeMap::new();
+                let mut point_first: BTreeMap<(u16, Point), u64> = BTreeMap::new();
                 for (f, ft) in &first_seen {
-                    let e = point_first.entry(f.point).or_insert(*ft);
+                    let e = point_first.entry((f.node, f.point)).or_insert(*ft);
                     *e = (*e).min(*ft);
                 }
                 let mut r = result(&features, t);
@@ -7425,8 +7692,11 @@ mod tests {
         );
         assert_eq!(
             pairs,
-            vec![(100, 200, 40_000_000, 1)],
-            "reversed node order collapses to one canonical (lo, hi) at earliest time, \
+            vec![
+                (0, 100, 1, 200, 40_000_000, 1),
+                (0, 200, 1, 100, 120_000_000, 0),
+            ],
+            "distinct per-node assignments ((0:100, 1:200) vs (0:200, 1:100)) stay distinct, \
              and out-of-window events do not pair"
         );
     }
@@ -7465,7 +7735,7 @@ mod tests {
         );
         assert_eq!(
             pairs,
-            vec![(100, 900, 20_000_000, 1)],
+            vec![(0, 100, 1, 900, 20_000_000, 1)],
             "node 0's latest emitted probe at tied timestamp must win over higher hash"
         );
 
@@ -7503,7 +7773,7 @@ mod tests {
         );
         assert_eq!(
             after_restart,
-            vec![(100, 900, 20_000_000, 1)],
+            vec![(0, 100, 1, 900, 20_000_000, 1)],
             "post-restart repeated probe in live_coverage must pair with live peer"
         );
 
@@ -7537,7 +7807,7 @@ mod tests {
         );
         assert_eq!(
             peer_reboots,
-            vec![(111, 222, 50_000_000, 1)],
+            vec![(0, 111, 1, 222, 50_000_000, 1)],
             "peer reboot count must not push node 0's equal-time probe behind node 1's crash (#1590)"
         );
     }
@@ -7549,17 +7819,20 @@ mod tests {
         let mut s = Search::new(&cfg, 0, 1, 3);
 
         // First run populates MAX_SECONDARY_FRONTIER_INSTRUMENTED pairs
-        // involving probe hash 10 (which will become common).
+        // involving node 0 probe hash 10 (which will become common).
         let j0 = s.next_job().expect("j0");
         let mut r0 = result(&[(feature(1), 10_000_000), (feature(10), 10_000_000)], 100_000_000);
         for i in 0..(MAX_SECONDARY_FRONTIER_INSTRUMENTED as u64) {
-            r0.coverage.cross_node_pairs.push((10, 100 + i, 20_000_000, 0));
+            r0.coverage
+                .cross_node_pairs
+                .push((0, 10, 1, 100 + i, 20_000_000, 0));
         }
         s.take(j0, r0);
         assert_eq!(s.secondary_frontier.len(), MAX_SECONDARY_FRONTIER_INSTRUMENTED);
 
-        // Repeat probe 10 across enough runs that it becomes common, evicting
-        // all (10, 100+i) pairs, then emit a brand-new rare pair (7777, 8888) (#1558).
+        // Repeat probe 10 on node 0 across enough runs that it becomes common,
+        // evicting all (0:10, 1:100+i) pairs, then emit a brand-new rare pair
+        // (0:7777, 1:8888) (#1558).
         for _ in 0..6 {
             let j = s.next_job().expect("job");
             let r = result(&[(feature(10), 10_000_000)], 100_000_000);
@@ -7567,29 +7840,49 @@ mod tests {
         }
         let j_rare = s.next_job().expect("j_rare");
         let mut r_rare = result(
-            &[(feature(7777), 12_000_000), (feature(8888), 14_000_000)],
+            &[
+                (feature(7777), 12_000_000),
+                (
+                    Feature {
+                        node: 1,
+                        point: Point::Probe(8888),
+                        bucket: 1,
+                    },
+                    14_000_000,
+                ),
+            ],
             100_000_000,
         );
         r_rare
             .coverage
             .cross_node_pairs
-            .push((7777, 8888, 14_000_000, 1));
+            .push((0, 7777, 1, 8888, 14_000_000, 1));
         s.take(j_rare, r_rare);
         assert!(
             s.secondary_frontier
-                .contains_key(&SecondaryKey::CrossNodePair { lo: 7777, hi: 8888 }),
+                .contains_key(&SecondaryKey::CrossNodePair {
+                    lo_node: 0,
+                    lo_hash: 7777,
+                    hi_node: 1,
+                    hi_hash: 8888,
+                }),
             "newly discovered rare pair must not be crowded out by stale common pairs"
         );
         assert!(
             !s.secondary_frontier
-                .contains_key(&SecondaryKey::CrossNodePair { lo: 10, hi: 100 }),
+                .contains_key(&SecondaryKey::CrossNodePair {
+                    lo_node: 0,
+                    lo_hash: 10,
+                    hi_node: 1,
+                    hi_hash: 100,
+                }),
             "stale common pair must be evicted"
         );
 
         // Run many additional branches without probe 10 so probe 10 drops back
-        // below the 25% rarity threshold, then emit (10, 100) again: it must
-        // be re-admitted to secondary_frontier even though it was previously
-        // seen and evicted (#1579).
+        // below the 25% rarity threshold, then emit (0:10, 1:100) again: it
+        // must be re-admitted to secondary_frontier even though it was
+        // previously seen and evicted (#1579).
         for _ in 0..30 {
             let j = s.next_job().expect("job");
             let r = result(&[(feature(1), 10_000_000)], 100_000_000);
@@ -7600,11 +7893,16 @@ mod tests {
         r_readmit
             .coverage
             .cross_node_pairs
-            .push((10, 100, 20_000_000, 0));
+            .push((0, 10, 1, 100, 20_000_000, 0));
         s.take(j_readmit, r_readmit);
         assert!(
             s.secondary_frontier
-                .contains_key(&SecondaryKey::CrossNodePair { lo: 10, hi: 100 }),
+                .contains_key(&SecondaryKey::CrossNodePair {
+                    lo_node: 0,
+                    lo_hash: 10,
+                    hi_node: 1,
+                    hi_hash: 100,
+                }),
             "previously evicted pair must re-enter secondary_frontier when rare again (#1579)"
         );
     }
@@ -7654,7 +7952,9 @@ mod tests {
         let j0 = s.next_job().expect("j0");
         let mut r0 = result(&[(feature(1), 10_000_000), (feature(2), 15_000_000)], 100_000_000);
         for i in 0..(MAX_SECONDARY_FRONTIER_INSTRUMENTED as u64 + 64) {
-            r0.coverage.cross_node_pairs.push((10, 20 + i, 20_000_000, 0));
+            r0.coverage
+                .cross_node_pairs
+                .push((0, 10, 1, 20 + i, 20_000_000, 0));
             r0.coverage.switch_sigs.push((i + 1, 20_000_000, 0));
         }
         s.take(j0, r0);
@@ -7678,7 +7978,7 @@ mod tests {
             let mut r = result(&[(feature(1), 10_000_000)], 100_000_000);
             r.coverage
                 .cross_node_pairs
-                .push((1000 + step, 2000 + step, 30_000_000, 1));
+                .push((0, 1000 + step, 1, 2000 + step, 30_000_000, 1));
             s.take(j, r);
         }
         assert_eq!(
@@ -8748,6 +9048,141 @@ mod tests {
             pure_edge.novel_point_epoch,
             pe_epoch + 1,
             "pure-SanCov search without explicit probes must still preempt on new edges"
+        );
+    }
+
+    #[test]
+    fn node_scoped_coverage_keeps_identical_events_distinct_across_nodes() {
+        let cfg = config(ExploreMode::Guided);
+        let mut s = Search::new(&cfg, 0, 1, 2);
+        let p = Point::Probe(42);
+        let f0 = Feature {
+            node: 0,
+            point: p,
+            bucket: 1,
+        };
+        let f1 = Feature {
+            node: 1,
+            point: p,
+            bucket: 1,
+        };
+
+        // Run 0 hits probe 42 and max_probe 99=100 on node 0 at 10ms.
+        let j0 = s.next_job().expect("j0");
+        let mut r0 = result(&[(f0, 10_000_000)], 100_000_000);
+        r0.coverage.point_first_ns = vec![((0, p), 10_000_000)];
+        r0.coverage.max_values.push((0, 99, 100, 10_000_000));
+        s.take(j0, r0);
+        let epoch_after_n0 = s.novel_point_epoch;
+        assert_eq!(s.organic_point_runs.get(&(0, p)), Some(&1));
+        assert_eq!(s.organic_point_runs.get(&(1, p)), None);
+
+        // Child forks at 50ms: node 0 inherits (0, p), while node 1 discovers
+        // (1, p) and its own max_probe (1, 99)=50 (lower than node 0's 100).
+        let child = s.fork_from(0, 50_000_000, 0);
+        let mut rc = result(&[(f0, 10_000_000), (f1, 60_000_000)], 100_000_000);
+        rc.coverage.point_first_ns = vec![((0, p), 10_000_000), ((1, p), 60_000_000)];
+        rc.coverage.max_values.push((0, 99, 100, 10_000_000));
+        rc.coverage.max_values.push((1, 99, 50, 60_000_000));
+        let out = s.take(child, rc);
+        assert!(out.corpus_entry.is_some());
+        assert_eq!(
+            s.inherited_point_runs.get(&(0, p)),
+            Some(&1),
+            "node 0 inherited its pre-fork probe"
+        );
+        assert_eq!(
+            s.inherited_point_runs.get(&(1, p)),
+            None,
+            "node 1 must not inherit node 0's probe"
+        );
+        assert_eq!(
+            s.organic_point_runs.get(&(1, p)),
+            Some(&1),
+            "node 1 reaching the same probe must count as an organic discovery"
+        );
+        assert_eq!(
+            s.novel_point_epoch,
+            epoch_after_n0 + 1,
+            "brand-new (node 1, probe) must preempt active bursts"
+        );
+        assert_eq!(s.max_frontier[&(0, 99)].best_value(), 100);
+        assert_eq!(s.max_frontier[&(1, 99)].best_value(), 50);
+    }
+
+    #[test]
+    fn uninstrumented_syscall_coverage_drives_guided_search_and_respects_probe_priority() {
+        use rewind_vmm::coverage::{SC_KIND_BASE, SC_KIND_ENUM0, SYSCALL_ARCH_X86_64};
+
+        let sc_feat = |node: u16, nr: u16, outcome: u16, kind: u8, val: u32| Feature {
+            node,
+            point: Point::Syscall {
+                nr,
+                outcome,
+                kind,
+                val,
+            },
+            bucket: 1,
+        };
+
+        // 1. Uninstrumented cluster (zero probes, zero SanCov): syscall targets
+        //    drive guided corpus growth, depth climbing, and burst preemption.
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.max_branches = 40;
+        let mut s = Search::new(&cfg, 0, 2, 2);
+        let mut max_depth = 0usize;
+        while let Some(job) = s.next_job() {
+            let depth = job.lineage.len().saturating_sub(1);
+            max_depth = max_depth.max(depth);
+            let node = (depth % 2) as u16;
+            let mut feats = vec![(sc_feat(0, 257, 0, SC_KIND_BASE, 0), 10_000_000)];
+            feats.push((
+                sc_feat(
+                    node,
+                    16,
+                    if depth % 2 == 0 { 0 } else { 25 },
+                    SC_KIND_ENUM0,
+                    0x5400 + depth as u32,
+                ),
+                20_000_000 + depth as u64 * 10_000_000,
+            ));
+            let mut r = result(&feats, 100_000_000);
+            r.coverage.syscall_arches = vec![(0, SYSCALL_ARCH_X86_64), (1, SYSCALL_ARCH_X86_64)];
+            s.take(job, r);
+        }
+        let finished = s.finish();
+        assert!(
+            max_depth >= 2,
+            "syscall-guided search on uninstrumented binary must climb deeper lineages (got {max_depth})"
+        );
+        assert!(finished.syscall_features >= 3);
+        assert!(finished
+            .corpus
+            .iter()
+            .any(|e| !e.new_syscalls.is_empty()));
+
+        // 2. Instrumented cluster with explicit probes: new syscall features
+        //    join the corpus without preempting active probe fork bursts.
+        let mut probe_search = Search::new(&cfg, 1, 1, 1);
+        let j0 = probe_search.next_job().expect("j0");
+        probe_search.take(j0, result(&[(feature(10), 10)], 100));
+        let epoch_after_probe = probe_search.novel_point_epoch;
+
+        let j1 = probe_search.next_job().expect("j1");
+        let out = probe_search.take(
+            j1,
+            result(
+                &[
+                    (feature(10), 10),
+                    (sc_feat(0, 202, 110, SC_KIND_ENUM0, 0), 20),
+                ],
+                100,
+            ),
+        );
+        assert!(out.corpus_entry.is_some());
+        assert_eq!(
+            probe_search.novel_point_epoch, epoch_after_probe,
+            "new syscall target must not preempt active bursts when explicit probes exist"
         );
     }
 }

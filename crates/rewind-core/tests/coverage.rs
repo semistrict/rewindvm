@@ -1598,3 +1598,202 @@ fn clear_edge_counters_for_trace_detects_repeated_post_fork_edges() {
         "subsequent post-fork loop iterations must freshly trigger zeroed edge counters"
     );
 }
+
+fn build_syscall_cov_program(root: &Path) {
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let status = Command::new(&cc)
+        .args(["-static", "-O2", "-o"])
+        .arg(root.join("syscall_cov_test"))
+        .arg(repo().join("crates/rewind-core/tests/guest/syscall_cov_test.c"))
+        .status()
+        .unwrap_or_else(|e| panic!("running {cc}: {e}"));
+    assert!(
+        status.success(),
+        "{cc} failed to build syscall_cov_test: {status}"
+    );
+}
+
+fn syscall_spec(root: &Path, args: &[&str]) -> ClusterSpecFile {
+    let mut command = vec!["/syscall_cov_test".to_string()];
+    command.extend(args.iter().map(|a| a.to_string()));
+    let mut s = spec(root, &[]);
+    s.name = "syscall-cov-test".into();
+    s.nodes[0].command = command;
+    s
+}
+
+#[test]
+fn syscall_coverage_records_l1_outcomes_l2_args_and_is_deterministic() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let root = TempDir::new("sc-root");
+    build_syscall_cov_program(&root.0);
+    let home_dir = TempDir::new("sc-home");
+    let home = Home::at(home_dir.0.join("home")).expect("making a home");
+
+    let boot_sc = |seed: u64| -> Cluster {
+        let s = syscall_spec(&root.0, &["syscalls"]);
+        let src = serde_json::to_string(&s).expect("encoding spec");
+        let opts = ClusterRunOptions {
+            seed,
+            epoch: Some(1_700_000_000),
+            cpu,
+            clock: ClockSource::Exits,
+            keyframes: Keyframes::Skip,
+            ..ClusterRunOptions::default()
+        };
+        let mut prep =
+            prepare_cluster(&home, &guest, &s, Path::new("."), &src, &opts).expect("prepare");
+        prep.cluster_config.parallel = false;
+        Cluster::boot(prep.cluster_config, DirtyLog::On).expect("boot")
+    };
+
+    let mut run1 = boot_sc(7);
+    let out1 = run_to_end(&mut run1);
+    let cov1 = node_coverage(&run1);
+
+    let mut run2 = boot_sc(7);
+    let out2 = run_to_end(&mut run2);
+    let cov2 = node_coverage(&run2);
+
+    assert_eq!(out1.nodes[0].steps, out2.nodes[0].steps);
+    assert_eq!(out1.cluster_ns, out2.cluster_ns);
+    assert_eq!(cov1.syscalls, cov2.syscalls);
+
+    let labels: std::collections::BTreeSet<String> = cov1.syscalls.formatted().into_iter().collect();
+    assert_eq!(cov1.syscalls.total_dropped(), 0, "tables must not saturate");
+    assert!(
+        cov1.probes().is_empty() && cov1.edges.is_empty(),
+        "workload must be completely uninstrumented"
+    );
+
+    // Level 1: ok vs specific -errno separation.
+    for expected in [
+        "openat:ok",
+        "openat:-ENOENT",
+        "openat:-EEXIST",
+        "close:ok",
+        "close:-EBADF",
+        "read:ok",
+        "read:-EAGAIN",
+        "fcntl:ok",
+        "fcntl:-EBADF",
+        "futex:ok",
+        "futex:-EAGAIN",
+        "renameat2:-EEXIST",
+    ] {
+        assert!(
+            labels.contains(expected),
+            "missing Level 1 target {expected:?} in {labels:?}"
+        );
+    }
+
+    // Level 2: distinct enum-like arguments paired with outcomes.
+    let expected_substrings = [
+        "ioctl(0x5401):",
+        "ioctl(0x541b):",
+        "fcntl(0x3):ok",     // F_GETFL
+        "fcntl(0x1):ok",     // F_GETFD
+        "fcntl(0x3):-EBADF", // F_GETFL on invalid fd
+        "futex(0x0):-EAGAIN", // FUTEX_WAIT
+        "futex(0x1):ok",      // FUTEX_WAKE
+        "madvise(0x3):ok",    // MADV_WILLNEED
+        "madvise(0x4):ok",    // MADV_DONTNEED
+        "prctl(0x10):ok",     // PR_GET_NAME
+        "epoll_ctl(0x1):ok",  // EPOLL_CTL_ADD
+        "epoll_ctl(0x2):ok",  // EPOLL_CTL_DEL
+        "socket(1,1):ok",     // AF_UNIX, SOCK_STREAM
+        "socket(1,2):ok",     // AF_UNIX, SOCK_DGRAM
+        "setsockopt(1,2):ok", // SOL_SOCKET, SO_REUSEADDR
+        "lseek(0x0):ok",      // SEEK_SET
+        "lseek(0x2):ok",      // SEEK_END
+        "flock(0x6):ok",      // LOCK_EX | LOCK_NB
+        "flock(0x8):ok",      // LOCK_UN
+        "clock_gettime(0x1):ok", // CLOCK_MONOTONIC
+        "clock_gettime(0x0):ok", // CLOCK_REALTIME
+        "openat(0x0):-ENOENT",   // O_RDONLY enum
+        "openat(0x2):ok",        // O_RDWR enum
+        "mmap(0x3):ok",          // PROT_READ | PROT_WRITE
+    ];
+    for needle in expected_substrings {
+        assert!(
+            labels.iter().any(|l| l.starts_with(needle)),
+            "missing Level 2 target starting with {needle:?} in {labels:?}"
+        );
+    }
+    // Level 2 bitmask decomposition: openat flag bits, mmap flags, fallocate mode, renameat2 flags.
+    assert!(
+        labels.iter().any(|l| l.starts_with("openat(bit1=") && l.ends_with(":ok")),
+        "missing openat bitmask flag entries in {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|l| {
+            l.strip_prefix("openat(bit1=")
+                .and_then(|rest| rest.split(')').next())
+                .and_then(|bit| bit.parse::<u32>().ok())
+                .is_some_and(|bit| bit >= 32)
+        }),
+        "ignored upper 32-bit openat flag bits must not create targets: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l.starts_with("mmap(bit1=") && l.ends_with(":ok")),
+        "missing mmap bitmask flag entries in {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l == "fallocate(bit=0):ok"),
+        "missing fallocate FALLOC_FL_KEEP_SIZE bit in {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l == "renameat2(bit=0):-EEXIST"),
+        "missing renameat2 RENAME_NOREPLACE bit in {labels:?}"
+    );
+
+    // Checkpoint / clear / rewind determinism: clearing before checkpoint gives
+    // an empty baseline; rewinding and re-running produces identical syscalls.
+    let mut c = boot_sc(11);
+    let cp = c.checkpoint().expect("checkpoint at t=0");
+    let end_a = run_to_end(&mut c);
+    let sc_a = node_coverage(&c).syscalls;
+    c.rewind(cp).expect("rewind to t=0");
+    c.clear_syscall_coverage().expect("clear syscall cov");
+    assert_eq!(node_coverage(&c).syscalls_reached(), 0);
+    let end_b = run_to_end(&mut c);
+    let sc_b = node_coverage(&c).syscalls;
+    assert_eq!(end_a.nodes[0].steps, end_b.nodes[0].steps);
+    assert_eq!(sc_a, sc_b);
+}
+
+#[test]
+fn syscall_coverage_replay_matches_whole_machine_state() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let root = TempDir::new("sc-replay-root");
+    build_syscall_cov_program(&root.0);
+    let home_dir = TempDir::new("sc-replay-home");
+    let home = Home::at(home_dir.0.join("home")).expect("making a home");
+
+    let s = syscall_spec(&root.0, &["syscalls"]);
+    let src = serde_json::to_string(&s).expect("encoding spec");
+    let opts = ClusterRunOptions {
+        seed: 19,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+    let prep =
+        prepare_cluster(&home, &guest, &s, Path::new("."), &src, &opts).expect("prepare");
+    let run = ClusterRun::record(&home, &prep, Keyframes::Take, false, None)
+        .expect("record syscall_cov_test cluster");
+    let replayed = run
+        .replay(&home, CompareMachine::Every)
+        .expect("replay syscall_cov_test cluster with machine=every");
+    assert!(
+        replayed.identical,
+        "replay(machine=every) must match bit-for-bit with syscall coverage enabled: {replayed:?}"
+    );
+    assert!(replayed.keyframes_compared >= 1);
+}
