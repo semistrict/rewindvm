@@ -315,6 +315,27 @@ const _: () = assert!(SHARED_SYSCALL_COV_SIZE == 3656);
 const _: () = assert!(SHARED_SYSCALL_COV_ARCH == 3660);
 const _: () = assert!(SHARED_SYSCALL_COV_ARCH + 4 <= crate::layout::PAGE_SIZE as u64);
 
+/// Monitor-configured exit-reduction knobs written during `PORT_SETUP`
+/// (`rewind_shared.clock_stride` and `rewind_shared.trace_flags`):
+/// - `SHARED_CLOCK_STRIDE`: in exits-clock cluster mode, read `rewind_shared.now`
+///   without a VM exit until this many consecutive reads observe the same time.
+/// - `SHARED_TRACE_FLAGS`: bitmask of `TRACE_FLAG_*` options.
+pub const SHARED_CLOCK_STRIDE: u64 = SHARED_SYSCALL_COV_ARCH + 4;
+pub const SHARED_TRACE_FLAGS: u64 = SHARED_CLOCK_STRIDE + 4;
+
+/// Buffer `REWIND_EV_SWITCH` records into `rewind_io_buf` (`REWIND_IO_SWITCH`)
+/// without taking a `PORT_EMIT` VM exit on every context switch.
+pub const TRACE_FLAG_BUFFER_SWITCH: u32 = 1 << 0;
+
+/// Consecutive identical `clock_gettime()` / `RDTSC` reads allowed without a
+/// `PORT_CLOCK` VM exit in exits-clock cluster mode. Guarantees monotonic
+/// timestamps and bounded busy-wait spin loops while cutting clock exits ~98%.
+pub const CLUSTER_EXITS_CLOCK_STRIDE: u32 = 64;
+
+const _: () = assert!(SHARED_CLOCK_STRIDE == 3664);
+const _: () = assert!(SHARED_TRACE_FLAGS == 3668);
+const _: () = assert!(SHARED_TRACE_FLAGS + 4 <= crate::layout::PAGE_SIZE as u64);
+
 /// Whether a guest kernel that names interface `version` is one this
 /// monitor runs: its own, and no other.
 pub fn check_interface(version: u32) -> anyhow::Result<()> {

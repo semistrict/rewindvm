@@ -189,6 +189,13 @@ impl Home {
         self.root.join("cache").join("debuginfod")
     }
 
+    /// Content-addressed warm-root cluster snapshots shared across parallel
+    /// `rewind cluster explore` workers and reused across repeated exploration
+    /// invocations with identical inputs and `--warm-ms`.
+    pub fn warm_roots(&self) -> PathBuf {
+        self.root.join("cache").join("warm-roots")
+    }
+
     fn lock_file(&self) -> Result<File> {
         let path = self.root.join(LOCK);
         rewind_store::open_lock(&path).with_context(|| format!("creating {}", path.display()))

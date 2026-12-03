@@ -444,6 +444,26 @@ fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Lefto
         found.push(Leftover { path, bytes });
     }
 
+    // Cached warm-root snapshots for `rewind cluster explore` (rebuilt on
+    // demand on the next exploration run; GC holds `home.alone()` so no
+    // explore process is actively reading or writing them).
+    match fs::read_dir(home.warm_roots()) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                let bytes = if entry.file_type()?.is_dir() {
+                    crate::home::bytes_under(&path)
+                } else {
+                    entry.metadata()?.len()
+                };
+                found.push(Leftover { path, bytes });
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("reading {}", home.warm_roots().display())),
+    }
+
     // Stale exported snapshot root markers whose target file was deleted, plus
     // interrupted `.tmp-<pid>-*` marker writes left by dead processes (#1013).
     // Any non-NotFound error (such as EACCES on a live snapshot's parent dir)

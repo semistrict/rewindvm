@@ -151,13 +151,27 @@ struct rewind_shared {
 	u64 syscall_cov_buf;	/* physical address of rewind_syscall_cov */
 	u32 syscall_cov_size;
 	u32 syscall_cov_arch;	/* 1 = x86_64, 2 = aarch64 */
-	u8 reserved_tail[PAGE_SIZE - 3664];
+	/*
+	 * Monitor-configured exit-reduction knobs written during PORT_SETUP
+	 * (all zero on older monitors, preserving exact legacy behavior):
+	 * - clock_stride: in exits-clock mode, read rewind_shared.now without
+	 *   a VM exit until this many consecutive reads observe the same time.
+	 * - trace_flags: bitmask of REWIND_TRACE_FLAG_* options.
+	 */
+	u32 clock_stride;
+	u32 trace_flags;
+	u8 reserved_tail[PAGE_SIZE - 3672];
 };
 static_assert(sizeof(struct rewind_shared) == PAGE_SIZE);
 static_assert(offsetof(struct rewind_shared, io_lost) == 3288);
 static_assert(offsetof(struct rewind_shared, syscall_cov_buf) == 3648);
 static_assert(offsetof(struct rewind_shared, syscall_cov_size) == 3656);
 static_assert(offsetof(struct rewind_shared, syscall_cov_arch) == 3660);
+static_assert(offsetof(struct rewind_shared, clock_stride) == 3664);
+static_assert(offsetof(struct rewind_shared, trace_flags) == 3668);
+
+/* Monitor-configured trace_flags bits in struct rewind_shared. */
+#define REWIND_TRACE_FLAG_BUFFER_SWITCH	BIT(0)
 
 /*
  * Presence-only syscall coverage shared-memory table.
@@ -233,11 +247,13 @@ extern bool rewind_running;
 void rewind_common_init_shared(void);
 void rewind_emit(u16 kind, u16 flags, u32 pid, u32 tid, u32 aux,
 		 const void *a, size_t alen, const void *b, size_t blen);
+u64 rewind_common_clock_read(void);
 void rewind_common_dispatch_pending(u32 pending);
 
 /* Thin architecture hooks implemented by x86/rewind.c and arm64/rewind.c. */
 void rewind_arch_emit(u64 pa);
 void rewind_arch_after_emit(void);
+void rewind_arch_clock_exit(void);
 void rewind_arch_yield(void);
 void rewind_arch_on_switch(struct task_struct *next);
 void rewind_arch_events_init(void);

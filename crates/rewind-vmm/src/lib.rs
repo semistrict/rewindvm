@@ -810,12 +810,24 @@ pub trait Observer {
     fn stop(&self) -> bool {
         false
     }
+    /// Whether this observer records full trace batches (`REWIND_EV_IO` and
+    /// `REWIND_EV_SWITCH` batches, plus non-mark/non-console events). When
+    /// `false` (such as in-memory exploration), the monitor still clears
+    /// `rewind_shared.io_head`/`io_lost` so guest RAM stays bit-for-bit
+    /// identical to recorded runs, while skipping host-side trace encoding.
+    fn wants_trace_records(&self) -> bool {
+        true
+    }
 }
 
 /// An observer that ignores everything.
 #[derive(Debug)]
 pub struct Ignore;
-impl Observer for Ignore {}
+impl Observer for Ignore {
+    fn wants_trace_records(&self) -> bool {
+        false
+    }
+}
 
 /// Where a forked machine's console input comes from: a person at a
 /// terminal, typing into a shell inside the VM. A machine with an input
@@ -908,12 +920,22 @@ pub(crate) struct Devices {
     /// `monitor_dirty_pages` stays empty instead of retaining repeated writes.
     pub dirty_log_enabled: bool,
     /// Pages written directly by the monitor (outside guest execution, such
-    /// as `net_rx_ring` slots) since the last keyframe, so delta keyframes
-    /// capture them even though KVM's dirty log only tracks guest writes.
+    /// as `net_rx_ring` slots) since the last `dirty_pages()` drain, so
+    /// checkpoints and keyframes capture them even though the hypervisor dirty
+    /// log only tracks guest writes.
     pub monitor_dirty_pages: std::collections::BTreeSet<usize>,
+    /// Pages dirtied (by guest or monitor) since the last committed keyframe
+    /// or full restore, kept separate from `monitor_dirty_pages` so taking or
+    /// rewinding an in-memory checkpoint never inflates subsequent checkpoint
+    /// or rewind dirty sets while still keeping delta keyframes complete.
+    pub keyframe_dirty_pages: checkpoint::PageBitmap,
     /// True when `virtio-blk` owns the attached disk, suppressing legacy
     /// `SHARED_BLK_ENABLED` advertisement during `PORT_SETUP`.
     pub virtio_blk_enabled: bool,
+    /// True when this VM runs under [`ClockSource::Exits`]; paired with
+    /// `cluster_mode` during `PORT_SETUP` to enable deterministic clock
+    /// striding and buffered switch records in `rewind_shared`.
+    pub clock_is_exits: bool,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1220,7 +1242,9 @@ impl Machine {
                 net_rx_pending: false,
                 dirty_log_enabled: dirty_log == DirtyLog::On,
                 monitor_dirty_pages: std::collections::BTreeSet::new(),
+                keyframe_dirty_pages: checkpoint::PageBitmap::default(),
                 virtio_blk_enabled,
+                clock_is_exits: config.clock == ClockSource::Exits,
             },
             pmem,
             extras,
@@ -2953,13 +2977,22 @@ impl Devices {
                 }
                 // A switch joins the pending batch, which is written first
                 // when it had no room for the switch.
-                if rewind_trace::switches::is_switch(record)
-                    && let Some(encoder) = self.switches.as_mut()
-                {
-                    if let Some(batch) = encoder.add(self.step, record)? {
+                if rewind_trace::switches::is_switch(record) {
+                    if obs.wants_trace_records()
+                        && let Some(encoder) = self.switches.as_mut()
+                        && let Some(batch) = encoder.add(self.step, record)?
+                    {
                         obs.record(self.step, &batch);
                     }
                     return Ok(());
+                }
+                if !obs.wants_trace_records() && record.len() >= 6 {
+                    let kind = u16::from_le_bytes([record[4], record[5]]);
+                    // Unrecorded exploration only inspects marks (kind 10) and
+                    // kernel console lines (kind 1).
+                    if kind != 10 && kind != 1 {
+                        return Ok(());
+                    }
                 }
 
                 // Any other record is an event, which waits in the record
@@ -3150,6 +3183,13 @@ impl Devices {
                 let (cov_addr, cov_size) = self.cov_region.map_or((0, 0), |c| (c.addr, c.size));
                 self.ram_write(shared + pv::SHARED_COV_ADDR, &cov_addr.to_le_bytes())?;
                 self.ram_write(shared + pv::SHARED_COV_SIZE, &cov_size.to_le_bytes())?;
+                let (clock_stride, trace_flags) = if self.cluster_mode && self.clock_is_exits {
+                    (pv::CLUSTER_EXITS_CLOCK_STRIDE, pv::TRACE_FLAG_BUFFER_SWITCH)
+                } else {
+                    (0u32, 0u32)
+                };
+                self.ram_write(shared + pv::SHARED_CLOCK_STRIDE, &clock_stride.to_le_bytes())?;
+                self.ram_write(shared + pv::SHARED_TRACE_FLAGS, &trace_flags.to_le_bytes())?;
                 self.shared = Some(shared);
                 self.io = Some(rewind_trace::io_records::Encoder::new());
                 self.switches = Some(rewind_trace::switches::Encoder::new());
@@ -3227,8 +3267,11 @@ impl Devices {
         if prof {
             profile_stats::add(&profile_stats::STATS.drain_io_calls, 1);
         }
-        self.flush_switches(obs);
-        let (Some(shared), Some(encoder)) = (self.shared, self.io.as_mut()) else {
+        let wants_trace = obs.wants_trace_records();
+        if wants_trace {
+            self.flush_switches(obs);
+        }
+        let Some(shared) = self.shared else {
             if let Some(t) = t0 {
                 profile_stats::add(
                     &profile_stats::STATS.drain_io_ns,
@@ -3237,6 +3280,15 @@ impl Devices {
             }
             return Ok(());
         };
+        if wants_trace && self.io.is_none() {
+            if let Some(t) = t0 {
+                profile_stats::add(
+                    &profile_stats::STATS.drain_io_ns,
+                    t.elapsed().as_nanos() as u64,
+                );
+            }
+            return Ok(());
+        }
         let read_u32 = |ram: &Mapping, at: u64| -> Result<u32> {
             let mut bytes = [0u8; 4];
             ram.read_gpa(at, &mut bytes)?;
@@ -3256,6 +3308,20 @@ impl Devices {
         if prof {
             profile_stats::add(&profile_stats::STATS.drain_io_nonempty, 1);
         }
+        if !wants_trace {
+            self.ram
+                .write_gpa(shared + pv::SHARED_IO_HEAD, &0u32.to_le_bytes())?;
+            self.ram
+                .write_gpa(shared + pv::SHARED_IO_LOST, &0u32.to_le_bytes())?;
+            if let Some(t) = t0 {
+                profile_stats::add(
+                    &profile_stats::STATS.drain_io_ns,
+                    t.elapsed().as_nanos() as u64,
+                );
+            }
+            return Ok(());
+        }
+        let encoder = self.io.as_mut().expect("checked above");
 
         // The buffer, up to its fill, which the guest never sets past its
         // size.
@@ -3270,17 +3336,25 @@ impl Devices {
         self.ram
             .write_gpa(shared + pv::SHARED_IO_LOST, &0u32.to_le_bytes())?;
 
-        let mut wakes = Vec::new();
-        for record in encoder.encode(self.step, &buffered, lost, &mut wakes) {
+        let mut sched = Vec::new();
+        for record in encoder.encode_with_sched(self.step, &buffered, lost, &mut sched) {
             obs.record(self.step, &record);
         }
 
-        // The wakes join the switches' pending batch, which is written
-        // first when it had no room for one.
+        // The wakes and buffered switches join the switches' pending batch in
+        // chronological order, flushing first when a batch has no room.
         if let Some(switches) = self.switches.as_mut() {
-            for wake in &mut wakes {
-                wake.ns = self.clock.now;
-                if let Some(batch) = switches.add_wake(wake) {
+            for ev in sched {
+                let batch = match ev {
+                    rewind_trace::io_records::SchedEvent::Wake(mut wake) => {
+                        wake.ns = self.clock.now;
+                        switches.add_wake(&wake)
+                    }
+                    rewind_trace::io_records::SchedEvent::Switch(sw) => {
+                        switches.add_buffered_switch(&sw)
+                    }
+                };
+                if let Some(batch) = batch {
                     obs.record(self.step, &batch);
                 }
             }
@@ -3300,6 +3374,14 @@ impl Devices {
         let mut version = [0u8; 4];
         self.ram_read(shared + pv::SHARED_INTERFACE, &mut version)?;
         Ok(u32::from_le_bytes(version))
+    }
+
+    /// Reads `rewind_shared.trace_flags` from guest RAM (0 on older kernels or
+    /// when trace exit reduction was not enabled at `PORT_SETUP`).
+    pub(crate) fn guest_trace_flags(&self, shared: u64) -> Result<u32> {
+        let mut flags = [0u8; 4];
+        self.ram_read(shared + pv::SHARED_TRACE_FLAGS, &mut flags)?;
+        Ok(u32::from_le_bytes(flags))
     }
 
     #[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "used by x86 KVM port exits and unit tests"))]
@@ -3556,7 +3638,9 @@ mod tests {
             net_rx_pending: false,
             dirty_log_enabled: false,
             monitor_dirty_pages: std::collections::BTreeSet::new(),
+            keyframe_dirty_pages: checkpoint::PageBitmap::default(),
             virtio_blk_enabled: false,
+            clock_is_exits: false,
         }
     }
 

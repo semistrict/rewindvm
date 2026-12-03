@@ -61,6 +61,11 @@ void rewind_arch_after_emit(void)
 {
 }
 
+void rewind_arch_clock_exit(void)
+{
+	inl(REWIND_PORT_CLOCK);
+}
+
 void rewind_arch_yield(void)
 {
 	inl(REWIND_PORT_CLOCK);
@@ -86,9 +91,7 @@ static u32 __init rewind_detect(void)
 
 static u64 rewind_clock_read(struct clocksource *cs)
 {
-	inl(REWIND_PORT_CLOCK);
-	barrier();
-	return READ_ONCE(rewind_shared.now);
+	return rewind_common_clock_read();
 }
 
 static struct clocksource rewind_clocksource = {

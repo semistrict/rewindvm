@@ -4103,7 +4103,7 @@ fn format_net_event_compact(event: &NetEvent) -> (String, Option<u64>) {
 
 /// Lifecycle transition recorded on a node for boot-scoped cross-node pair
 /// extraction (#1560, #1574).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum LifecycleResetKind {
     Crash,
     Restart,
@@ -4136,6 +4136,25 @@ impl InMemoryJudgeObserver {
         }
     }
 
+    pub(crate) fn from_warm_root(
+        statuses: Vec<Option<i32>>,
+        failed_assertions: Vec<Vec<FailedAssertion>>,
+        lifecycle_resets: Vec<(u64, usize, LifecycleResetKind)>,
+        node_slice_ns: Vec<u64>,
+    ) -> Self {
+        Self {
+            statuses,
+            failed_assertions,
+            lifecycle_resets,
+            node_slice_ns,
+            trace: None,
+        }
+    }
+
+    pub(crate) fn node_slice_ns(&self) -> &[u64] {
+        &self.node_slice_ns
+    }
+
     pub(crate) fn enable_trace(&mut self, from_ns: u64) {
         for t in &mut self.node_slice_ns {
             *t = (*t).max(from_ns);
@@ -4156,6 +4175,10 @@ impl InMemoryJudgeObserver {
 }
 
 impl ClusterObserver for InMemoryJudgeObserver {
+    fn wants_trace_records(&self) -> bool {
+        false
+    }
+
     fn node_slice_time(&mut self, node: usize, cluster_ns: u64) {
         if let Some(slot) = self.node_slice_ns.get_mut(node) {
             *slot = (*slot).max(cluster_ns);
@@ -4163,6 +4186,15 @@ impl ClusterObserver for InMemoryJudgeObserver {
     }
 
     fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
+        if record.len() < 6 {
+            return;
+        }
+        let kind = u16::from_le_bytes([record[4], record[5]]);
+        // Only Mark (10) and Console (1, when capturing a divergence trace)
+        // affect in-memory judging; skip Event::decode for everything else.
+        if kind != 10 && !(kind == 1 && self.trace.is_some()) {
+            return;
+        }
         let Ok(event) = Event::decode(step, record) else {
             return;
         };

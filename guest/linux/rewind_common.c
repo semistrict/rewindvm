@@ -110,6 +110,13 @@ enum rewind_io_kind {
 	 * one of enum rewind_wake_how. 4 is the monitor's, for records lost.
 	 */
 	REWIND_IO_WAKE = 5,
+	/*
+	 * A context switch buffered without an exit when trace_flags has
+	 * REWIND_TRACE_FLAG_BUFFER_SWITCH set. tid is next->pid, dev is
+	 * next->tgid, ino is rewind_shared.now, and data holds u16 flags,
+	 * s32 blocked syscall (or -1), and next->comm bytes.
+	 */
+	REWIND_IO_SWITCH = 6,
 };
 
 /* What woke a thread, in a wake record. */
@@ -239,6 +246,49 @@ noinstr unsigned long rewind_get_entropy(void)
 noinstr u64 rewind_sched_clock(void)
 {
 	return READ_ONCE(rewind_shared.now);
+}
+
+static u64 rewind_last_clock_now;
+static u32 rewind_same_clock_reads;
+
+/*
+ * Virtual clocksource read. When the monitor configures clock_stride > 1
+ * (exits-clock clusters), reads return rewind_shared.now directly without a
+ * VM exit until clock_stride consecutive reads observe the same timestamp,
+ * keeping clock reads monotonic and spin loops bounded while removing most
+ * clock exits deterministically across record, replay, and explore.
+ */
+u64 rewind_common_clock_read(void)
+{
+	u32 stride = READ_ONCE(rewind_shared.clock_stride);
+	u64 now = READ_ONCE(rewind_shared.now);
+	unsigned long irqflags;
+
+	if (stride > 1 && now != 0) {
+		bool do_exit = false;
+
+		local_irq_save(irqflags);
+		if (now != rewind_last_clock_now) {
+			rewind_last_clock_now = now;
+			rewind_same_clock_reads = 1;
+		} else if (++rewind_same_clock_reads >= stride) {
+			rewind_same_clock_reads = 0;
+			do_exit = true;
+		}
+		local_irq_restore(irqflags);
+		if (!do_exit)
+			return now;
+	}
+	rewind_arch_clock_exit();
+	barrier();
+	now = READ_ONCE(rewind_shared.now);
+	if (stride > 1) {
+		local_irq_save(irqflags);
+		rewind_last_clock_now = now;
+		rewind_same_clock_reads = 0;
+		local_irq_restore(irqflags);
+	}
+	return now;
 }
 
 /*
@@ -537,6 +587,21 @@ void rewind_switch(struct task_struct *next, struct task_struct *prev)
 		flags |= REWIND_FLAG_PREV_RUNNABLE;
 	else if (prev->mm)
 		syscall = syscall_get_nr(prev, task_pt_regs(prev));
+	if (READ_ONCE(rewind_shared.trace_flags) &
+	    REWIND_TRACE_FLAG_BUFFER_SWITCH) {
+		u8 data[sizeof(u16) + sizeof(s32) + TASK_COMM_LEN];
+		size_t comm_len = strnlen(next->comm, TASK_COMM_LEN);
+
+		memcpy(data, &flags, sizeof(flags));
+		memcpy(data + sizeof(flags), &syscall, sizeof(syscall));
+		memcpy(data + sizeof(flags) + sizeof(syscall),
+		       next->comm, comm_len);
+		rewind_io_append_raw(REWIND_IO_SWITCH, next->pid,
+				     READ_ONCE(rewind_shared.now), next->tgid,
+				     data,
+				     sizeof(flags) + sizeof(syscall) + comm_len);
+		return;
+	}
 	rewind_emit(REWIND_EV_SWITCH, flags, next->tgid, next->pid, prev->pid,
 		    &syscall, sizeof(syscall),
 		    next->comm, strnlen(next->comm, TASK_COMM_LEN));

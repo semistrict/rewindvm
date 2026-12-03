@@ -231,6 +231,11 @@ pub(crate) struct ClusterExploreArgs {
     /// Virtual-time root checkpoint before branching (ms).
     #[arg(long = "warm-ms", default_value_t = 50)]
     pub(crate) warm_ms: u64,
+    /// Disable reading and writing the persistent warm-root snapshot cache
+    /// under `$REWIND_HOME/cache/warm-roots` (still shares a single warm boot
+    /// across parallel workers within this invocation).
+    #[arg(long = "no-warm-cache")]
+    pub(crate) no_warm_cache: bool,
     /// A guest program (host path) built with the C or Rust SDK, whose
     /// `rewind_sites` section names its probes, so the report lists the
     /// ones no run reached (repeatable).
@@ -1084,6 +1089,7 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
     let opts = ExploreSpecOptions {
         mode: args.mode,
         warm_ms: args.warm_ms,
+        warm_cache: !args.no_warm_cache,
         branches: args.branches.max(1),
         time_budget: args.time_budget.map(Duration::from_secs),
         sample_ms: args.sample_ms,

@@ -16,6 +16,7 @@ pub fn enabled() -> bool {
     })
 }
 
+#[derive(Debug)]
 pub struct ProfileCounters {
     pub vcpu_run_calls: AtomicU64,
     pub vcpu_run_ns: AtomicU64,

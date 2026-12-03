@@ -717,13 +717,13 @@ impl Machine {
     pub fn prepare_keyframe(&mut self, parent: Option<u64>) -> Result<PreparedKeyframe> {
         self.complete_pending_exit()?;
 
-        let dirty = self.dirty_pages()?;
-        // Retain drained dirty pages until the coordinator commits the prepared
-        // keyframe so a store or sibling failure never drops delta pages (#1199).
-        self.dev.monitor_dirty_pages = dirty.iter().copied().collect();
+        let _ = self.dirty_pages()?;
+        // `keyframe_dirty_pages` retains every drained dirty page until the
+        // coordinator commits the prepared keyframe via `commit_prepared_keyframe`,
+        // so a store or sibling failure never drops delta pages (#1199).
         let mut indices: Vec<usize> = match parent {
             None => self.dev.ram.written_pages(),
-            Some(_) => dirty,
+            Some(_) => self.dev.keyframe_dirty_pages.to_vec(),
         };
         if let Some(shared) = self.dev.shared
             && let Some(off) = shared.checked_sub(RAM_BASE)
@@ -757,13 +757,10 @@ impl Machine {
     pub fn keyframe(&mut self, pages: &mut dyn Pages, parent: Option<u64>) -> Result<Keyframe> {
         self.complete_pending_exit()?;
 
-        let dirty = self.dirty_pages()?;
-        // Retain drained dirty pages until the coordinator commits the prepared
-        // keyframe so a store or sibling failure never drops delta pages (#1199).
-        self.dev.monitor_dirty_pages = dirty.iter().copied().collect();
+        let _ = self.dirty_pages()?;
         let mut indices: Vec<usize> = match parent {
             None => self.dev.ram.written_pages(),
-            Some(_) => dirty,
+            Some(_) => self.dev.keyframe_dirty_pages.to_vec(),
         };
         if let Some(shared) = self.dev.shared
             && let Some(off) = shared.checked_sub(RAM_BASE)
@@ -780,7 +777,7 @@ impl Machine {
             self.set_keyframe_origin(stored.clone());
         }
         let (cpu, irqchips, devices) = self.state()?;
-        self.dev.monitor_dirty_pages.clear();
+        self.dev.keyframe_dirty_pages.clear();
         Ok(Keyframe {
             step: self.dev.step,
             parent,
@@ -965,8 +962,14 @@ impl Machine {
         let encoder = rewind_trace::io_records::Encoder::resume(&trace[..through])
             .context("reading the read and write records up to the keyframe")?;
         self.dev.io = Some(encoder);
-        let encoder = rewind_trace::switches::Encoder::resume(trace, step)
-            .context("reading the context switches up to the keyframe")?;
+        let buffered_switches =
+            self.dev.guest_trace_flags(shared)? & crate::pv::TRACE_FLAG_BUFFER_SWITCH != 0;
+        let encoder = if buffered_switches {
+            rewind_trace::switches::Encoder::resume_through(trace, step)
+        } else {
+            rewind_trace::switches::Encoder::resume(trace, step)
+        }
+        .context("reading the context switches up to the keyframe")?;
         self.dev.switches = Some(encoder);
         Ok(())
     }
@@ -1006,6 +1009,16 @@ impl Machine {
         cpu: &CpuState,
         irqchips: &[Vec<u8>],
         devices: &DeviceState,
+    ) -> Result<()> {
+        self.apply_state_with_shared(cpu, irqchips, devices, None)
+    }
+
+    pub(crate) fn apply_state_with_shared(
+        &mut self,
+        cpu: &CpuState,
+        irqchips: &[Vec<u8>],
+        devices: &DeviceState,
+        validated_shared: Option<crate::checkpoint::ValidatedSharedPage>,
     ) -> Result<()> {
         self.validate_state(cpu, irqchips, devices)?;
         for (id, bytes) in &cpu.regs {
@@ -1047,19 +1060,24 @@ impl Machine {
         self.dev.net_rx_ring = None;
         self.dev.net_rx_slots = 0;
         if let Some(shared) = self.dev.shared {
-            crate::pv::check_interface(self.dev.guest_interface(shared)?)?;
-            if self.config.net.is_some() {
-                let mut ring_b = [0u8; 8];
-                let mut slots_b = [0u8; 4];
-                self.dev
-                    .ram_read(shared + crate::pv::SHARED_NET_RX_RING, &mut ring_b)?;
-                self.dev
-                    .ram_read(shared + crate::pv::SHARED_NET_RX_SLOTS, &mut slots_b)?;
-                let ring = u64::from_le_bytes(ring_b);
-                let slots = u32::from_le_bytes(slots_b);
-                if ring != 0 && (1..=crate::pv::NET_RX_SLOTS_MAX).contains(&slots) {
-                    self.dev.net_rx_ring = Some(ring);
-                    self.dev.net_rx_slots = slots;
+            if let Some(vs) = validated_shared {
+                self.dev.net_rx_ring = vs.net_rx_ring;
+                self.dev.net_rx_slots = vs.net_rx_slots;
+            } else {
+                crate::pv::check_interface(self.dev.guest_interface(shared)?)?;
+                if self.config.net.is_some() {
+                    let mut ring_b = [0u8; 8];
+                    let mut slots_b = [0u8; 4];
+                    self.dev
+                        .ram_read(shared + crate::pv::SHARED_NET_RX_RING, &mut ring_b)?;
+                    self.dev
+                        .ram_read(shared + crate::pv::SHARED_NET_RX_SLOTS, &mut slots_b)?;
+                    let ring = u64::from_le_bytes(ring_b);
+                    let slots = u32::from_le_bytes(slots_b);
+                    if ring != 0 && (1..=crate::pv::NET_RX_SLOTS_MAX).contains(&slots) {
+                        self.dev.net_rx_ring = Some(ring);
+                        self.dev.net_rx_slots = slots;
+                    }
                 }
             }
         }

@@ -926,6 +926,10 @@ fn default_explore_branches() -> usize {
     32
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_explore_warm_ms() -> u64 {
     50
 }
@@ -973,6 +977,8 @@ struct ExploreParams {
     sancov_nodes: Option<Vec<String>>,
     #[serde(default = "default_explore_warm_ms")]
     warm_ms: u64,
+    #[serde(default = "default_true")]
+    warm_cache: bool,
     #[serde(default)]
     seed: u64,
     jobs: Option<usize>,
@@ -2106,6 +2112,7 @@ fn handle_worker_op(
             let opts = ExploreSpecOptions {
                 mode: params.mode,
                 warm_ms: params.warm_ms,
+                warm_cache: params.warm_cache,
                 branches: params.branches.max(1),
                 time_budget: params.time_budget_ms.map(Duration::from_millis),
                 sample_ms: params.sample_ms,
