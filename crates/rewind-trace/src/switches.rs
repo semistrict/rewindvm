@@ -1438,4 +1438,87 @@ pub(crate) mod tests {
             assert_eq!(switches[boot1_count + i].name, switches[i].name);
         }
     }
+
+    #[test]
+    fn buffered_switches_and_resume_through_match_continuous_trace() {
+        let mut continuous = Encoder::new();
+        let mut trace: Vec<(u64, Vec<u8>)> = Vec::new();
+        let events: &[(u64, u64, u32, u32, &str, bool)] = &[
+            (10, 1000, 1, 1, "init", false),
+            (10, 1000, 2, 2, "worker", true),
+            (25, 2000, 2, 3, "worker", false),
+            (25, 2000, 1, 1, "init", true),
+            (25, 2000, 0, 0, "swapper", false),
+            (40, 5000, 2, 2, "worker", false),
+        ];
+        for &(step, ns, pid, tid, name, is_wake) in events {
+            for b in continuous.at_step(step, ns) {
+                trace.push((step, b));
+            }
+            if is_wake {
+                let w = Wake {
+                    step,
+                    ns,
+                    tid,
+                    waker: 1,
+                    how: WakeHow::Task,
+                };
+                if let Some(b) = continuous.add_wake(&w) {
+                    trace.push((step, b));
+                }
+            } else {
+                let sw = BufferedSwitch {
+                    step,
+                    ns,
+                    pid,
+                    tid,
+                    flags: if pid == 0 { FLAG_NO_MEMORY } else { 0 },
+                    syscall: -1,
+                    name: name.to_string(),
+                };
+                if let Some(b) = continuous.add_buffered_switch(&sw) {
+                    trace.push((step, b));
+                }
+            }
+        }
+        for b in continuous.finish(5000) {
+            trace.push((40, b));
+        }
+
+        // Resume right after step 25 (which has multiple switches and a wake).
+        let mut resumed = Encoder::resume_through(&trace, 25).unwrap();
+        let mut resumed_tail: Vec<(u64, Vec<u8>)> = trace
+            .iter()
+            .filter(|(s, _)| *s <= 25)
+            .cloned()
+            .collect();
+        for b in resumed.at_step(40, 5000) {
+            resumed_tail.push((40, b));
+        }
+        let last_sw = BufferedSwitch {
+            step: 40,
+            ns: 5000,
+            pid: 2,
+            tid: 2,
+            flags: 0,
+            syscall: -1,
+            name: "worker".to_string(),
+        };
+        if let Some(b) = resumed.add_buffered_switch(&last_sw) {
+            resumed_tail.push((40, b));
+        }
+        for b in resumed.finish(5000) {
+            resumed_tail.push((40, b));
+        }
+
+        assert_eq!(resumed_tail, trace);
+        let mut dec = Decoder::default();
+        let mut out_sw = Vec::new();
+        let mut out_w = Vec::new();
+        for (step, rec) in &resumed_tail {
+            dec.decode(*step, rec, &mut out_sw, &mut out_w).unwrap();
+        }
+        assert_eq!(out_sw.len(), 4);
+        assert_eq!(out_w.len(), 2);
+    }
 }

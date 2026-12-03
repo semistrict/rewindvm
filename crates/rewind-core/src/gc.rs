@@ -1715,4 +1715,26 @@ mod tests {
         );
         let _ = fs::remove_dir_all(delta_home.root());
     }
+
+    #[test]
+    fn gc_reclaims_cached_warm_roots_and_staging_dirs() {
+        let h = home("gc-warm-roots");
+        let cached = h.warm_roots().join("deadbeef");
+        let tmp = h.warm_roots().join(".tmp-deadbeef-1-0");
+        fs::create_dir_all(&cached).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(cached.join("root.kf"), vec![0xaa; 2048]).unwrap();
+        fs::write(tmp.join("partial"), vec![0xbb; 1024]).unwrap();
+
+        let planned = collect(&h, Act::DryRun).unwrap();
+        assert!(planned.leftovers.iter().any(|l| l.path == cached));
+        assert!(planned.leftovers.iter().any(|l| l.path == tmp));
+        assert!(cached.exists());
+
+        let removed = collect(&h, Act::Remove).unwrap();
+        assert!(removed.leftover_bytes() >= 3072);
+        assert!(!cached.exists());
+        assert!(!tmp.exists());
+        let _ = fs::remove_dir_all(h.root());
+    }
 }

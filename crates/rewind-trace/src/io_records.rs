@@ -1079,4 +1079,53 @@ mod tests {
         assert_eq!(log.records[0].io, Io::ReadOpen { tid: 1, path: 0 });
         assert_eq!(log.records[1].io, Io::ReadOpen { tid: 2, path: 1 });
     }
+
+    #[test]
+    fn buffered_switches_and_wakes_preserve_order() {
+        let mut raw = Vec::new();
+        // Wake tid=7 by waker=3 (Task=0).
+        let wake_len = (GUEST_HEADER_LEN + 5) as u16;
+        raw.extend_from_slice(&wake_len.to_le_bytes());
+        raw.push(kind::WAKE);
+        raw.push(0);
+        raw.extend_from_slice(&7u32.to_le_bytes());
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&3u32.to_le_bytes());
+        raw.push(0);
+
+        // Buffered switch to pid=10, tid=7, ns=5000, runnable, syscall=-1, comm="worker".
+        let comm = b"worker";
+        let sw_len = (GUEST_HEADER_LEN + 6 + comm.len()) as u16;
+        raw.extend_from_slice(&sw_len.to_le_bytes());
+        raw.push(kind::SWITCH);
+        raw.push(0);
+        raw.extend_from_slice(&7u32.to_le_bytes());
+        raw.extend_from_slice(&5000u64.to_le_bytes());
+        raw.extend_from_slice(&10u32.to_le_bytes());
+        raw.extend_from_slice(&(1u16 << 2).to_le_bytes()); // FLAG_PREV_RUNNABLE
+        raw.extend_from_slice(&(-1i32).to_le_bytes());
+        raw.extend_from_slice(comm);
+
+        let mut enc = Encoder::new();
+        let mut sched = Vec::new();
+        let io_recs = enc.encode_with_sched(42, &raw, 0, &mut sched);
+        assert!(io_recs.is_empty());
+        assert_eq!(sched.len(), 2);
+        match &sched[0] {
+            SchedEvent::Wake(w) => {
+                assert_eq!((w.step, w.tid, w.waker, w.how), (42, 7, 3, WakeHow::Task));
+            }
+            other => panic!("expected Wake first, got {other:?}"),
+        }
+        match &sched[1] {
+            SchedEvent::Switch(sw) => {
+                assert_eq!(
+                    (sw.step, sw.ns, sw.pid, sw.tid, sw.syscall, sw.name.as_str()),
+                    (42, 5000, 10, 7, -1, "worker")
+                );
+            }
+            other => panic!("expected Switch second, got {other:?}"),
+        }
+    }
 }

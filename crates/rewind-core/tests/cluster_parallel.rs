@@ -2406,3 +2406,82 @@ fn checkpoint_rewind_with_branch_records_and_replays_deterministically() {
         other => panic!("expected /tmp/marker contents after post-rewind seek, got {other:?}"),
     }
 }
+
+/// Regression test for the rewind fast-path: taking an in-RAM checkpoint after
+/// boot must not re-dirty boot pages in `monitor_dirty_pages`, and rewinding
+/// must leave `keyframe_dirty_pages` intact so subsequent delta keyframes still
+/// replay bit-for-bit identically (`CompareMachine::Every`) under
+/// `clock_stride` and buffered `REWIND_EV_SWITCH`.
+#[test]
+fn first_rewind_skips_boot_pages_and_preserves_keyframe_dirty_set() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("first-rewind-dirty-split");
+
+    let spec = three_node_tcp_spec(Vec::new(), 1_000);
+    let opts = ClusterRunOptions {
+        seed: 91,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+    let mut session = ClusterSession::start(
+        tmp.home.clone(),
+        &guest,
+        &spec,
+        PathBuf::from(".").as_path(),
+        &opts,
+    )
+    .expect("start 3-node session");
+
+    session
+        .advance(None, Some(150_000_000), None)
+        .expect("advance past boot to 150ms");
+    let (cp_name, cp_ns, cp_step) = session
+        .checkpoint(Some("warm".into()))
+        .expect("capture warm checkpoint");
+
+    // Rewinding immediately from the checkpoint must only touch the minimal
+    // shared/interface pages (<= 16), never the tens of thousands of boot pages.
+    let (rewound_ns, rewound_step, first_pages) = session
+        .rewind(&cp_name, None)
+        .expect("immediate rewind after checkpoint");
+    assert_eq!(rewound_ns, cp_ns);
+    assert_eq!(rewound_step, cp_step);
+    assert!(
+        first_pages <= 16,
+        "immediate rewind after checkpoint rewrote {first_pages} pages (expected <= 16)"
+    );
+
+    // Advance, mutate guest RAM, rewind again, then take a delta keyframe and
+    // finish the run; replaying with CompareMachine::Every verifies that
+    // keyframe_dirty_pages stayed complete across checkpoint/rewind.
+    session
+        .advance(Some(50_000_000), None, None)
+        .expect("advance 50ms past checkpoint");
+    let (_ns2, _step2, second_pages) = session
+        .rewind(&cp_name, None)
+        .expect("second rewind after mutation");
+    assert!(
+        second_pages > 0,
+        "rewinding after 50ms of guest execution should restore at least one dirty page"
+    );
+    let _ = session
+        .snapshot(Some("after-rewind".into()))
+        .expect("capture delta keyframe after rewind");
+    session
+        .advance(None, None, None)
+        .expect("run cluster to completion");
+    let run = session.finish(None, None).expect("finish session");
+    let replayed = run
+        .replay(&tmp.home, CompareMachine::Every)
+        .expect("replay cluster after checkpoint/rewind");
+    assert!(
+        replayed.identical,
+        "cluster run with clock striding, buffered switches, and checkpoint/rewind must replay identically: {replayed:?}"
+    );
+}

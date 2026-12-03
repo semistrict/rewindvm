@@ -1588,4 +1588,19 @@ mod tests {
         let next = tree.add(Some(root), pages(&[999]));
         assert!(next.0 > 500, "monotonic id must never reuse released slots");
     }
+
+    #[test]
+    fn page_bitmap_tracks_sparse_boundaries_and_clears_in_place() {
+        let mut bm = PageBitmap::default();
+        assert!(bm.to_vec().is_empty());
+        bm.extend([0, 63, 64, 65, 127, 128, 4096, 63, 0]);
+        assert_eq!(bm.to_vec(), vec![0, 63, 64, 65, 127, 128, 4096]);
+        let mut set = BTreeSet::new();
+        bm.extend_pages(&mut set);
+        assert_eq!(set, pages(&[0, 63, 64, 65, 127, 128, 4096]));
+        bm.clear();
+        assert!(bm.to_vec().is_empty());
+        bm.insert(5);
+        assert_eq!(bm.to_vec(), vec![5]);
+    }
 }

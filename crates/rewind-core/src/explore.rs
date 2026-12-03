@@ -9967,4 +9967,126 @@ mod tests {
             "new syscall target must not preempt active bursts when explicit probes exist"
         );
     }
+
+    #[test]
+    fn warm_root_cache_key_tracks_all_inputs_and_load_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("rewind-warm-root-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let kernel = dir.join("vmlinux");
+        let image = dir.join("root.erofs");
+        let disk = dir.join("disk.img");
+        std::fs::write(&kernel, b"kernel-v1").unwrap();
+        std::fs::write(&image, b"image-v1").unwrap();
+        std::fs::write(&disk, b"disk-v1").unwrap();
+
+        let make_cfg = |seed_byte: u8| {
+            let mut node_cfg = rewind_vmm::Config::default();
+            node_cfg.kernel = kernel.clone();
+            node_cfg.image = Some(image.clone());
+            node_cfg.disk_image = Some(disk.clone());
+            node_cfg.seed = [seed_byte; 32];
+            ClusterConfig {
+                nodes: vec![ClusterNodeConfig {
+                    name: "n0".into(),
+                    role: NodeRole::Service,
+                    config: node_cfg,
+                    clock_skew_ns: 0,
+                    clock_drift_ppm: 0,
+                    base_seed: 0,
+                    disk_faults: DiskFaultConfig::default(),
+                    vsock_port: None,
+                    control_url: None,
+                }],
+                network: NetSwitchConfig::default(),
+                stop_when: StopWhen::All,
+                max_virtual_ns: Some(1_000_000_000),
+                stop_at_step: None,
+                slice_ns: 50_000,
+                parallel: false,
+            }
+        };
+
+        let cfg = make_cfg(1);
+        let k0 = warm_root_cache_key(&cfg, 50_000_000).unwrap();
+        assert_eq!(k0, warm_root_cache_key(&cfg, 50_000_000).unwrap());
+        assert_ne!(k0, warm_root_cache_key(&cfg, 100_000_000).unwrap());
+        assert_ne!(k0, warm_root_cache_key(&make_cfg(2), 50_000_000).unwrap());
+
+        // Modifying kernel, rootfs, or disk bytes in place must invalidate key.
+        std::fs::write(&kernel, b"kernel-v2").unwrap();
+        let k_kern = warm_root_cache_key(&cfg, 50_000_000).unwrap();
+        assert_ne!(k0, k_kern);
+        std::fs::write(&image, b"image-v2").unwrap();
+        let k_img = warm_root_cache_key(&cfg, 50_000_000).unwrap();
+        assert_ne!(k_kern, k_img);
+        std::fs::write(&disk, b"disk-v2").unwrap();
+        let k_disk = warm_root_cache_key(&cfg, 50_000_000).unwrap();
+        assert_ne!(k_img, k_disk);
+
+        // Fail-closed load_warm_root checks on malformed entries.
+        let bad = dir.join("bad-entry");
+        std::fs::create_dir_all(bad.join(WARM_ROOT_STORE_DIR)).unwrap();
+        let good_meta = WarmRootMeta {
+            version: WARM_ROOT_CACHE_VERSION,
+            cache_key: k_disk.clone(),
+            root_ns: 50_000_000,
+            always_sample: false,
+            statuses: vec![None],
+            failed_assertions: vec![Vec::new()],
+            lifecycle_resets: Vec::new(),
+            node_slice_ns: vec![0],
+        };
+        // 1. Missing root.kf
+        std::fs::write(
+            bad.join(WARM_ROOT_META_FILE),
+            serde_json::to_vec(&good_meta).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            load_warm_root(cfg.clone(), &bad, Some(&k_disk), EdgeBuckets::Presence, Vec::new())
+                .is_err()
+        );
+        // 2. Corrupted/truncated root.kf
+        std::fs::write(bad.join(WARM_ROOT_KF_FILE), b"not-a-ckf").unwrap();
+        assert!(
+            load_warm_root(cfg.clone(), &bad, Some(&k_disk), EdgeBuckets::Presence, Vec::new())
+                .is_err()
+        );
+        // 3. Wrong version
+        let mut wrong_ver = good_meta.clone();
+        wrong_ver.version = 999;
+        std::fs::write(
+            bad.join(WARM_ROOT_META_FILE),
+            serde_json::to_vec(&wrong_ver).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            load_warm_root(cfg.clone(), &bad, Some(&k_disk), EdgeBuckets::Presence, Vec::new())
+                .is_err()
+        );
+        // 4. Key mismatch
+        std::fs::write(
+            bad.join(WARM_ROOT_META_FILE),
+            serde_json::to_vec(&good_meta).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            load_warm_root(cfg.clone(), &bad, Some("other-key"), EdgeBuckets::Presence, Vec::new())
+                .is_err()
+        );
+        // 5. Node count mismatch
+        let mut wrong_nodes = good_meta;
+        wrong_nodes.statuses = vec![None, None];
+        std::fs::write(
+            bad.join(WARM_ROOT_META_FILE),
+            serde_json::to_vec(&wrong_nodes).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            load_warm_root(cfg, &bad, Some(&k_disk), EdgeBuckets::Presence, Vec::new()).is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

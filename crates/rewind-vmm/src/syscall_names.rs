@@ -484,3 +484,40 @@ fn arm64_syscall_name(nr: u16) -> Option<&'static str> {
         _ => return None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x86_64_extended_syscall_names_match_linux_abi() {
+        let cases = [
+            (95, "umask"),
+            (105, "setuid"),
+            (106, "setgid"),
+            (112, "setsid"),
+            (116, "setgroups"),
+            (128, "rt_sigtimedwait"),
+            (130, "rt_sigsuspend"),
+            (161, "chroot"),
+            (188, "setxattr"),
+            (189, "lsetxattr"),
+            (190, "fsetxattr"),
+            (191, "getxattr"),
+            (192, "lgetxattr"),
+            (193, "fgetxattr"),
+            (194, "listxattr"),
+            (195, "llistxattr"),
+            (196, "flistxattr"),
+            (197, "removexattr"),
+            (198, "lremovexattr"),
+            (199, "fremovexattr"),
+            (310, "process_vm_readv"),
+            (311, "process_vm_writev"),
+            (424, "pidfd_send_signal"),
+        ];
+        for (nr, expected) in cases {
+            assert_eq!(syscall_name(SYSCALL_ARCH_X86_64, nr), Some(expected));
+        }
+    }
+}
