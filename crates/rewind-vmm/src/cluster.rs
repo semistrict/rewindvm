@@ -10064,6 +10064,7 @@ mod tests {
                 coverage: true,
                 virtio_devices: true,
                 virtio_devices_v2: true,
+                fast_cluster_exits: false,
             },
             base_seed: 1,
             clock_skew_ns: 0,

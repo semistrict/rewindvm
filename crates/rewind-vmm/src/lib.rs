@@ -414,6 +414,133 @@ const TSS_ADDRESS: usize = 0xfffb_d000;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const PMEM_ALIGN: usize = 2 << 20;
 
+/// Returns a deterministic BLAKE3 fingerprint of the host CPU feature profile
+/// exposed to `CpuModel::Host` guests, so persistent warm-root snapshots built
+/// with `--cpu host` are never reused across incompatible host CPUs (#3010).
+pub fn host_cpu_fingerprint() -> Result<[u8; 32]> {
+    let mut h = blake3::Hasher::new();
+    h.update(b"rewind-host-cpu-v1");
+    h.update(std::env::consts::OS.as_bytes());
+    h.update(&[0]);
+    h.update(std::env::consts::ARCH.as_bytes());
+    h.update(&[0]);
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        if let Ok(kvm) = kvm::open()
+            && let Ok(cpuid) = cpu::cpuid(&kvm, CpuModel::Host)
+        {
+            h.update(b"kvm-cpuid");
+            for e in cpuid.as_slice() {
+                h.update(&e.function.to_le_bytes());
+                h.update(&e.index.to_le_bytes());
+                h.update(&e.flags.to_le_bytes());
+                h.update(&e.eax.to_le_bytes());
+                h.update(&e.ebx.to_le_bytes());
+                h.update(&e.ecx.to_le_bytes());
+                h.update(&e.edx.to_le_bytes());
+            }
+            return Ok(*h.finalize().as_bytes());
+        }
+        h.update(b"proc-cpuinfo");
+        if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
+            for line in info.lines() {
+                let key = line.split(':').next().unwrap_or("").trim();
+                if matches!(
+                    key,
+                    "vendor_id" | "cpu family" | "model" | "model name" | "stepping" | "flags"
+                ) {
+                    h.update(line.as_bytes());
+                    h.update(b"\n");
+                    if key == "flags" {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        h.update(b"linux-arm64");
+        if let Ok(midr) =
+            std::fs::read_to_string("/sys/devices/system/cpu/cpu0/regs/identification/midr_el1")
+        {
+            h.update(b"midr:");
+            h.update(midr.trim().as_bytes());
+            h.update(b"\n");
+        }
+        if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
+            for line in info.lines() {
+                let key = line.split(':').next().unwrap_or("").trim();
+                if matches!(
+                    key,
+                    "Features"
+                        | "CPU implementer"
+                        | "CPU architecture"
+                        | "CPU variant"
+                        | "CPU part"
+                        | "CPU revision"
+                ) {
+                    h.update(line.as_bytes());
+                    h.update(b"\n");
+                    if key == "CPU revision" {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        h.update(b"macos-sysctl");
+        for name in [
+            c"machdep.cpu.brand_string",
+            c"hw.cputype",
+            c"hw.cpusubtype",
+            c"hw.cpufamily",
+            c"hw.cpusubfamily",
+            c"hw.optional.arm.FEAT_LSE",
+            c"hw.optional.arm.FEAT_AES",
+            c"hw.optional.arm.FEAT_SHA256",
+            c"hw.optional.arm.FEAT_SHA512",
+            c"hw.optional.arm.FEAT_CRC32",
+            c"hw.optional.arm.FEAT_FP16",
+            c"hw.optional.arm.FEAT_DotProd",
+            c"hw.optional.arm.FEAT_FHM",
+            c"hw.optional.arm.FEAT_RDM",
+            c"hw.optional.arm.FEAT_BF16",
+            c"hw.optional.arm.FEAT_I8MM",
+            c"hw.optional.arm.FEAT_BTI",
+        ] {
+            let mut buf = [0u8; 256];
+            let mut len = buf.len();
+            // SAFETY: `name` is a valid NUL-terminated C string and `buf` is a
+            // valid writable buffer of length `len`.
+            let rc = unsafe {
+                libc::sysctlbyname(
+                    name.as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            h.update(name.to_bytes());
+            if rc == 0 {
+                let n = len.min(buf.len());
+                h.update(&[1]);
+                h.update(&buf[..n]);
+            } else {
+                h.update(&[0]);
+            }
+        }
+    }
+
+    Ok(*h.finalize().as_bytes())
+}
+
 /// Whether a run on this host reserves the extras slot. The slot ends past
 /// what a CPU with 36 physical address bits reaches, such as an Ivy Bridge
 /// or a VM shown 36 bits, and KVM refuses a memory slot there.
@@ -653,6 +780,12 @@ pub struct Config {
     /// pre-v2 VirtIO recordings replay with their original device topology.
     #[serde(default)]
     pub virtio_devices_v2: bool,
+    /// Negotiate cluster exits-clock fast-path hints (`clock_stride` and
+    /// buffered `REWIND_IO_SWITCH`) with capable guests during `PORT_SETUP`.
+    /// Defaults to `false` so legacy recordings preserve their exact shared
+    /// page layout and exit sequence on replay.
+    #[serde(default)]
+    pub fast_cluster_exits: bool,
 }
 
 /// Whether KVM logs the pages the guest writes, which keyframes and
@@ -933,9 +1066,12 @@ pub(crate) struct Devices {
     /// `SHARED_BLK_ENABLED` advertisement during `PORT_SETUP`.
     pub virtio_blk_enabled: bool,
     /// True when this VM runs under [`ClockSource::Exits`]; paired with
-    /// `cluster_mode` during `PORT_SETUP` to enable deterministic clock
-    /// striding and buffered switch records in `rewind_shared`.
+    /// `cluster_mode` and `fast_cluster_exits` during `PORT_SETUP` to negotiate
+    /// deterministic clock striding and buffered switch records in `rewind_shared`.
     pub clock_is_exits: bool,
+    /// True when this recording/config opts into negotiated cluster exit
+    /// fast-path hints (`clock_stride` and buffered `REWIND_IO_SWITCH`).
+    pub fast_cluster_exits: bool,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1245,6 +1381,7 @@ impl Machine {
                 keyframe_dirty_pages: checkpoint::PageBitmap::default(),
                 virtio_blk_enabled,
                 clock_is_exits: config.clock == ClockSource::Exits,
+                fast_cluster_exits: config.fast_cluster_exits,
             },
             pmem,
             extras,
@@ -3183,13 +3320,26 @@ impl Devices {
                 let (cov_addr, cov_size) = self.cov_region.map_or((0, 0), |c| (c.addr, c.size));
                 self.ram_write(shared + pv::SHARED_COV_ADDR, &cov_addr.to_le_bytes())?;
                 self.ram_write(shared + pv::SHARED_COV_SIZE, &cov_size.to_le_bytes())?;
-                let (clock_stride, trace_flags) = if self.cluster_mode && self.clock_is_exits {
-                    (pv::CLUSTER_EXITS_CLOCK_STRIDE, pv::TRACE_FLAG_BUFFER_SWITCH)
-                } else {
-                    (0u32, 0u32)
-                };
-                self.ram_write(shared + pv::SHARED_CLOCK_STRIDE, &clock_stride.to_le_bytes())?;
-                self.ram_write(shared + pv::SHARED_TRACE_FLAGS, &trace_flags.to_le_bytes())?;
+                let guest_caps = self.guest_trace_flags(shared)?;
+                if self.fast_cluster_exits
+                    && self.cluster_mode
+                    && self.clock_is_exits
+                    && (guest_caps & pv::TRACE_FLAG_BUFFER_SWITCH != 0)
+                {
+                    self.ram_write(
+                        shared + pv::SHARED_CLOCK_STRIDE,
+                        &pv::CLUSTER_EXITS_CLOCK_STRIDE.to_le_bytes(),
+                    )?;
+                    self.ram_write(
+                        shared + pv::SHARED_TRACE_FLAGS,
+                        &pv::TRACE_FLAG_BUFFER_SWITCH.to_le_bytes(),
+                    )?;
+                } else if guest_caps != 0 {
+                    // Clear guest-advertised capability bits when fast exits are
+                    // off, without modifying reserved bytes on legacy v8 guests.
+                    self.ram_write(shared + pv::SHARED_CLOCK_STRIDE, &0u32.to_le_bytes())?;
+                    self.ram_write(shared + pv::SHARED_TRACE_FLAGS, &0u32.to_le_bytes())?;
+                }
                 self.shared = Some(shared);
                 self.io = Some(rewind_trace::io_records::Encoder::new());
                 self.switches = Some(rewind_trace::switches::Encoder::new());
@@ -3641,6 +3791,7 @@ mod tests {
             keyframe_dirty_pages: checkpoint::PageBitmap::default(),
             virtio_blk_enabled: false,
             clock_is_exits: false,
+            fast_cluster_exits: false,
         }
     }
 
@@ -4183,6 +4334,7 @@ mod machine_tests {
             coverage: false,
             virtio_devices: false,
             virtio_devices_v2: false,
+            fast_cluster_exits: false,
         }
     }
 

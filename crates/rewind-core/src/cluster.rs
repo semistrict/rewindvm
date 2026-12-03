@@ -2088,6 +2088,7 @@ pub fn prepare_cluster(
             coverage: true,
             virtio_devices: true,
             virtio_devices_v2: true,
+            fast_cluster_exits: opts.clock == ClockSource::Exits,
             spec,
         });
         let cfg = node_machine_config(
@@ -2212,6 +2213,9 @@ pub(crate) fn compute_cluster_id(
         if n.virtio_devices_v2 {
             hasher.update(b"virtio_devices_v2=1");
         }
+        if n.fast_cluster_exits {
+            hasher.update(b"fast_cluster_exits=1");
+        }
         hasher.update(n.spec.id().as_bytes());
     }
     hasher.update(network_json.to_string().as_bytes());
@@ -2281,6 +2285,7 @@ fn node_machine_config(
     cfg.coverage = n.coverage;
     cfg.virtio_devices = n.virtio_devices;
     cfg.virtio_devices_v2 = n.virtio_devices_v2;
+    cfg.fast_cluster_exits = n.fast_cluster_exits;
     Ok(cfg)
 }
 
@@ -6119,18 +6124,24 @@ mod keyframe_file_tests {
         legacy_nodes[0].coverage = false;
         legacy_nodes[0].virtio_devices = false;
         legacy_nodes[0].virtio_devices_v2 = false;
+        legacy_nodes[0].fast_cluster_exits = false;
         let mut cov_nodes = prepared.manifest.nodes.clone();
         cov_nodes[0].coverage = true;
         cov_nodes[0].virtio_devices = false;
         cov_nodes[0].virtio_devices_v2 = false;
+        cov_nodes[0].fast_cluster_exits = false;
         let mut virtio_v1_nodes = prepared.manifest.nodes.clone();
         virtio_v1_nodes[0].coverage = true;
         virtio_v1_nodes[0].virtio_devices = true;
         virtio_v1_nodes[0].virtio_devices_v2 = false;
+        virtio_v1_nodes[0].fast_cluster_exits = false;
         let mut virtio_nodes = prepared.manifest.nodes.clone();
         virtio_nodes[0].coverage = true;
         virtio_nodes[0].virtio_devices = true;
         virtio_nodes[0].virtio_devices_v2 = true;
+        virtio_nodes[0].fast_cluster_exits = false;
+        let mut fast_exits_nodes = virtio_nodes.clone();
+        fast_exits_nodes[0].fast_cluster_exits = true;
 
         let id_legacy = compute_cluster_id(
             &legacy_nodes,
@@ -6160,7 +6171,14 @@ mod keyframe_file_tests {
             prepared.manifest.max_virtual_ns,
             prepared.manifest.slice_ns,
         );
-        let mut nested_nodes = virtio_nodes.clone();
+        let id_fast_exits = compute_cluster_id(
+            &fast_exits_nodes,
+            &prepared.manifest.network_json,
+            prepared.cluster_config.stop_when,
+            prepared.manifest.max_virtual_ns,
+            prepared.manifest.slice_ns,
+        );
+        let mut nested_nodes = fast_exits_nodes.clone();
         nested_nodes[0].nested_kvm = true;
         let id_nested = compute_cluster_id(
             &nested_nodes,
@@ -6175,8 +6193,12 @@ mod keyframe_file_tests {
             id_virtio_v1, id_virtio,
             "virtio_devices_v2 cluster must have distinct ID"
         );
-        assert_ne!(id_virtio, id_nested, "nested_kvm cluster must have distinct ID");
-        assert_eq!(id_virtio, prepared.id);
+        assert_ne!(
+            id_virtio, id_fast_exits,
+            "fast_cluster_exits cluster must have distinct ID"
+        );
+        assert_ne!(id_fast_exits, id_nested, "nested_kvm cluster must have distinct ID");
+        assert_eq!(id_fast_exits, prepared.id);
         let _ = fs::remove_dir_all(&dir);
     }
 }

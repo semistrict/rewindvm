@@ -473,10 +473,11 @@ enum ExploreReq {
         edge_buckets: EdgeBuckets,
         /// Per-node mask enabling SanCov edge scoring (`empty` = all nodes).
         edge_node_mask: Vec<bool>,
-        /// Optional pre-warmed root snapshot directory to restore directly
-        /// instead of cold-booting through `[0, root_until_ns]`.
+        /// Optional `(entry_dir, expected_cache_key)` for a pre-warmed root
+        /// snapshot directory to restore directly instead of cold-booting
+        /// through `[0, root_until_ns]`.
         #[serde(default)]
-        warm_root_dir: Option<PathBuf>,
+        warm_root: Option<(PathBuf, String)>,
         /// Optional `(cache_parent_dir, cache_key)` where a cold-booting worker
         /// should atomically stage and publish its warm-root snapshot for
         /// sibling workers and future exploration runs.
@@ -511,6 +512,10 @@ enum ExploreResp {
         boot_ms: u64,
     },
     Run(Box<std::result::Result<RunResult, String>>),
+    /// Warm-root cache restoration failed (missing, corrupt, mismatched key/digest,
+    /// or incompatible snapshot), distinct from fatal spawn/KVM errors so the
+    /// coordinator only invalidates damaged cache entries (#3003).
+    WarmRootError(String),
     Error(String),
 }
 
@@ -575,9 +580,11 @@ struct Sampler {
     /// Per-node syscall slot bitset already recorded in `first_seen` for the
     /// node's current `vm_gen` (cleared whenever `vm_gen` changes on reboot).
     seen_sc: Vec<(u64, Vec<u64>)>,
-    /// Per-node `vm_gen` at which pre-crash `coverage_carry` was already folded
-    /// into `first_seen`.
-    folded_carry_gen: Vec<u64>,
+    /// Per-node `(vm_gen, crashed)` token at which pre-crash `coverage_carry`
+    /// was already folded into `first_seen`. Including `crashed` (`region.is_none()`)
+    /// ensures a crash replacing `coverage_carry` without bumping `vm_gen` is
+    /// folded immediately on the next sample (#3006).
+    folded_carry_key: Vec<(u64, bool)>,
 }
 
 impl Sampler {
@@ -591,7 +598,7 @@ impl Sampler {
             seen_edges: HashMap::new(),
             seen_probes: HashMap::new(),
             seen_sc: Vec::new(),
-            folded_carry_gen: Vec::new(),
+            folded_carry_key: Vec::new(),
         }
     }
 
@@ -763,13 +770,14 @@ impl Sampler {
             let node16 = node_idx as u16;
             let include_edges = self.edge_node_enabled(node_idx);
 
-            if self.folded_carry_gen.len() <= node_idx {
-                self.folded_carry_gen.resize(node_idx + 1, u64::MAX);
+            if self.folded_carry_key.len() <= node_idx {
+                self.folded_carry_key.resize(node_idx + 1, (u64::MAX, false));
             }
+            let carry_key = (vm_gen, region.is_none());
             if let Some(c) = carry
-                && self.folded_carry_gen[node_idx] != vm_gen
+                && self.folded_carry_key[node_idx] != carry_key
             {
-                self.folded_carry_gen[node_idx] = vm_gen;
+                self.folded_carry_key[node_idx] = carry_key;
                 self.fold_carry(node_idx, c, now);
             }
 
@@ -1792,12 +1800,140 @@ static WARM_ROOT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 struct WarmRootMeta {
     version: u32,
     cache_key: String,
+    /// BLAKE3 hex digest of `root.kf`, cryptographically binding the persisted
+    /// observer metadata and cluster keyframe together (#3001).
+    kf_blake3: String,
     root_ns: u64,
     always_sample: bool,
     statuses: Vec<Option<i32>>,
     failed_assertions: Vec<Vec<rewind_trace::verdict::FailedAssertion>>,
     lifecycle_resets: Vec<(u64, usize, LifecycleResetKind)>,
     node_slice_ns: Vec<u64>,
+}
+
+/// On-disk envelope for `meta.json`, verifying that observer metadata was not
+/// truncated or corrupted before trusting verdict/status fields (#3001).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct WarmRootEnvelope {
+    payload_json: String,
+    payload_blake3: String,
+}
+
+impl WarmRootEnvelope {
+    fn seal(meta: &WarmRootMeta) -> Result<Vec<u8>> {
+        let payload_json =
+            serde_json::to_string(meta).context("encoding warm-root metadata payload")?;
+        let payload_blake3 = blake3::hash(payload_json.as_bytes()).to_hex().to_string();
+        serde_json::to_vec(&Self {
+            payload_json,
+            payload_blake3,
+        })
+        .context("encoding warm-root metadata envelope")
+    }
+
+    fn open(bytes: &[u8]) -> Result<WarmRootMeta> {
+        let env: Self =
+            serde_json::from_slice(bytes).context("decoding warm-root metadata envelope")?;
+        let actual = blake3::hash(env.payload_json.as_bytes()).to_hex().to_string();
+        if actual != env.payload_blake3 {
+            bail!("warm-root metadata digest mismatch");
+        }
+        serde_json::from_str(&env.payload_json).context("decoding warm-root metadata payload")
+    }
+}
+
+/// Creates a private (`0700` on Unix) directory under `parent`, failing on
+/// collisions and retrying with a fresh suffix so we never reuse or adopt an
+/// existing directory (#3004).
+fn create_private_unique_dir(parent: &Path, prefix: &str) -> Result<PathBuf> {
+    ensure_private_dir(parent)?;
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    for _ in 0..64 {
+        let seq = WARM_ROOT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!("{prefix}-{pid}-{nanos:x}-{seq}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("creating private directory {}", candidate.display())
+                });
+            }
+        }
+    }
+    bail!(
+        "exhausted retries creating unique private directory under {}",
+        parent.display()
+    )
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .with_context(|| format!("creating private directory {}", dir.display()))
+}
+
+type FileIdentity = (u64, u64, u64, i64, i64);
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Result<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path)
+        .with_context(|| format!("stat {} for warm-root input check", path.display()))?;
+    Ok((m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(path: &Path) -> Result<FileIdentity> {
+    let m = std::fs::metadata(path)
+        .with_context(|| format!("stat {} for warm-root input check", path.display()))?;
+    Ok((0, 0, m.len(), 0, 0))
+}
+
+#[cfg(unix)]
+fn dir_inode(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn dir_inode(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+fn capture_input_file_identities(
+    config: &ClusterConfig,
+) -> Result<Vec<(PathBuf, FileIdentity)>> {
+    let mut out = Vec::new();
+    for node in &config.nodes {
+        out.push((
+            node.config.kernel.clone(),
+            file_identity(&node.config.kernel)?,
+        ));
+        if let Some(img) = node.config.image.as_ref() {
+            out.push((img.clone(), file_identity(img)?));
+        }
+        if let Some(disk) = node.config.disk_image.as_ref() {
+            out.push((disk.clone(), file_identity(disk)?));
+        }
+    }
+    Ok(out)
 }
 
 fn hash_file_cached(
@@ -1844,6 +1980,14 @@ fn warm_root_cache_key(base_config: &ClusterConfig, root_until_ns: u64) -> Resul
     h.update(serde_json::to_string(&base_config.network)?.as_bytes());
     h.update(&rewind_vmm::pv::CLUSTER_EXITS_CLOCK_STRIDE.to_le_bytes());
     h.update(&rewind_vmm::pv::TRACE_FLAG_BUFFER_SWITCH.to_le_bytes());
+    if base_config
+        .nodes
+        .iter()
+        .any(|n| n.config.cpu == CpuModel::Host)
+    {
+        h.update(b"host-cpu-fp");
+        h.update(&rewind_vmm::host_cpu_fingerprint()?);
+    }
 
     let mut file_hashes: HashMap<PathBuf, [u8; 32]> = HashMap::new();
     h.update(&(base_config.nodes.len() as u64).to_le_bytes());
@@ -1884,17 +2028,19 @@ fn save_warm_root(
     cache_parent: &Path,
     cache_key: &str,
 ) -> Result<PathBuf> {
-    std::fs::create_dir_all(cache_parent)
+    ensure_private_dir(cache_parent)
         .with_context(|| format!("creating warm-root cache dir {}", cache_parent.display()))?;
     let final_dir = cache_parent.join(cache_key);
     if warm_root_entry_looks_ready(&final_dir) {
         return Ok(final_dir);
     }
-    let seq = WARM_ROOT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = cache_parent.join(format!(".tmp-{cache_key}-{}-{seq}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir)
-        .with_context(|| format!("creating warm-root staging dir {}", tmp_dir.display()))?;
+    let tmp_dir = create_private_unique_dir(cache_parent, &format!(".tmp-{cache_key}"))
+        .with_context(|| {
+            format!(
+                "creating warm-root staging dir under {}",
+                cache_parent.display()
+            )
+        })?;
 
     let write_res: Result<()> = (|| {
         let mut store = rewind_store::Store::open(&tmp_dir.join(WARM_ROOT_STORE_DIR))
@@ -1909,12 +2055,14 @@ fn save_warm_root(
 
         let kf_bytes = crate::cluster::encode_keyframe(&kf)
             .context("encoding warm-root cluster keyframe")?;
+        let kf_blake3 = blake3::hash(&kf_bytes).to_hex().to_string();
         std::fs::write(tmp_dir.join(WARM_ROOT_KF_FILE), &kf_bytes)
             .context("writing warm-root cluster keyframe")?;
 
         let meta = WarmRootMeta {
             version: WARM_ROOT_CACHE_VERSION,
             cache_key: cache_key.to_string(),
+            kf_blake3,
             root_ns: cluster.cluster_ns(),
             always_sample,
             statuses: root_observer.statuses.clone(),
@@ -1922,7 +2070,7 @@ fn save_warm_root(
             lifecycle_resets: root_observer.lifecycle_resets.clone(),
             node_slice_ns: root_observer.node_slice_ns().to_vec(),
         };
-        let meta_bytes = serde_json::to_vec(&meta).context("encoding warm-root metadata")?;
+        let meta_bytes = WarmRootEnvelope::seal(&meta)?;
         std::fs::write(tmp_dir.join(WARM_ROOT_META_FILE), &meta_bytes)
             .context("writing warm-root metadata")?;
         Ok(())
@@ -1968,8 +2116,7 @@ fn load_warm_root(
 
     let meta_bytes = std::fs::read(entry_dir.join(WARM_ROOT_META_FILE))
         .with_context(|| format!("reading warm-root metadata in {}", entry_dir.display()))?;
-    let meta: WarmRootMeta =
-        serde_json::from_slice(&meta_bytes).context("decoding warm-root metadata")?;
+    let meta = WarmRootEnvelope::open(&meta_bytes)?;
     if meta.version != WARM_ROOT_CACHE_VERSION {
         bail!(
             "warm-root cache version {} does not match {}",
@@ -1991,6 +2138,10 @@ fn load_warm_root(
 
     let kf_bytes = std::fs::read(entry_dir.join(WARM_ROOT_KF_FILE))
         .with_context(|| format!("reading warm-root keyframe in {}", entry_dir.display()))?;
+    let actual_kf_blake3 = blake3::hash(&kf_bytes).to_hex().to_string();
+    if actual_kf_blake3 != meta.kf_blake3 {
+        bail!("warm-root keyframe digest mismatch");
+    }
     let kf = crate::cluster::decode_keyframe(&kf_bytes)
         .context("decoding warm-root cluster keyframe")?;
     let store = rewind_store::Store::open(&entry_dir.join(WARM_ROOT_STORE_DIR))
@@ -2048,20 +2199,26 @@ fn load_warm_root(
 }
 
 impl WarmCluster {
-    /// Boots a cluster up to `root_until_ns` (or restores from `warm_root_dir`),
+    /// Boots a cluster up to `root_until_ns` (or restores from `warm_root`),
     /// recording warm-up assertions and exit marks in `root_observer`,
-    /// optionally publishing the warm root to `save_warm_root`, and takes the
-    /// shared in-RAM root checkpoint (#1365).
+    /// optionally publishing the warm root to `save_warm_root_target`, and takes
+    /// the shared in-RAM root checkpoint (#1365).
     fn boot(
         config: ClusterConfig,
         root_until_ns: u64,
         edge_buckets: EdgeBuckets,
         edge_node_mask: Vec<bool>,
-        warm_root_dir: Option<&Path>,
+        warm_root: Option<(&Path, &str)>,
         save_warm_root_target: Option<(&Path, &str)>,
     ) -> Result<(WarmCluster, u64)> {
-        if let Some(dir) = warm_root_dir {
-            return load_warm_root(config, dir, None, edge_buckets, edge_node_mask);
+        if let Some((dir, expected_key)) = warm_root {
+            return load_warm_root(
+                config,
+                dir,
+                Some(expected_key),
+                edge_buckets,
+                edge_node_mask,
+            );
         }
         let stop_when = config.stop_when;
         let node_meta: Vec<(String, NodeRole)> = config
@@ -2069,6 +2226,21 @@ impl WarmCluster {
             .iter()
             .map(|n| (n.name.clone(), n.role))
             .collect();
+        // Capture pre-boot file identities and verify the key matches the exact
+        // bytes we are about to boot before publishing under `expected_key` (#3002).
+        let publish_guard = if let Some((parent, key)) = save_warm_root_target {
+            let pre_ident = capture_input_file_identities(&config).ok();
+            let pre_key_ok = warm_root_cache_key(&config, root_until_ns)
+                .ok()
+                .is_some_and(|k| k == key);
+            if pre_key_ok && let Some(ident) = pre_ident {
+                Some((parent, key, config.clone(), ident))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let boot_started = Instant::now();
         let mut cluster = Cluster::boot(config, DirtyLog::On)?;
         let mut root_observer = InMemoryJudgeObserver::new(node_meta.len());
@@ -2090,11 +2262,19 @@ impl WarmCluster {
         cluster.enable_switch_coverage();
         cluster.clear_syscall_coverage()?;
         let always_sample = should_always_sample(root_until_ns, &cluster.coverage()?);
-        if let Some((parent, key)) = save_warm_root_target {
-            // Best-effort cache publication: saving sets each node's keyframe
-            // origin too so the following `cluster.checkpoint()` only copies
-            // the shared page instead of duplicating full boot RAM.
-            let _ = save_warm_root(&mut cluster, &root_observer, always_sample, parent, key);
+        if let Some((parent, key, cfg_check, pre_ident)) = publish_guard {
+            let still_same = capture_input_file_identities(&cfg_check)
+                .ok()
+                .is_some_and(|post| post == pre_ident)
+                && warm_root_cache_key(&cfg_check, root_until_ns)
+                    .ok()
+                    .is_some_and(|k| k == key);
+            if still_same {
+                // Best-effort cache publication: saving sets each node's keyframe
+                // origin too so the following `cluster.checkpoint()` only copies
+                // the shared page instead of duplicating full boot RAM.
+                let _ = save_warm_root(&mut cluster, &root_observer, always_sample, parent, key);
+            }
         }
         let root = cluster.checkpoint()?;
         let root_ns = cluster.cluster_ns();
@@ -2192,13 +2372,14 @@ pub fn run_explore_worker_stdio() -> Result<()> {
         root_until_ns,
         edge_buckets,
         edge_node_mask,
-        warm_root_dir,
+        warm_root,
         save_warm_root,
     }) = read_frame::<_, ExploreReq>(&mut stdin)?
     else {
         return Ok(());
     };
 
+    let restoring_warm_root = warm_root.is_some();
     let warm = (|| -> Result<(WarmCluster, u64)> {
         let network: NetSwitchConfig = serde_json::from_str(&network_json)
             .context("decoding explore worker network config")?;
@@ -2213,6 +2394,9 @@ pub fn run_explore_worker_stdio() -> Result<()> {
             // oversubscribe cores.
             parallel: false,
         };
+        let warm_ref = warm_root
+            .as_ref()
+            .map(|(p, k)| (p.as_path(), k.as_str()));
         let save_ref = save_warm_root
             .as_ref()
             .map(|(p, k)| (p.as_path(), k.as_str()));
@@ -2221,14 +2405,19 @@ pub fn run_explore_worker_stdio() -> Result<()> {
             root_until_ns,
             edge_buckets,
             edge_node_mask,
-            warm_root_dir.as_deref(),
+            warm_ref,
             save_ref,
         )
     })();
     let (mut warm, boot_ms) = match warm {
         Ok(w) => w,
         Err(e) => {
-            write_frame(&mut stdout, &ExploreResp::Error(format!("{e:#}")))?;
+            let resp = if restoring_warm_root {
+                ExploreResp::WarmRootError(format!("{e:#}"))
+            } else {
+                ExploreResp::Error(format!("{e:#}"))
+            };
+            write_frame(&mut stdout, &resp)?;
             return Ok(());
         }
     };
@@ -2305,6 +2494,22 @@ struct WorkerHandle {
     root_ns: u64,
 }
 
+enum WorkerInitError {
+    /// Warm-root cache entry failed validation or restoration; safe to recover
+    /// under the per-key exclusive lock.
+    WarmRootCorrupt(anyhow::Error),
+    /// Fatal spawn, IPC, or cold-boot failure; must never delete a cache entry.
+    Fatal(anyhow::Error),
+}
+
+impl WorkerInitError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::WarmRootCorrupt(e) | Self::Fatal(e) => e,
+        }
+    }
+}
+
 impl WorkerHandle {
     #[allow(
         clippy::too_many_arguments,
@@ -2317,15 +2522,15 @@ impl WorkerHandle {
         pin_cpu: Option<usize>,
         edge_buckets: EdgeBuckets,
         edge_node_mask: Vec<bool>,
-        warm_root_dir: Option<PathBuf>,
+        warm_root: Option<(PathBuf, String)>,
         save_warm_root: Option<(PathBuf, String)>,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, WorkerInitError> {
         if std::env::var_os(WORKER_ACTIVE_ENV).is_some() {
-            bail!(
+            return Err(WorkerInitError::Fatal(anyhow!(
                 "refusing to recursively spawn explore worker process: binary ignored \
                  `cluster _explore-worker` (dispatch `rewind_core::explore::run_explore_worker_stdio()` \
                  or set `REWIND_EXPLORE_WORKER_BIN`)"
-            );
+            )));
         }
         if let Some(cpu) = pin_cpu {
             rewind_vmm::affinity::pin_current_thread(cpu);
@@ -2337,15 +2542,18 @@ impl WorkerHandle {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .with_context(|| format!("spawning explore worker {}", exe.display()))?;
+            .with_context(|| format!("spawning explore worker {}", exe.display()))
+            .map_err(WorkerInitError::Fatal)?;
         let stdin = child
             .stdin
             .take()
-            .context("capturing explore worker stdin")?;
+            .context("capturing explore worker stdin")
+            .map_err(WorkerInitError::Fatal)?;
         let stdout = child
             .stdout
             .take()
-            .context("capturing explore worker stdout")?;
+            .context("capturing explore worker stdout")
+            .map_err(WorkerInitError::Fatal)?;
         // Wrap `child` in `WorkerHandle` immediately so any init failure
         // (serialization error, broken pipe, ExploreResp::Error, or EOF)
         // tears down and reaps the child in `Drop` instead of leaving zombies
@@ -2359,7 +2567,8 @@ impl WorkerHandle {
             root_ns: 0,
         };
         let network_json = serde_json::to_string(&base_config.network)
-            .context("encoding explore network config")?;
+            .context("encoding explore network config")
+            .map_err(WorkerInitError::Fatal)?;
         write_frame(
             handle.stdin.as_mut().expect("worker stdin open"),
             &ExploreReq::Init {
@@ -2372,11 +2581,12 @@ impl WorkerHandle {
                 root_until_ns,
                 edge_buckets,
                 edge_node_mask,
-                warm_root_dir,
+                warm_root,
                 save_warm_root,
             },
-        )?;
-        match read_frame::<_, ExploreResp>(&mut handle.stdout)? {
+        )
+        .map_err(WorkerInitError::Fatal)?;
+        match read_frame::<_, ExploreResp>(&mut handle.stdout).map_err(WorkerInitError::Fatal)? {
             Some(ExploreResp::Ready {
                 boot_ms, root_ns, ..
             }) => {
@@ -2385,9 +2595,18 @@ impl WorkerHandle {
                 handle.root_ns = root_ns;
                 Ok(handle)
             }
-            Some(ExploreResp::Error(e)) => bail!("explore worker init failed: {e}"),
-            Some(_) => bail!("unexpected response from explore worker during init"),
-            None => bail!("explore worker exited unexpectedly during init"),
+            Some(ExploreResp::WarmRootError(e)) => Err(WorkerInitError::WarmRootCorrupt(anyhow!(
+                "explore worker warm-root restore failed: {e}"
+            ))),
+            Some(ExploreResp::Error(e)) => Err(WorkerInitError::Fatal(anyhow!(
+                "explore worker init failed: {e}"
+            ))),
+            Some(_) => Err(WorkerInitError::Fatal(anyhow!(
+                "unexpected response from explore worker during init"
+            ))),
+            None => Err(WorkerInitError::Fatal(anyhow!(
+                "explore worker exited unexpectedly during init"
+            ))),
         }
     }
 
@@ -4380,6 +4599,7 @@ impl<'a> Search<'a> {
 pub struct ExplorePool {
     workers: Vec<WorkerHandle>,
     node_count: usize,
+    warm_cache_hit: bool,
 }
 
 impl std::fmt::Debug for ExplorePool {
@@ -4460,21 +4680,19 @@ impl ExplorePool {
         let mut ephemeral_dir: Option<PathBuf> = None;
         let cache_plan = if root_until_ns > 0 && (warm_cache_dir.is_some() || count > 1) {
             match warm_root_cache_key(base_config, root_until_ns) {
-                Ok(key) => {
-                    let parent = match warm_cache_dir {
-                        Some(dir) => dir,
-                        None => {
-                            let seq = WARM_ROOT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                            let tmp = std::env::temp_dir().join(format!(
-                                "rewind-warm-root-{}-{seq}",
-                                std::process::id()
-                            ));
+                Ok(key) => match warm_cache_dir {
+                    Some(dir) => Some((dir, key, true)),
+                    None => match create_private_unique_dir(
+                        &std::env::temp_dir(),
+                        "rewind-warm-root",
+                    ) {
+                        Ok(tmp) => {
                             ephemeral_dir = Some(tmp.clone());
-                            tmp
+                            Some((tmp, key, false))
                         }
-                    };
-                    Some((parent, key))
-                }
+                        Err(_) => None,
+                    },
+                },
                 Err(_) => None,
             }
         } else {
@@ -4491,99 +4709,213 @@ impl ExplorePool {
         }
         let _ephemeral_cleanup = CleanupDir(ephemeral_dir);
 
-        let spawn_parallel = |wids: std::ops::Range<usize>,
-                              warm_root_dir: Option<PathBuf>|
-         -> Result<Vec<WorkerHandle>> {
-            let results: Vec<Result<WorkerHandle>> = std::thread::scope(|s| {
-                let handles: Vec<_> = wids
-                    .map(|wid| {
-                        let exe_ref = &exe;
-                        let mask = edge_node_mask.clone();
-                        let pin = pin_for(wid);
-                        let wrd = warm_root_dir.clone();
-                        s.spawn(move || {
-                            WorkerHandle::spawn_and_init(
-                                exe_ref,
-                                base_config,
-                                root_until_ns,
-                                pin,
-                                edge_buckets,
-                                mask,
-                                wrd,
-                                None,
-                            )
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("explore pool init thread panicked"))
-                    .collect()
-            });
-            results.into_iter().collect()
-        };
+        // Always launch workers (including worker 0) from short-lived scoped
+        // threads so `affinity::pin_current_thread` never mutates the
+        // coordinator thread's Linux CPU affinity (#3005).
+        let spawn_parallel =
+            |wids: std::ops::Range<usize>,
+             warm_root: Option<(PathBuf, String)>|
+             -> std::result::Result<Vec<WorkerHandle>, WorkerInitError> {
+                let results: Vec<std::result::Result<WorkerHandle, WorkerInitError>> =
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = wids
+                            .map(|wid| {
+                                let exe_ref = &exe;
+                                let mask = edge_node_mask.clone();
+                                let pin = pin_for(wid);
+                                let wr = warm_root.clone();
+                                s.spawn(move || {
+                                    WorkerHandle::spawn_and_init(
+                                        exe_ref,
+                                        base_config,
+                                        root_until_ns,
+                                        pin,
+                                        edge_buckets,
+                                        mask,
+                                        wr,
+                                        None,
+                                    )
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("explore pool init thread panicked"))
+                            .collect()
+                    });
+                let mut fatal: Option<anyhow::Error> = None;
+                let mut corrupt: Option<anyhow::Error> = None;
+                let mut out = Vec::with_capacity(results.len());
+                for r in results {
+                    match r {
+                        Ok(w) => out.push(w),
+                        Err(WorkerInitError::Fatal(e)) => {
+                            if fatal.is_none() {
+                                fatal = Some(e);
+                            }
+                        }
+                        Err(WorkerInitError::WarmRootCorrupt(e)) => {
+                            if corrupt.is_none() {
+                                corrupt = Some(e);
+                            }
+                        }
+                    }
+                }
+                if let Some(e) = fatal {
+                    return Err(WorkerInitError::Fatal(e));
+                }
+                if let Some(e) = corrupt {
+                    return Err(WorkerInitError::WarmRootCorrupt(e));
+                }
+                Ok(out)
+            };
 
-        let workers = if let Some((cache_parent, cache_key)) = cache_plan {
-            let entry_dir = cache_parent.join(&cache_key);
-            if warm_root_entry_looks_ready(&entry_dir) {
-                // Warm cache HIT: restore all workers concurrently from disk.
-                match spawn_parallel(0..count, Some(entry_dir.clone())) {
-                    Ok(ws) => ws,
-                    Err(_) => {
-                        // Fail-closed recovery: remove corrupt/incompatible
-                        // cache entry and boot fresh once.
-                        let _ = std::fs::remove_dir_all(&entry_dir);
-                        let w0 = WorkerHandle::spawn_and_init(
-                            &exe,
+        let spawn_cold_publisher =
+            |cache_parent: PathBuf, cache_key: String| -> Result<WorkerHandle> {
+                let exe_ref = &exe;
+                let mask = edge_node_mask.clone();
+                let pin = pin_for(0);
+                std::thread::scope(|s| {
+                    s.spawn(move || {
+                        WorkerHandle::spawn_and_init(
+                            exe_ref,
                             base_config,
                             root_until_ns,
-                            pin_for(0),
+                            pin,
                             edge_buckets,
-                            edge_node_mask.clone(),
+                            mask,
                             None,
-                            Some((cache_parent.clone(), cache_key.clone())),
-                        )?;
+                            Some((cache_parent, cache_key)),
+                        )
+                    })
+                    .join()
+                    .expect("explore pool worker-0 init thread panicked")
+                })
+                .map_err(WorkerInitError::into_anyhow)
+            };
+
+        let (workers, warm_cache_hit) = if let Some((cache_parent, cache_key, is_persistent)) =
+            cache_plan
+        {
+            ensure_private_dir(&cache_parent)?;
+            let lock_path = cache_parent.join(format!("{cache_key}.lock"));
+            let open_lock = || -> Result<std::fs::File> {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .read(true)
+                    .write(true)
+                    .open(&lock_path)
+                    .with_context(|| format!("opening warm-root lock {}", lock_path.display()))
+            };
+            let entry_dir = cache_parent.join(&cache_key);
+
+            // Phase 1: shared reader fast-path. Concurrent pools restore from
+            // the same cache key in parallel while blocking any concurrent
+            // recovery/removal of `entry_dir` (#3003).
+            let mut failed_inode: Option<(u64, u64)> = None;
+            let reader_hit = {
+                let shared_guard = open_lock()?;
+                shared_guard
+                    .lock_shared()
+                    .with_context(|| format!("locking warm-root {}", lock_path.display()))?;
+                if warm_root_entry_looks_ready(&entry_dir) {
+                    let seen_inode = dir_inode(&entry_dir);
+                    match spawn_parallel(0..count, Some((entry_dir.clone(), cache_key.clone()))) {
+                        Ok(ws) => Some(ws),
+                        Err(WorkerInitError::WarmRootCorrupt(_)) => {
+                            failed_inode = seen_inode;
+                            None
+                        }
+                        Err(WorkerInitError::Fatal(e)) => return Err(e),
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some(ws) = reader_hit {
+                (ws, is_persistent)
+            } else {
+                // Phase 2: exclusive writer / recovery path. Re-check after
+                // acquiring the exclusive lock in case a concurrent pool just
+                // published or repaired this key while we waited (#3003).
+                enum Phase2 {
+                    Replaced(Vec<WorkerHandle>),
+                    Booted(WorkerHandle),
+                }
+                let phase2 = {
+                    let excl_guard = open_lock()?;
+                    excl_guard.lock().with_context(|| {
+                        format!("exclusively locking warm-root {}", lock_path.display())
+                    })?;
+                    let replacement_ready = warm_root_entry_looks_ready(&entry_dir)
+                        && (failed_inode.is_none() || dir_inode(&entry_dir) != failed_inode);
+                    let replaced_ws = if replacement_ready {
+                        match spawn_parallel(
+                            0..count,
+                            Some((entry_dir.clone(), cache_key.clone())),
+                        ) {
+                            Ok(ws) => Some(ws),
+                            Err(WorkerInitError::WarmRootCorrupt(_)) => None,
+                            Err(WorkerInitError::Fatal(e)) => return Err(e),
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(ws) = replaced_ws {
+                        Phase2::Replaced(ws)
+                    } else {
+                        // Remove any incomplete or corrupt directory under the
+                        // exclusive lock so atomic rename succeeds cleanly.
+                        if entry_dir.exists() {
+                            let _ = std::fs::remove_dir_all(&entry_dir);
+                        }
+                        Phase2::Booted(spawn_cold_publisher(
+                            cache_parent.clone(),
+                            cache_key.clone(),
+                        )?)
+                    }
+                };
+                match phase2 {
+                    Phase2::Replaced(ws) => (ws, is_persistent),
+                    Phase2::Booted(w0) => {
                         let mut ws = Vec::with_capacity(count);
                         ws.push(w0);
                         if count > 1 {
-                            let rest_dir = warm_root_entry_looks_ready(&entry_dir)
-                                .then_some(entry_dir);
-                            ws.extend(spawn_parallel(1..count, rest_dir)?);
+                            let shared_guard = open_lock()?;
+                            shared_guard.lock_shared().with_context(|| {
+                                format!("re-locking warm-root {}", lock_path.display())
+                            })?;
+                            let rest_spec = warm_root_entry_looks_ready(&entry_dir)
+                                .then(|| (entry_dir.clone(), cache_key.clone()));
+                            ws.extend(
+                                spawn_parallel(1..count, rest_spec)
+                                    .map_err(WorkerInitError::into_anyhow)?,
+                            );
                         }
-                        ws
+                        (ws, false)
                     }
                 }
-            } else {
-                // Cache MISS: boot Worker 0 alone with full CPU, publish the
-                // warm root atomically, then restore siblings 1..count in
-                // parallel (~1s each instead of N-way cold boot contention).
-                let w0 = WorkerHandle::spawn_and_init(
-                    &exe,
-                    base_config,
-                    root_until_ns,
-                    pin_for(0),
-                    edge_buckets,
-                    edge_node_mask.clone(),
-                    None,
-                    Some((cache_parent.clone(), cache_key.clone())),
-                )?;
-                let mut ws = Vec::with_capacity(count);
-                ws.push(w0);
-                if count > 1 {
-                    let rest_dir =
-                        warm_root_entry_looks_ready(&entry_dir).then_some(entry_dir);
-                    ws.extend(spawn_parallel(1..count, rest_dir)?);
-                }
-                ws
             }
         } else {
-            spawn_parallel(0..count, None)?
+            (
+                spawn_parallel(0..count, None).map_err(WorkerInitError::into_anyhow)?,
+                false,
+            )
         };
 
         Ok(Self {
             workers,
             node_count: base_config.nodes.len(),
+            warm_cache_hit,
         })
+    }
+
+    /// True when this pool restored its workers from a pre-existing persistent
+    /// warm-root cache entry under `$REWIND_HOME/cache/warm-roots`.
+    pub fn warm_cache_hit(&self) -> bool {
+        self.warm_cache_hit
     }
 
     /// Number of live warm worker processes in this pool.
@@ -6326,6 +6658,10 @@ pub struct ExploreReport {
     pub mode: String,
     pub workers: usize,
     pub warm_ms: u64,
+    /// True when workers restored from a pre-existing persistent warm-root
+    /// cache entry under `$REWIND_HOME/cache/warm-roots`.
+    #[serde(default)]
+    pub warm_cache_hit: bool,
     pub boot_ms: f64,
     pub elapsed_ms: u64,
     pub branches_per_sec: f64,
@@ -6584,6 +6920,7 @@ pub fn explore_cluster_spec(
         warm_cache_dir,
     )?;
     drop(_in_use);
+    let warm_cache_hit = pool.warm_cache_hit();
     let boot_ms = pool.avg_boot_ms();
 
     let cfg = SearchConfig {
@@ -6735,6 +7072,7 @@ pub fn explore_cluster_spec(
         mode: opts.mode.as_str().to_string(),
         workers,
         warm_ms: opts.warm_ms,
+        warm_cache_hit,
         boot_ms,
         elapsed_ms: elapsed.as_millis() as u64,
         branches_per_sec,
@@ -7004,7 +7342,7 @@ mod tests {
                     root_until_ns: 500,
                     edge_buckets: eb,
                     edge_node_mask: mask.clone(),
-                    warm_root_dir: None,
+                    warm_root: None,
                     save_warm_root: None,
                 },
             )
@@ -8172,8 +8510,9 @@ mod tests {
             None,
             None,
         )
-            .err()
-            .expect("EOF worker must fail startup");
+        .map_err(WorkerInitError::into_anyhow)
+        .err()
+        .expect("EOF worker must fail startup");
         assert!(
             err.to_string().contains("exited unexpectedly during init")
                 || err.to_string().contains("Broken pipe"),
@@ -10015,6 +10354,7 @@ mod tests {
                 coverage: false,
                 virtio_devices: true,
                 virtio_devices_v2: true,
+                fast_cluster_exits: true,
             };
             ClusterConfig {
                 nodes: vec![ClusterNodeConfig {
@@ -10054,9 +10394,11 @@ mod tests {
         // Fail-closed load_warm_root checks on malformed entries.
         let bad = dir.join("bad-entry");
         std::fs::create_dir_all(bad.join(WARM_ROOT_STORE_DIR)).unwrap();
+        let bad_kf_bytes = b"not-a-ckf";
         let good_meta = WarmRootMeta {
             version: WARM_ROOT_CACHE_VERSION,
             cache_key: k_disk.clone(),
+            kf_blake3: blake3::hash(bad_kf_bytes).to_hex().to_string(),
             root_ns: 50_000_000,
             always_sample: false,
             statuses: vec![None],
@@ -10067,47 +10409,67 @@ mod tests {
         // 1. Missing root.kf
         std::fs::write(
             bad.join(WARM_ROOT_META_FILE),
-            serde_json::to_vec(&good_meta).unwrap(),
+            WarmRootEnvelope::seal(&good_meta).unwrap(),
         )
         .unwrap();
         assert!(
             load_warm_root(cfg.clone(), &bad, Some(&k_disk), EdgeBuckets::Presence, Vec::new())
                 .is_err()
         );
-        // 2. Corrupted/truncated root.kf
-        std::fs::write(bad.join(WARM_ROOT_KF_FILE), b"not-a-ckf").unwrap();
+        // 2. Tampered meta.json envelope digest (#3001)
+        let mut tampered_env = WarmRootEnvelope::seal(&good_meta).unwrap();
+        let last = tampered_env.len() - 10;
+        tampered_env[last] ^= 0x01;
+        std::fs::write(bad.join(WARM_ROOT_META_FILE), &tampered_env).unwrap();
         assert!(
             load_warm_root(cfg.clone(), &bad, Some(&k_disk), EdgeBuckets::Presence, Vec::new())
                 .is_err()
         );
-        // 3. Wrong version
+        // 3. Corrupted/truncated root.kf
+        std::fs::write(
+            bad.join(WARM_ROOT_META_FILE),
+            WarmRootEnvelope::seal(&good_meta).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(bad.join(WARM_ROOT_KF_FILE), bad_kf_bytes).unwrap();
+        assert!(
+            load_warm_root(cfg.clone(), &bad, Some(&k_disk), EdgeBuckets::Presence, Vec::new())
+                .is_err()
+        );
+        // 4. Keyframe digest mismatch (#3001)
+        std::fs::write(bad.join(WARM_ROOT_KF_FILE), b"other-kf-bytes").unwrap();
+        assert!(
+            load_warm_root(cfg.clone(), &bad, Some(&k_disk), EdgeBuckets::Presence, Vec::new())
+                .is_err()
+        );
+        // 5. Wrong version
         let mut wrong_ver = good_meta.clone();
         wrong_ver.version = 999;
         std::fs::write(
             bad.join(WARM_ROOT_META_FILE),
-            serde_json::to_vec(&wrong_ver).unwrap(),
+            WarmRootEnvelope::seal(&wrong_ver).unwrap(),
         )
         .unwrap();
         assert!(
             load_warm_root(cfg.clone(), &bad, Some(&k_disk), EdgeBuckets::Presence, Vec::new())
                 .is_err()
         );
-        // 4. Key mismatch
+        // 6. Key mismatch (#3000)
         std::fs::write(
             bad.join(WARM_ROOT_META_FILE),
-            serde_json::to_vec(&good_meta).unwrap(),
+            WarmRootEnvelope::seal(&good_meta).unwrap(),
         )
         .unwrap();
         assert!(
             load_warm_root(cfg.clone(), &bad, Some("other-key"), EdgeBuckets::Presence, Vec::new())
                 .is_err()
         );
-        // 5. Node count mismatch
+        // 7. Node count mismatch
         let mut wrong_nodes = good_meta;
         wrong_nodes.statuses = vec![None, None];
         std::fs::write(
             bad.join(WARM_ROOT_META_FILE),
-            serde_json::to_vec(&wrong_nodes).unwrap(),
+            WarmRootEnvelope::seal(&wrong_nodes).unwrap(),
         )
         .unwrap();
         assert!(

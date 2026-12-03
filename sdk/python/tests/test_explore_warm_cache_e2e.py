@@ -65,6 +65,8 @@ class ExploreWarmCacheE2ETest(unittest.TestCase):
                     )
 
                     async with c:
+                        # Genuinely cold baseline (`jobs=1`, `warm_cache=False`):
+                        # no ephemeral sibling snapshot sharing and no cache write.
                         cold = await c.explore(
                             mode="guided",
                             branches=4,
@@ -72,8 +74,9 @@ class ExploreWarmCacheE2ETest(unittest.TestCase):
                             warm_cache=False,
                             sample_ms=50,
                             seed=42,
-                            jobs=2,
+                            jobs=1,
                         )
+                        self.assertFalse(cold.get("warm_cache_hit"))
                         warm_roots_dir = Path(tmp) / "cache" / "warm-roots"
                         self.assertFalse(
                             warm_roots_dir.exists() and any(warm_roots_dir.iterdir()),
@@ -89,6 +92,7 @@ class ExploreWarmCacheE2ETest(unittest.TestCase):
                             seed=42,
                             jobs=2,
                         )
+                        self.assertFalse(populate.get("warm_cache_hit"))
                         self.assertTrue(
                             warm_roots_dir.exists() and any(warm_roots_dir.iterdir()),
                             "warm_cache=True must populate persistent warm-roots cache",
@@ -102,6 +106,31 @@ class ExploreWarmCacheE2ETest(unittest.TestCase):
                             sample_ms=50,
                             seed=42,
                             jobs=2,
+                        )
+                        self.assertTrue(
+                            cached.get("warm_cache_hit"),
+                            f"expected persistent warm-root cache hit, got: {cached}",
+                        )
+
+                    for label, rep in (
+                        ("cold", cold),
+                        ("populate", populate),
+                        ("cached", cached),
+                    ):
+                        self.assertEqual(
+                            rep.get("errors", 0),
+                            0,
+                            f"{label} run reported branch errors: {rep}",
+                        )
+                        self.assertEqual(
+                            rep["failed"],
+                            0,
+                            f"{label} run reported failed branches: {rep}",
+                        )
+                        self.assertEqual(
+                            rep["passed"],
+                            4,
+                            f"{label} run did not pass all 4 branches: {rep}",
                         )
 
                     for key in (

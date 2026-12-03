@@ -79,6 +79,16 @@ impl PageBitmap {
         }
     }
 
+    /// Sets every bit currently set in `other`.
+    pub fn union_with(&mut self, other: &PageBitmap) {
+        if other.words.len() > self.words.len() {
+            self.words.resize(other.words.len(), 0);
+        }
+        for (dst, &src) in self.words.iter_mut().zip(other.words.iter()) {
+            *dst |= src;
+        }
+    }
+
     #[inline]
     pub fn clear(&mut self) {
         self.words.fill(0);
@@ -346,6 +356,10 @@ struct Checkpoint {
     idle: bool,
     net_rx_pending: bool,
     stop: Option<Stop>,
+    /// Pages dirty relative to the keyframe parent active when this checkpoint
+    /// was captured, restored on rewind so rolling back a session's keyframe
+    /// parent across a later snapshot never drops pages from the next delta.
+    keyframe_dirty_pages: PageBitmap,
     pages: KeptPages,
 }
 
@@ -479,7 +493,10 @@ impl Machine {
         // already-captured pages as freshly dirtied.
         let t_dirty = prof.then(std::time::Instant::now);
         let _ = self.dirty_pages()?;
-        let mut written = std::mem::take(&mut self.checkpoints.since);
+        // Stage `written` from `checkpoints.since` without mutating it yet so
+        // any error while reading pages or vCPU state leaves `checkpoints.since`
+        // intact for future checkpoints and rewinds.
+        let mut written = self.checkpoints.since.clone();
         written.extend(self.shared_page());
         if let Some(t) = t_dirty {
             crate::profile_stats::add(
@@ -514,6 +531,7 @@ impl Machine {
         }
         let parent = self.checkpoints.anchor;
         let id = self.checkpoints.tree.add(parent, written);
+        self.checkpoints.since.clear();
         self.checkpoints.taken.insert(
             id,
             Checkpoint {
@@ -527,6 +545,7 @@ impl Machine {
                 idle: self.dev.idle,
                 net_rx_pending: self.dev.net_rx_pending,
                 stop: self.dev.stop,
+                keyframe_dirty_pages: self.dev.keyframe_dirty_pages.clone(),
                 pages,
             },
         );
@@ -785,6 +804,31 @@ impl Machine {
             None
         };
 
+        // Remove any debugger int3s before applying target CPU/device state so
+        // a failed debug ioctl cannot leave target registers paired with old RAM.
+        if !self.int3s.replaced.is_empty() {
+            let int3s: Vec<u64> = self.int3s.replaced.keys().copied().collect();
+            for physical in int3s {
+                self.remove_int3(physical)?;
+            }
+        }
+
+        // Snapshot current CPU/device state before applying target state so a
+        // mid-apply hypervisor error rolls back cleanly without copying RAM
+        // (RAM is not mutated until after `apply_state_with_shared` succeeds).
+        let (old_cpu, old_irqchips, old_devices) = self.state()?;
+        let old_tx_queue = self.dev.tx_queue.clone();
+        let old_tx_pending = self.dev.tx_pending.clone();
+        let old_idle = self.dev.idle;
+        let old_net_rx_pending = self.dev.net_rx_pending;
+        let old_monitor_dirty = self.dev.monitor_dirty_pages.clone();
+        let old_record_buffer = self.dev.record_buffer.clone();
+        let old_event_buffer = self.dev.event_buffer.clone();
+        let old_event_pending = self.dev.event_pending;
+        let old_inspect = self.dev.inspect;
+        let old_input_sent = self.dev.input_sent;
+        let old_timer_armed_at = self.dev.timer_armed_at;
+
         // Apply vCPU, IRQ chip, and device state BEFORE mutating guest RAM so
         // any hypervisor error leaves RAM completely untouched without copying
         // every overwritten page into a throwaway backup buffer.
@@ -793,7 +837,18 @@ impl Machine {
             .taken
             .get(&id)
             .expect("checkpoint is live");
-        let (cpu, irqchips, devices, io, switches, schedule, idle, net_rx_pending, stop) = (
+        let (
+            cpu,
+            irqchips,
+            devices,
+            io,
+            switches,
+            schedule,
+            idle,
+            net_rx_pending,
+            stop,
+            target_keyframe_dirty,
+        ) = (
             checkpoint.cpu.clone(),
             checkpoint.irqchips.clone(),
             checkpoint.devices.clone(),
@@ -803,9 +858,31 @@ impl Machine {
             checkpoint.idle,
             checkpoint.net_rx_pending,
             checkpoint.stop,
+            checkpoint.keyframe_dirty_pages.clone(),
         );
         let t_apply = prof.then(std::time::Instant::now);
-        self.apply_state_with_shared(&cpu, &irqchips, &devices, validated_shared)?;
+        if let Err(apply_err) =
+            self.apply_state_with_shared(&cpu, &irqchips, &devices, validated_shared)
+        {
+            let rb = self.apply_state(&old_cpu, &old_irqchips, &old_devices);
+            self.dev.tx_queue = old_tx_queue;
+            self.dev.tx_pending = old_tx_pending;
+            self.dev.idle = old_idle;
+            self.dev.net_rx_pending = old_net_rx_pending;
+            self.dev.monitor_dirty_pages = old_monitor_dirty;
+            self.dev.record_buffer = old_record_buffer;
+            self.dev.event_buffer = old_event_buffer;
+            self.dev.event_pending = old_event_pending;
+            self.dev.inspect = old_inspect;
+            self.dev.input_sent = old_input_sent;
+            self.dev.timer_armed_at = old_timer_armed_at;
+            return match rb {
+                Ok(()) => Err(apply_err),
+                Err(rb_err) => Err(apply_err.context(format!(
+                    "rewind rollback failed (VM CPU/device state may be inconsistent): {rb_err:#}"
+                ))),
+            };
+        }
         if let Some(t) = t_apply {
             crate::profile_stats::add(
                 &crate::profile_stats::STATS.rewind_apply_state_ns,
@@ -813,13 +890,8 @@ impl Machine {
             );
         }
 
-        if !self.int3s.replaced.is_empty() {
-            let int3s: Vec<u64> = self.int3s.replaced.keys().copied().collect();
-            for physical in int3s {
-                self.remove_int3(physical)?;
-            }
-        }
-
+        // Everything below is infallible: guest RAM, device state, and dirty
+        // tracking commit together without any partial failure path.
         let t_copy = prof.then(std::time::Instant::now);
         for &(page, source) in &planned {
             let at = page as usize * PAGE_SIZE;
@@ -866,6 +938,9 @@ impl Machine {
         self.dev.tx_queue.clear();
         let dax_dirty = std::mem::take(&mut self.dev.monitor_dirty_pages);
         self.dev.keyframe_dirty_pages.extend(dax_dirty);
+        self.dev
+            .keyframe_dirty_pages
+            .union_with(&target_keyframe_dirty);
         self.checkpoints.since.clear();
         self.checkpoints.anchor = Some(id);
         Ok(rewritten)

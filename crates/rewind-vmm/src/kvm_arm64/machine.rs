@@ -529,6 +529,7 @@ impl Machine {
                 keyframe_dirty_pages: checkpoint::PageBitmap::default(),
                 virtio_blk_enabled,
                 clock_is_exits: config.clock == crate::ClockSource::Exits,
+                fast_cluster_exits: config.fast_cluster_exits,
             },
             pmem,
             extras,
@@ -1891,6 +1892,7 @@ mod tests {
             coverage: false,
             virtio_devices: false,
             virtio_devices_v2: false,
+            fast_cluster_exits: false,
         }
     }
 

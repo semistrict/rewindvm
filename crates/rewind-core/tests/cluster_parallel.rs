@@ -2407,11 +2407,13 @@ fn checkpoint_rewind_with_branch_records_and_replays_deterministically() {
     }
 }
 
-/// Regression test for the rewind fast-path: taking an in-RAM checkpoint after
-/// boot must not re-dirty boot pages in `monitor_dirty_pages`, and rewinding
-/// must leave `keyframe_dirty_pages` intact so subsequent delta keyframes still
-/// replay bit-for-bit identically (`CompareMachine::Every`) under
-/// `clock_stride` and buffered `REWIND_EV_SWITCH`.
+/// Regression test for the rewind fast-path (`#2998`, `#3008`):
+/// - Taking an in-RAM checkpoint after boot must not re-dirty boot pages in
+///   `monitor_dirty_pages` (immediate rewind rewrites `<= 16` pages).
+/// - Rewinding to checkpoint C across a later snapshot K2 (which cleared
+///   `keyframe_dirty_pages`) must still restore dirtiness relative to C's
+///   keyframe parent K1, so a delta keyframe K3 taken after rewind preserves
+///   pages modified between K1 and C when restored on a fresh machine.
 #[test]
 fn first_rewind_skips_boot_pages_and_preserves_keyframe_dirty_set() {
     let Some((guest, cpu)) = require_kvm_and_guest() else {
@@ -2419,7 +2421,37 @@ fn first_rewind_skips_boot_pages_and_preserves_keyframe_dirty_set() {
     };
     let tmp = TempHome::new("first-rewind-dirty-split");
 
-    let spec = three_node_tcp_spec(Vec::new(), 1_000);
+    let n0 = node_spec(
+        "n0",
+        "10.0.0.1",
+        "driver",
+        "echo BOOT_READY; read -r _ < /dev/hvc0; echo dirty-page-ok > /tmp/dirty_check; echo DIRTY_WRITTEN; read -r _ < /dev/hvc0; echo DONE",
+        0,
+        0,
+    );
+    let n1 = node_spec("n1", "10.0.0.2", "service", "sleep 5", 0, 0);
+    let spec = ClusterSpecFile {
+        name: "first-rewind-dirty-split".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(10_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![n0, n1],
+    };
     let opts = ClusterRunOptions {
         seed: 91,
         schedule: 0,
@@ -2436,11 +2468,47 @@ fn first_rewind_skips_boot_pages_and_preserves_keyframe_dirty_set() {
         PathBuf::from(".").as_path(),
         &opts,
     )
-    .expect("start 3-node session");
+    .expect("start 2-node session");
+
+    let mut boot_ready = false;
+    for _ in 0..80 {
+        session
+            .advance(Some(50_000_000), None, None)
+            .expect("advance waiting for BOOT_READY");
+        let (lines, _) = session
+            .logs("n0", rewind_core::cluster_session::LogStream::Output, 0)
+            .expect("read n0 logs");
+        if lines.iter().any(|l| l.contains("BOOT_READY")) {
+            boot_ready = true;
+            break;
+        }
+    }
+    assert!(boot_ready, "expected n0 to print BOOT_READY");
+
+    // K1: baseline keyframe captured BEFORE `/tmp/dirty_check` exists.
+    let _ = session
+        .snapshot(Some("k1-before-write".into()))
+        .expect("capture K1 before file write");
 
     session
-        .advance(None, Some(150_000_000), None)
-        .expect("advance past boot to 150ms");
+        .send_input("n0", b"WRITE\n".to_vec())
+        .expect("trigger /tmp/dirty_check write");
+    let mut dirty_written = false;
+    for _ in 0..80 {
+        session
+            .advance(Some(50_000_000), None, None)
+            .expect("advance waiting for DIRTY_WRITTEN");
+        let (lines, _) = session
+            .logs("n0", rewind_core::cluster_session::LogStream::Output, 0)
+            .expect("read n0 logs");
+        if lines.iter().any(|l| l.contains("DIRTY_WRITTEN")) {
+            dirty_written = true;
+            break;
+        }
+    }
+    assert!(dirty_written, "expected n0 to print DIRTY_WRITTEN");
+
+    // Checkpoint C captures state where `/tmp/dirty_check` exists relative to K1.
     let (cp_name, cp_ns, cp_step) = session
         .checkpoint(Some("warm".into()))
         .expect("capture warm checkpoint");
@@ -2457,26 +2525,61 @@ fn first_rewind_skips_boot_pages_and_preserves_keyframe_dirty_set() {
         "immediate rewind after checkpoint rewrote {first_pages} pages (expected <= 16)"
     );
 
-    // Advance, mutate guest RAM, rewind again, then take a delta keyframe and
-    // finish the run; replaying with CompareMachine::Every verifies that
-    // keyframe_dirty_pages stayed complete across checkpoint/rewind.
+    // Advance and capture K2 (clearing `keyframe_dirty_pages`) without modifying
+    // `/tmp/dirty_check`, then rewind back to C (rolling keyframe parent back
+    // to K1) and capture delta keyframe K3.
     session
         .advance(Some(50_000_000), None, None)
         .expect("advance 50ms past checkpoint");
-    let (_ns2, _step2, second_pages) = session
-        .rewind(&cp_name, None)
-        .expect("second rewind after mutation");
-    assert!(
-        second_pages > 0,
-        "rewinding after 50ms of guest execution should restore at least one dirty page"
-    );
     let _ = session
-        .snapshot(Some("after-rewind".into()))
-        .expect("capture delta keyframe after rewind");
+        .snapshot(Some("k2-clears-bitmap".into()))
+        .expect("capture K2 to clear keyframe_dirty_pages");
+    let _ = session
+        .rewind(&cp_name, None)
+        .expect("rewind back to C across K2");
+    let _ = session
+        .snapshot(Some("k3-delta-after-rewind".into()))
+        .expect("capture delta keyframe K3 after rewind");
+    let k3_step = session
+        .status()
+        .expect("query status at K3")
+        .nodes
+        .iter()
+        .find(|n| n.name == "n0")
+        .expect("n0 in status")
+        .step;
+
+    session
+        .send_input("n0", b"GO\n".to_vec())
+        .expect("release n0 exit");
     session
         .advance(None, None, None)
         .expect("run cluster to completion");
     let run = session.finish(None, None).expect("finish session");
+
+    // Restore directly from delta keyframe K3 on a fresh machine and verify the
+    // bytes written between K1 and C survived across K2 + rewind (#2998, #3008).
+    let (mut machine, actual_step) = run
+        .seek_node(&tmp.home, "n0", k3_step)
+        .expect("seek n0 to post-rewind delta keyframe K3");
+    let contents = rewind_core::inspect::cat_on_machine(
+        &mut machine,
+        actual_step,
+        None,
+        "/tmp/dirty_check",
+    )
+    .expect("cat /tmp/dirty_check from restored K3");
+    match contents {
+        rewind_core::inspect::Inspection::Contents(bytes) => {
+            assert_eq!(
+                String::from_utf8_lossy(&bytes).trim(),
+                "dirty-page-ok",
+                "restoring delta K3 after rewinding across K2 must preserve pre-C dirty pages"
+            );
+        }
+        other => panic!("expected /tmp/dirty_check contents from restored K3, got {other:?}"),
+    }
+
     let replayed = run
         .replay(&tmp.home, CompareMachine::Every)
         .expect("replay cluster after checkpoint/rewind");
