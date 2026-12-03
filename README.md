@@ -21,10 +21,6 @@
   <a href="https://nixbot.decio.us/repos/github/fzakaria/rewindvm"><img src="https://nixbot.decio.us/badge/a8904f8f-6ea3-4838-87d7-fab31cba44c9.svg" alt="nixbot" /></a>
 </p>
 
-<p align="center">
-  <img src="site/img/app-failure.png" alt="The Rewind desktop app on a failing Nix build: the timeline of build phases, the build log up to the playhead, the processes alive at that step, the SIGSEGV that ended the test, a card saying where this run parted from a passing run of the same build, and the Runs panel with the build's runs drawn as a tree of forks." />
-</p>
-
 Rewind VM runs a Nix build, a test suite or any Linux command inside a KVM
 virtual machine whose every run is a function of its inputs. The same inputs
 give the same run, at the same steps, every time. A failure you saw once is a
@@ -81,8 +77,7 @@ With Nix, run it straight from the flake, or install it into your profile:
 
 ```console
 $ nix run github:fzakaria/rewindvm -- pmu status
-$ nix run github:fzakaria/rewindvm#app
-$ nix profile install github:fzakaria/rewindvm github:fzakaria/rewindvm#app
+$ nix profile install github:fzakaria/rewindvm
 ```
 
 On NixOS, add the flake as an input and turn on its module:
@@ -93,7 +88,6 @@ inputs.rewind.url = "github:fzakaria/rewindvm";
 # in your configuration, with inputs.rewind.nixosModules.default imported;
 # it also adds rewindvm.cachix.org to Nix's substituters
 programs.rewind.enable = true;
-programs.rewind.app.enable = true;
 # AMD only: make the branch counter exact at every boot
 programs.rewind.amdBranchCounterWorkaround = true;
 ```
@@ -105,8 +99,6 @@ yourself:
 ```console
 # the rewind command, with the VM's kernel
 $ curl -L https://github.com/fzakaria/rewindvm/releases/latest/download/rewind-x86_64-linux.tar.gz | tar xz
-# the desktop app
-$ curl -L https://github.com/fzakaria/rewindvm/releases/latest/download/rewind-app-x86_64-linux.tar.gz | tar xz
 # the kernel's debug symbols for rewind gdb, next to the command (150 MB)
 $ curl -L https://github.com/fzakaria/rewindvm/releases/latest/download/rewind-debug-x86_64-linux.tar.gz | tar xz
 ```
@@ -223,63 +215,7 @@ $ rewind import https://github.com/fzakaria/rewindvm/releases/download/case-stud
 
 A program can say what a correct run is from the inside with the
 [Rewind SDK](sdk/README.md), a file or two for C, Rust, Go, Python, Java or
-shell: `rewind check` judges every run by its assertions, and the app marks
-where one broke.
-
-## The desktop app
-
-The app scrubs a recorded run. Drag the playhead along the timeline and the
-build log, process tree and files follow it, or jump to the failure or to
-where the run parts from a passing one.
-
-- Click a file to read it as it was at the playhead, syntax colored, or as a
-  colored hex dump.
-- Show source (`s`) opens the line of the program's own code the thread was
-  on, with the stack frames that led there; click a frame to see its line.
-  Debug info and sources come from the program itself, or from
-  nixseparatedebuginfod2 for Nix packages.
-- Search (`Ctrl+F` or `/`) finds text in the build log, the console, file
-  paths and events, and takes the playhead to each match.
-- Bookmarks (`b`) mark a step with a note, kept with the run and in its
-  `.rwd` exports.
-- Two runs that differ only in their schedules show the step where the
-  schedules part, as a dashed blue mark, and the card says what only one of
-  them got there, such as a reschedule.
-- The Compare tab sets the two runs' events side by side from just before
-  they part, in full, with what differs marked; `x` swaps to the compared
-  run at the matching step.
-- Show threads (`t`) draws a lane per thread over a window of steps, a bar
-  where the thread held the CPU, this run above the compared run.
-- Previous and Next can stop at one thread, process, file or kind of event,
-  at every context switch, or at the switches that give the thread on the
-  CPU at the playhead the CPU and take it away; the menu counts each.
-- A band under the timeline is darker where the guest switched tasks more
-  often, so contention shows at a glance.
-- Open shell and Attach gdb work inside the VM at the playhead.
-- Fork from here branches the run under another schedule. Its menu turns it
-  into Check from here, which tries 8 to 64 schedules from the playhead and
-  counts how they ended, a cell per schedule.
-- The Runs panel draws a build's runs as a tree of schedules and forks.
-
-<p align="center">
-  <img src="docs/img/app-file-viewer.png" width="70%" alt="The Rewind desktop app with a file open at the playhead: /build/env-vars as of step 4,583, next to the build log and the process tree." />
-</p>
-
-<p align="center">
-  <img src="docs/img/app-shell.png" width="70%" alt="The Rewind desktop app at the step a test segfaulted, with a terminal pane below the scrubber running a shell inside the VM: ls, type gcc and head work in /build/mylib." />
-</p>
-
-<p align="center">
-  <img src="docs/img/app-runs.png" width="300" alt="The Runs panel: the mylib build's 170 runs as a tree under the passing schedule 0 run, with twelve forks of it at step 2,713, one crashed fork with forks of its own at steps 4,400 and 4,520 and a fork of a fork at 4,500, one row folding the 53 schedules from boot that passed like the schedule 0 run, then schedule 4, which failed, with a row folding the 88 windows rewind check narrowed it to and the narrowest window that still fails." />
-</p>
-
-```console
-$ nix run github:fzakaria/rewindvm#app -- ~/.local/share/rewind/runs/<run>
-```
-
-It opens `.rwd` exports too, from a file or an https URL, and comes with an
-example run and a short tour. See [pricing](https://rewindvm.dev/#pricing) for
-licenses.
+shell: `rewind check` judges every run by its assertions.
 
 ## Case studies
 
@@ -339,7 +275,6 @@ $ nix run .#serve              # the website on a local port
 - `crates/rewind-store/`: the content-addressed page store.
 - `crates/rewind-core/`: input images, Nix derivations, runs, seeking.
 - `crates/rewind/`: the `rewind` command.
-- `crates/rewind-app/`: the desktop app, a workspace of its own.
 - `examples/mylib/`: the flaky thread pool the tutorials use.
 - `nix/`: one file per derivation; `flake.nix` only wires them together.
 - `site/`: rewindvm.dev.
@@ -348,20 +283,12 @@ $ nix run .#serve              # the website on a local port
   the site's pages from `docs/`, the benchmark, the version setter and the
   local site server.
 
-Pushing a `v*` tag that matches `VERSION` publishes a release with three
-tarballs, one each for the command, the kernel's debug info and the desktop
-app.
+Pushing a `v*` tag that matches `VERSION` publishes a release with two
+tarballs, one for the command and one for the kernel's debug info.
 
 ## License
 
-| Path                                       | License                                                                                            |
-| ------------------------------------------ | -------------------------------------------------------------------------------------------------- |
-| `crates/rewind-app/`                       | Proprietary to Lunch Time Surf LLC, source available, see [its LICENSE](crates/rewind-app/LICENSE) |
-| `crates/rewind-app/vendor/gpui-pre-linux/` | Apache-2.0, a patched copy of Zed's GPUI, see its LICENSE-APACHE                                   |
-| `crates/rewind-app/vendor/text-input/`     | Apache-2.0, a text field adapted from GPUI's input example, see its LICENSE-APACHE                 |
-| `crates/rewind-app/vendor/syntaxes/`       | Grammars for syntax highlighting, under MIT, the Unlicense and Sublime HQ's terms, see its README  |
-| `guest/linux/`                             | GPL-2.0-only, as Linux is, see [guest/linux/LICENSE](guest/linux/LICENSE)                          |
-| everything else                            | MIT, see [LICENSE](LICENSE)                                                                        |
-
-The engine and the command are open source. The desktop app's source is here
-to read, but copying, modifying or redistributing it needs permission.
+| Path            | License                                                                   |
+| --------------- | ------------------------------------------------------------------------- |
+| `guest/linux/`  | GPL-2.0-only, as Linux is, see [guest/linux/LICENSE](guest/linux/LICENSE) |
+| everything else | MIT, see [LICENSE](LICENSE)                                               |

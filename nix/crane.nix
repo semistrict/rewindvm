@@ -6,10 +6,9 @@
 # its target directory. A change to our sources then compiles our crates
 # and nothing else, and CI's cache serves the dependencies.
 #
-# Each workspace's sources, and the arguments its dependency build and its
+# The workspace's sources, and the arguments its dependency build and its
 # package build must agree on, are here, so the files that build the
-# packages (nix/rewind.nix, nix/release.nix, nix/app.nix,
-# nix/app-portable.nix and nix/license.nix) cannot drift apart. The
+# packages (nix/rewind.nix and nix/release.nix) cannot drift apart. The
 # guest's init stays on buildRustPackage; nix/guest.nix says why.
 { pkgs, crane }:
 let
@@ -44,9 +43,8 @@ rec {
     CARGO_BUILD_WARNINGS = "deny";
   };
 
-  # The engine's workspace without the desktop app, which is a workspace
-  # of its own, and without build directories. Only the rewind command is
-  # built; it depends on every crate in the workspace.
+  # The engine's workspace without build directories. Only the rewind command
+  # is built; it depends on every crate in the workspace.
   engine = skipCheck // {
     inherit version;
     strictDeps = true;
@@ -56,99 +54,9 @@ rec {
         ../Cargo.toml
         ../Cargo.lock
         ../clippy.toml
-        (fs.difference ../crates (
-          fs.unions [
-            ../crates/rewind-app
-            (fs.maybeMissing ../crates/rewind-init/target)
-          ]
-        ))
+        (fs.difference ../crates (fs.maybeMissing ../crates/rewind-init/target))
       ];
     };
     cargoBuildExtraArgs = "-p rewind";
   };
-
-  # The app is a Cargo workspace of its own with its own Cargo.lock, so the
-  # source is only that crate, the rewind-trace crate it reads traces with,
-  # the rewind-init crate whose marks traces hold, and the root Cargo.toml
-  # that rewind-trace inherits its version, edition and license from. A
-  # change to the rest of the engine does not rebuild the app.
-  app = skipCheck // {
-    inherit version;
-    strictDeps = true;
-    src = fs.toSource {
-      root = ../.;
-      fileset =
-        fs.difference
-          (fs.unions [
-            ../Cargo.toml
-            ../crates/rewind-app
-            ../crates/rewind-trace
-            ../crates/rewind-init
-          ])
-          (
-            fs.unions [
-              (fs.maybeMissing ../crates/rewind-app/target)
-              (fs.maybeMissing ../crates/rewind-init/target)
-            ]
-          );
-    };
-    cargoLock = ../crates/rewind-app/Cargo.lock;
-    cargoToml = ../crates/rewind-app/Cargo.toml;
-
-    # The workspace is crates/rewind-app, not the source's root. postUnpack
-    # runs before the unpack phase enters the source, so it enters the
-    # workspace itself and leaves sourceRoot pointing there.
-    postUnpack = ''
-      cd $sourceRoot/crates/rewind-app
-      sourceRoot="."
-    '';
-
-    # crane's dependency source keeps only the Cargo.lock it is given, at
-    # its root, and empties every crate it finds, the vendored ones under
-    # crates/rewind-app/vendor among them. The lock goes where cargo looks
-    # for it, and the vendored crates keep their real sources: they are
-    # dependencies too, and an emptied gpui-pre-linux would rebuild it and
-    # gpui-pre-platform with every change to the app.
-    extraDummyScript = ''
-      cp ${../crates/rewind-app/Cargo.lock} $out/crates/rewind-app/Cargo.lock
-      rm -rf $out/crates/rewind-app/vendor
-      cp -r ${
-        fs.toSource {
-          root = ../crates/rewind-app/vendor;
-          fileset = ../crates/rewind-app/vendor;
-        }
-      } $out/crates/rewind-app/vendor
-      chmod -R u+w $out/crates/rewind-app/vendor
-    '';
-
-    nativeBuildInputs = [ pkgs.pkg-config ];
-
-    # Linked: fontconfig and freetype for text, xkbcommon for the keyboard,
-    # xcb for X11 windows.
-    buildInputs = [
-      pkgs.fontconfig
-      pkgs.freetype
-      pkgs.libxkbcommon
-      pkgs.libxcb
-      pkgs.wayland
-    ];
-  };
-
-  # The desktop app built for the browser, the site's viewer: the app's
-  # workspace and source, its rewind-web binary built for wasm32 with the
-  # size profile. nixpkgs' rustc carries the wasm32 standard library and
-  # links wasm with lld. The desktop app's libraries are left out: nothing
-  # built for wasm32 links them.
-  web =
-    removeAttrs app [
-      "nativeBuildInputs"
-      "buildInputs"
-    ]
-    // {
-      CARGO_BUILD_TARGET = "wasm32-unknown-unknown";
-      CARGO_PROFILE = "web";
-      cargoExtraArgs = "--locked --bin rewind-web";
-      doCheck = false;
-      nativeBuildInputs = [ pkgs.lld ];
-    };
 }

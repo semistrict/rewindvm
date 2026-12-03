@@ -2,10 +2,8 @@
 # cache Rewind's builds are in, on AMD Zen can set the branch counter
 # workaround at every boot so runs use counter time (docs/pmu.md), and can
 # tell Nix the machine builds derivations that run Rewind on its CPU
-# vendor;
-# `programs.rewind.app` installs the desktop app. The flake passes its own
-# packages as the defaults.
-{ rewind, app }:
+# vendor. The flake passes its own package as the default.
+{ rewind }:
 {
   config,
   lib,
@@ -77,16 +75,6 @@ in
         AMD Zen, counter time needs `amdBranchCounterWorkaround` as well.
       '';
     };
-
-    app = {
-      enable = lib.mkEnableOption "the Rewind VM desktop app, the scrubber over recorded runs";
-
-      package = lib.mkOption {
-        type = lib.types.package;
-        default = app;
-        description = "The desktop app package to install.";
-      };
-    };
   };
 
   config = lib.mkMerge [
@@ -103,10 +91,6 @@ in
     # ...) where system-features would replace it.
     (lib.mkIf (cfg.enable && cfg.systemFeature != null) {
       nix.settings.extra-system-features = [ (feature cfg.systemFeature) ];
-    })
-
-    (lib.mkIf cfg.app.enable {
-      environment.systemPackages = [ cfg.app.package ];
     })
 
     # A oneshot at boot, since the MSR bit resets with the CPU. It runs once

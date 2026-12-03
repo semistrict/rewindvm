@@ -11,10 +11,8 @@ args:
 let
   pushed = with packages; [
     rewind
-    app
     release
     release-debug
-    app-release
     site
     debuginfod
     kernel
@@ -22,7 +20,6 @@ let
   ];
   pinned = [
     "rewind"
-    "app"
     "kernel"
     "kernel-debug"
   ];

@@ -16,8 +16,8 @@
   };
 
   # CI pushes every build to this cache, so `nix run github:fzakaria/rewindvm`
-  # downloads the guest kernel and the app instead of compiling them. Nix
-  # asks before using a flake's substituter unless the user is trusted.
+  # downloads the guest kernel instead of compiling it. Nix asks before using
+  # a flake's substituter unless the user is trusted.
   nixConfig = {
     extra-substituters = [ "https://rewindvm.cachix.org" ];
     extra-trusted-public-keys = [
@@ -57,14 +57,6 @@
         else
           null;
 
-      # The day the commit was made, YYYY-MM-DD in UTC: the desktop app's
-      # release date, which a license's Updates-Until is held against.
-      releaseDate =
-        let
-          d = self.lastModifiedDate;
-        in
-        "${builtins.substring 0 4 d}-${builtins.substring 4 2 d}-${builtins.substring 6 2 d}";
-
       # Everything a system's outputs share, built once per system.
       per =
         system:
@@ -97,20 +89,6 @@
               commit
               ;
           };
-          app =
-            if isLinux then
-              import ./nix/app.nix {
-                inherit
-                  pkgs
-                  rust
-                  rewind
-                  releaseDate
-                  ;
-              }
-            else
-              null;
-          # The desktop app built for the browser, the site's viewer.
-          web = import ./nix/web.nix { inherit pkgs rust releaseDate; };
         in
         {
           inherit
@@ -123,8 +101,6 @@
             nixseparatedebuginfod2
             gdb
             rewind
-            app
-            web
             ;
           release =
             if isLinux then
@@ -141,28 +117,11 @@
             else
               null;
           releaseDebug = if isLinux then import ./nix/release-debug.nix { inherit pkgs kernel; } else null;
-          appRelease =
-            if isX86Linux then
-              import ./nix/app-release.nix { inherit pkgs rust releaseDate; }
-            else
-              null;
-          site = import ./nix/site.nix { inherit pkgs web; };
+          site = import ./nix/site.nix { inherit pkgs; };
           examples = import ./nix/examples.nix { inherit pkgs; };
           quorum = import ./nix/quorum.nix { inherit pkgs; };
           cassandra6 = import ./nix/cassandra6.nix { inherit pkgs; };
           benchInputs = if isLinux then import ./nix/bench { inherit pkgs; } else null;
-          license =
-            if isLinux then
-              import ./nix/license.nix {
-                inherit
-                  pkgs
-                  rust
-                  app
-                  releaseDate
-                  ;
-              }
-            else
-              null;
         };
     in
     {
@@ -188,10 +147,6 @@
 
           # the marketing site the pages workflow deploys (nix/site.nix)
           site = p.site;
-
-          # the desktop app built for the browser, which the site serves
-          # as its viewer (nix/web.nix)
-          web = p.web;
 
           # the tutorials' flaky thread pool (nix/examples.nix)
           mylib = p.examples.mylib;
@@ -250,13 +205,6 @@
           # the debuginfod server `rewind gdb` starts
           debuginfod = p.nixseparatedebuginfod2;
 
-          # the desktop app, the scrubber over recorded runs (nix/app.nix)
-          app = p.app;
-
-          # the license issuer, kept out of the app's package
-          # (nix/license.nix)
-          license = p.license;
-
           # the programs and data tools/bench.py measures every build
           # against (nix/bench)
           bench-inputs = p.benchInputs;
@@ -266,11 +214,6 @@
           # tools/explore_bench.py (nix/quorum.nix)
           quorum = p.quorum.quorum;
           quorum-plain = p.quorum.quorum-plain;
-        }
-        // nixpkgs.lib.optionalAttrs p.isX86Linux {
-          # the desktop app's release asset: a build for any distribution,
-          # with a launcher (nix/app-release.nix)
-          app-release = p.appRelease;
         }
       );
 
@@ -292,19 +235,6 @@
           };
         }
         // nixpkgs.lib.optionalAttrs p.isLinux {
-          # `nix run .#license -- keygen | issue ...`: the license issuer
-          # (nix/license.nix, crates/rewind-app/LICENSING.md)
-          license = {
-            type = "app";
-            program = "${p.license}/bin/rewind-license";
-          };
-
-          # `nix run .#app -- <run>`: the desktop app
-          app = {
-            type = "app";
-            program = "${p.app}/bin/rewind-app";
-          };
-
           # `nix run .#bench -- ...`: tools/bench.py with its tools on
           # PATH and the inputs built (nix/bench/app.nix)
           bench = {
@@ -328,15 +258,11 @@
           import ./nix/checks.nix {
             inherit (p)
               pkgs
-              rust
               rewind
-              app
               kernel
               guest
               gdb
-              site
               ;
-            inherit releaseDate;
             module = self.nixosModules.default;
             rewindLib = self.lib.${system};
           }
@@ -371,7 +297,6 @@
             guest
             nixseparatedebuginfod2
             gdb
-            app
             ;
         }
       );
@@ -388,10 +313,9 @@
         import ./nix/lib.nix { inherit (p) pkgs rewind; }
       );
 
-      # `programs.rewind` and `programs.rewind.app` for NixOS (nix/module.nix)
+      # `programs.rewind` for NixOS (nix/module.nix)
       nixosModules.default = import ./nix/module.nix {
         rewind = self.packages.x86_64-linux.default;
-        app = self.packages.x86_64-linux.app;
       };
 
       formatter = forAllSystems (

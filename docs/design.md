@@ -23,7 +23,6 @@ Linux 7.1.
 | Page store         | `crates/rewind-store`            | Content-addressed, compressed 4 KiB pages shared by every keyframe                                |
 | Engine             | `crates/rewind-core`             | Input images, Nix derivations as jobs, runs on disk, keyframes, seeking                           |
 | Command            | `crates/rewind`                  | `rewind run`, `nix`, `check`, `fork`, `prune`, `replay`, `cat`, `shell`, `gdb`, `export` and more |
-| App                | `crates/rewind-app`              | The GPUI scrubber (proprietary; see Product)                                                      |
 
 ## Determinism
 
@@ -2032,26 +2031,8 @@ exits the guest made, and stock KVM does the rest. The same idea underlies
 the cooperative deterministic hypervisor described at
 [redvice.org](https://redvice.org/2026/deterministic-hypervisor/).
 
-## Product
+## License
 
-The engine is open source under the MIT license: the kernel patch, the init,
-the monitor, the trace and store crates, the engine and the command. The
-kernel patch is GPL-2.0, as Linux is.
-
-The desktop app is proprietary to Lunch Time Surf LLC and sold like Sublime
-Text:
-
-- Evaluation has no time limit and never loses features.
-- The first 8 days of an evaluation show only "Evaluating · Buy" in the
-  header. After that, the first fork that differs from its parent, closed
-  shell or gdb pane, jump to the divergence or finished export of a day
-  shows a reminder that closes itself after 20 seconds; from day 30 it
-  mentions the commercial license.
-- A personal license is $49, and a commercial license $99 per seat; both
-  include three years of updates. A version released after a license's
-  updates end runs as an evaluation.
-
-A license key is a signed text block. The app checks it offline against an
-Ed25519 public key built into it, and nothing is sent anywhere.
-`crates/rewind-app/LICENSING.md` covers the key format, keeping the signing
-key offline, and issuing keys.
+The engine is open source under the MIT license: the init, the monitor, the
+trace and store crates, the engine and the command. The guest kernel patch and
+configuration under `guest/linux/` are GPL-2.0-only, as Linux is.
