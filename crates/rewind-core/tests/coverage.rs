@@ -1728,6 +1728,15 @@ fn syscall_coverage_records_l1_outcomes_l2_args_and_is_deterministic() {
         "missing openat bitmask flag entries in {labels:?}"
     );
     assert!(
+        !labels.iter().any(|l| {
+            l.strip_prefix("openat(bit1=")
+                .and_then(|rest| rest.split(')').next())
+                .and_then(|bit| bit.parse::<u32>().ok())
+                .is_some_and(|bit| bit >= 32)
+        }),
+        "ignored upper 32-bit openat flag bits must not create targets: {labels:?}"
+    );
+    assert!(
         labels.iter().any(|l| l.starts_with("mmap(bit1=") && l.ends_with(":ok")),
         "missing mmap bitmask flag entries in {labels:?}"
     );

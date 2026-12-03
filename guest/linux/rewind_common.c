@@ -992,10 +992,10 @@ static const struct rewind_sc_rule rewind_sc_rules[] = {
 	{ __NR_fallocate, { SC_BITS(1, 0xffffffffULL), SC_NONE } },
 #endif
 #ifdef __NR_open
-	{ __NR_open, { SC_ENUM(1, O_ACCMODE), SC_BITS(1, ~(u64)O_ACCMODE) } },
+	{ __NR_open, { SC_ENUM(1, O_ACCMODE), SC_BITS(1, 0xffffffffULL & ~(u64)O_ACCMODE) } },
 #endif
 #ifdef __NR_openat
-	{ __NR_openat, { SC_ENUM(2, O_ACCMODE), SC_BITS(2, ~(u64)O_ACCMODE) } },
+	{ __NR_openat, { SC_ENUM(2, O_ACCMODE), SC_BITS(2, 0xffffffffULL & ~(u64)O_ACCMODE) } },
 #endif
 #ifdef __NR_openat2
 	{ __NR_openat2, { SC_USER_OPEN(2), SC_NONE } },
@@ -1016,7 +1016,7 @@ static const struct rewind_sc_rule rewind_sc_rules[] = {
 	{ __NR_userfaultfd, { SC_BITS(0, 0xffffffffULL), SC_NONE } },
 #endif
 #ifdef __NR_clone
-	{ __NR_clone, { SC_BITS(0, ~(u64)CSIGNAL), SC_NONE } },
+	{ __NR_clone, { SC_BITS(0, 0xffffffffULL & ~(u64)CSIGNAL), SC_NONE } },
 #endif
 #ifdef __NR_clone3
 	{ __NR_clone3, { SC_USER_BITS(0, ~0ULL), SC_NONE } },

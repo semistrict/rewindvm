@@ -54,8 +54,9 @@ static int run_syscalls(void)
 	if (write(fd, "hello", 5) != 5)
 		return 2;
 
-	/* -ENOENT on missing path */
-	(void)syscall(SYS_openat, AT_FDCWD, "/tmp/sc_missing_file", O_RDONLY, 0);
+	/* -ENOENT on missing path (also verify ignored upper 32-bit flag bits are masked off) */
+	(void)syscall(SYS_openat, AT_FDCWD, "/tmp/sc_missing_file",
+		      (unsigned long)O_RDONLY | (1UL << 40), 0);
 	/* -EEXIST on O_CREAT | O_EXCL */
 	(void)syscall(SYS_openat, AT_FDCWD, "/tmp/sc_test_a",
 		      O_WRONLY | O_CREAT | O_EXCL, 0644);

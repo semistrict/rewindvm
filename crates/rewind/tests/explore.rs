@@ -341,4 +341,76 @@ fn explore_guided_grows_corpus_from_uninstrumented_syscall_coverage() {
         "both nodes must contribute distinct node-scoped syscall coverage: {:?}",
         report.corpus
     );
+
+    // Cold-root (`--warm-ms 0`) determinism: the root checkpoint precedes
+    // guest PORT_SETUP, yet successive branches on the same worker must keep
+    // periodic sampling enabled and produce identical deterministic lineages.
+    let run_cold = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_rewind"))
+            .env("REWIND_HOME", &home_path)
+            .args([
+                "cluster",
+                "explore",
+                "--mode",
+                "guided",
+                "--warm-ms",
+                "0",
+                "--sample-ms",
+                "20",
+                "--branches",
+                "6",
+                "--jobs",
+                "1",
+                "--seed",
+                "7",
+                "--json",
+            ])
+            .arg(&spec_path)
+            .output()
+            .expect("running cold-root rewind cluster explore");
+        assert!(
+            out.status.success(),
+            "cold-root explore exited {}: stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<ExploreReport>(&out.stdout).expect("parse cold-root ExploreReport")
+    };
+    let cold_a = run_cold();
+    let cold_b = run_cold();
+    assert!(
+        cold_a.syscall_features > 0 && cold_a.corpus_size >= 2,
+        "cold-root explore should discover syscall coverage and grow corpus: {cold_a:?}"
+    );
+    let cold_corpus_sig = |r: &ExploreReport| {
+        r.corpus
+            .iter()
+            .map(|e| {
+                (
+                    e.id,
+                    e.parent,
+                    e.branch,
+                    e.new_features,
+                    e.new_syscalls.clone(),
+                    e.lineage
+                        .iter()
+                        .map(|s| (s.from_ns, s.seed, s.schedule))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        cold_corpus_sig(&cold_a),
+        cold_corpus_sig(&cold_b),
+        "cold-root exploration must be deterministic across runs"
+    );
+    assert!(
+        cold_a.corpus.iter().any(|e| {
+            e.lineage.len() >= 2
+                && e.lineage.last().is_some_and(|s| s.from_ns > 0)
+        }),
+        "cold-root guided forks should branch at sampled non-zero timestamps: {:?}",
+        cold_a.corpus
+    );
 }
