@@ -1514,7 +1514,14 @@ impl Store {
                     .decompressor
                     .insert(zstd::bulk::Decompressor::new()?),
             };
-            Ok(decompressor.decompress_to_buffer(&reading.compressed, out)?)
+            decompressor
+                .decompress_to_buffer(&reading.compressed, out)
+                .with_context(|| {
+                    format!(
+                        "page {} in the store is damaged: compressed frame could not be decoded",
+                        hex(hash)
+                    )
+                })
         })?;
         if n != out.len() {
             bail!("page {} is {n} bytes, expected {}", hex(hash), out.len());
@@ -3234,6 +3241,26 @@ mod tests {
         assert!(err.to_string().contains("damaged"), "{err}");
         store.get(&b, &mut out).unwrap();
         assert_eq!(out, page(2));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_page_with_damaged_compressed_frame_reports_store_damage() {
+        let dir = tmp("damaged-zstd-frame");
+        let h = {
+            let mut store = Store::open(&dir).unwrap();
+            put_pages(&mut store, 7, 1)[0]
+        };
+        let pack = Store::pack_path(&dir, 0);
+        let mut bytes = fs::read(&pack).unwrap();
+        bytes[0] ^= 0xff;
+        fs::write(&pack, &bytes).unwrap();
+
+        let store = Store::open(&dir).unwrap();
+        let mut out = vec![0u8; PAGE];
+        let err = store.get(&h, &mut out).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("in the store is damaged"), "{msg}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
