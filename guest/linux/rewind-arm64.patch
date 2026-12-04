@@ -1,7 +1,7 @@
 diff -ruN a/arch/arm64/Kconfig b/arch/arm64/Kconfig
 --- a/arch/arm64/Kconfig	2026-09-25 14:37:14.000000000 +0000
 +++ b/arch/arm64/Kconfig	2026-12-01 23:57:02.742497769 +0000
-@@ -2539,6 +2539,14 @@
+@@ -2539,6 +2539,15 @@
  
  source "drivers/acpi/Kconfig"
  
@@ -10,6 +10,7 @@ diff -ruN a/arch/arm64/Kconfig b/arch/arm64/Kconfig
 +	depends on ARM64
 +	select TRACEPOINTS
 +	select EVENT_TRACING
++	select UPROBES if ARCH_SUPPORTS_UPROBES
 +	help
 +	  Rewind VM deterministic ARM64 guest platform.
 +

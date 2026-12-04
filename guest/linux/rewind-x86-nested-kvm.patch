@@ -1,0 +1,580 @@
+diff -ruN a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
+--- a/arch/x86/kvm/cpuid.c	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/x86/kvm/cpuid.c	2026-12-03 10:12:00.000000000 +0000
+@@ -22,6 +22,9 @@
+ #include <asm/fpu/xstate.h>
+ #include <asm/sgx.h>
+ #include <asm/cpuid/api.h>
++#ifdef CONFIG_REWIND_GUEST
++#include <asm/hypervisor.h>
++#endif
+ #include "cpuid.h"
+ #include "lapic.h"
+ #include "mmu.h"
+@@ -1297,6 +1300,26 @@
+ 		kvm_cpu_cap_clear(X86_FEATURE_RDTSCP);
+ 		kvm_cpu_cap_clear(X86_FEATURE_RDPID);
+ 	}
++
++#ifdef CONFIG_REWIND_GUEST
++	/*
++	 * L0 hides TSC from L1 so L1's own clocksource stays deterministic, while
++	 * L1 KVM intercepts L2 RDTSC/RDTSCP and emulates a deterministic 1 GHz
++	 * TSC backed by Rewind's virtual clock. Advertise emulated TSC and
++	 * TSC-deadline timers to L2 VMMs, and hide non-deterministic or nested
++	 * hardware features (RDRAND, RDSEED, PMU, VMX, SVM).
++	 */
++	if (rewind_running) {
++		kvm_cpu_cap_set(X86_FEATURE_TSC);
++		kvm_cpu_cap_set(X86_FEATURE_TSC_DEADLINE_TIMER);
++		kvm_cpu_cap_set(X86_FEATURE_CONSTANT_TSC);
++		kvm_cpu_cap_clear(X86_FEATURE_RDRAND);
++		kvm_cpu_cap_clear(X86_FEATURE_RDSEED);
++		kvm_cpu_cap_clear(X86_FEATURE_VMX);
++		kvm_cpu_cap_clear(X86_FEATURE_SVM);
++		kvm_cpu_cap_clear(X86_FEATURE_PERFMON_V2);
++	}
++#endif
+ }
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_initialize_cpu_caps);
+ 
+diff -ruN a/arch/x86/kvm/lapic.c b/arch/x86/kvm/lapic.c
+--- a/arch/x86/kvm/lapic.c	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/x86/kvm/lapic.c	2026-12-03 10:12:00.000000000 +0000
+@@ -193,6 +193,10 @@
+ 
+ static bool kvm_can_use_hv_timer(struct kvm_vcpu *vcpu)
+ {
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running)
++		return false;
++#endif
+ 	return kvm_x86_ops.set_hv_timer
+ 	       && !(kvm_mwait_in_guest(vcpu->kvm) ||
+ 		    kvm_can_post_timer_interrupt(vcpu));
+@@ -2002,7 +2006,7 @@
+ 
+ 	tsc_deadline = apic->lapic_timer.expired_tscdeadline;
+ 	apic->lapic_timer.expired_tscdeadline = 0;
+-	guest_tsc = kvm_read_l1_tsc(vcpu, rdtsc());
++	guest_tsc = kvm_read_l1_tsc(vcpu, kvm_host_tsc());
+ 	trace_kvm_wait_lapic_expire(vcpu->vcpu_id, guest_tsc - tsc_deadline);
+ 
+ 	adjust_lapic_timer_advance(vcpu, guest_tsc - tsc_deadline);
+@@ -2012,7 +2016,7 @@
+ 	 * of the above adjustment to avoid waiting longer than is necessary.
+ 	 */
+ 	if (guest_tsc < tsc_deadline)
+-		guest_tsc = kvm_read_l1_tsc(vcpu, rdtsc());
++		guest_tsc = kvm_read_l1_tsc(vcpu, kvm_host_tsc());
+ 
+ 	if (guest_tsc < tsc_deadline)
+ 		__wait_lapic_expire(vcpu, tsc_deadline - guest_tsc);
+@@ -2096,7 +2100,7 @@
+ 	local_irq_save(flags);
+ 
+ 	now = ktime_get();
+-	guest_tsc = kvm_read_l1_tsc(vcpu, rdtsc());
++	guest_tsc = kvm_read_l1_tsc(vcpu, kvm_host_tsc());
+ 
+ 	ns = (tscdeadline - guest_tsc) * 1000000ULL;
+ 	do_div(ns, this_tsc_khz);
+@@ -2144,9 +2148,9 @@
+ static bool set_target_expiration(struct kvm_lapic *apic, u32 count_reg)
+ {
+ 	ktime_t now;
+-	u64 tscl = rdtsc();
++	u64 tscl = kvm_host_tsc();
+ 	s64 deadline;
+ 
+ 	now = ktime_get();
+ 	apic->lapic_timer.period =
+ 			tmict_to_ns(apic, kvm_lapic_get_reg(apic, APIC_TMICT));
+@@ -2196,7 +2200,7 @@
+ {
+ 	struct kvm_timer *ktimer = &apic->lapic_timer;
+ 	ktime_t now = ktime_get();
+-	u64 tscl = rdtsc();
++	u64 tscl = kvm_host_tsc();
+ 	ktime_t delta;
+ 
+ 	/*
+@@ -3129,8 +3133,13 @@
+ 
+ 	hrtimer_setup(&apic->lapic_timer.timer, apic_timer_fn, CLOCK_MONOTONIC,
+ 		      HRTIMER_MODE_ABS_HARD);
+-	if (lapic_timer_advance)
++#ifdef CONFIG_REWIND_GUEST
++	if (lapic_timer_advance && !rewind_running)
++		apic->lapic_timer.timer_advance_ns = LAPIC_TIMER_ADVANCE_NS_INIT;
++#else
++	if (lapic_timer_advance)
+ 		apic->lapic_timer.timer_advance_ns = LAPIC_TIMER_ADVANCE_NS_INIT;
++#endif
+ 
+ 	/*
+ 	 * Stuff the APIC ENABLE bit in lieu of temporarily incrementing
+diff -ruN a/arch/x86/kvm/pmu.c b/arch/x86/kvm/pmu.c
+--- a/arch/x86/kvm/pmu.c	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/x86/kvm/pmu.c	2026-12-03 10:12:00.000000000 +0000
+@@ -129,8 +129,12 @@
+ 	 * configuration by userspace, and KVM's APIs for reporting supported
+ 	 * vPMU features do not account for hybrid PMUs.  Disable vPMU support
+ 	 * for hybrid PMUs until KVM gains a way to let userspace opt-in.
+ 	 */
+-	if (cpu_feature_enabled(X86_FEATURE_HYBRID_CPU)) {
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running || cpu_feature_enabled(X86_FEATURE_HYBRID_CPU)) {
++#else
++	if (cpu_feature_enabled(X86_FEATURE_HYBRID_CPU)) {
++#endif
+ 		enable_pmu = false;
+ 		memset(&kvm_host_pmu, 0, sizeof(kvm_host_pmu));
+ 	} else {
+diff -ruN a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
+--- a/arch/x86/kvm/svm/svm.c	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/x86/kvm/svm/svm.c	2026-12-03 10:12:00.000000000 +0000
+@@ -1059,11 +1059,26 @@
+ 	}
+ 
+ 	if (kvm_cpu_cap_has(X86_FEATURE_RDTSCP)) {
+-		if (guest_cpu_cap_has(vcpu, X86_FEATURE_RDTSCP))
++#ifdef CONFIG_REWIND_GUEST
++		if (rewind_running)
++			svm_set_intercept(svm, INTERCEPT_RDTSCP);
++		else if (guest_cpu_cap_has(vcpu, X86_FEATURE_RDTSCP))
++			svm_clr_intercept(svm, INTERCEPT_RDTSCP);
++		else
++			svm_set_intercept(svm, INTERCEPT_RDTSCP);
++#else
++		if (guest_cpu_cap_has(vcpu, X86_FEATURE_RDTSCP))
+ 			svm_clr_intercept(svm, INTERCEPT_RDTSCP);
+ 		else
+ 			svm_set_intercept(svm, INTERCEPT_RDTSCP);
++#endif
+ 	}
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running) {
++		svm_set_intercept(svm, INTERCEPT_RDTSC);
++		svm_set_intercept(svm, INTERCEPT_RDTSCP);
++	}
++#endif
+ 
+ 	/*
+ 	 * Intercept instructions that #UD if EFER.SVME=0, as SVME must be set
+@@ -1163,6 +1171,12 @@
+ 
+ 	svm_set_intercept(svm, INTERCEPT_SELECTIVE_CR0);
+ 	svm_set_intercept(svm, INTERCEPT_RDPMC);
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running) {
++		svm_set_intercept(svm, INTERCEPT_RDTSC);
++		svm_set_intercept(svm, INTERCEPT_RDTSCP);
++	}
++#endif
+ 	svm_set_intercept(svm, INTERCEPT_CPUID);
+ 	svm_set_intercept(svm, INTERCEPT_INVD);
+ 	svm_set_intercept(svm, INTERCEPT_INVLPG);
+@@ -3352,6 +3366,15 @@
+ 	return kvm_handle_invalid_op(vcpu);
+ }
+ 
++static int svm_rdtscp_interception(struct kvm_vcpu *vcpu)
++{
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running)
++		return kvm_emulate_rdtscp(vcpu);
++#endif
++	return kvm_handle_invalid_op(vcpu);
++}
++
+ static int (*const svm_exit_handlers[])(struct kvm_vcpu *vcpu) = {
+ 	[SVM_EXIT_READ_CR0]			= cr_interception,
+ 	[SVM_EXIT_READ_CR3]			= cr_interception,
+@@ -3372,6 +3395,7 @@
+ 	[SVM_EXIT_NMI]				= nmi_interception,
+ 	[SVM_EXIT_SMI]				= smi_interception,
+ 	[SVM_EXIT_VINTR]			= interrupt_window_interception,
++	[SVM_EXIT_RDTSC]			= kvm_emulate_rdtsc,
+ 	[SVM_EXIT_RDPMC]			= kvm_emulate_rdpmc,
+ 	[SVM_EXIT_CPUID]			= kvm_emulate_cpuid,
+ 	[SVM_EXIT_IRET]                         = iret_interception,
+@@ -3390,7 +3414,7 @@
+ 	[SVM_EXIT_STGI]				= stgi_interception,
+ 	[SVM_EXIT_CLGI]				= clgi_interception,
+ 	[SVM_EXIT_SKINIT]			= skinit_interception,
+-	[SVM_EXIT_RDTSCP]			= kvm_handle_invalid_op,
++	[SVM_EXIT_RDTSCP]			= svm_rdtscp_interception,
+ 	[SVM_EXIT_WBINVD]                       = kvm_emulate_wbinvd,
+ 	[SVM_EXIT_MONITOR]			= kvm_emulate_monitor,
+ 	[SVM_EXIT_MWAIT]			= kvm_emulate_mwait,
+@@ -5632,6 +5656,16 @@
+ 	kvm_caps.supported_xcr0 &= ~(XFEATURE_MASK_BNDREGS |
+ 				     XFEATURE_MASK_BNDCSR);
+ 
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running) {
++		tsc_scaling = false;
++		pause_filter_count = 0;
++		pause_filter_thresh = 0;
++		lbrv = false;
++		nested = false;
++	}
++#endif
++
+ 	if (tsc_scaling) {
+ 		if (!boot_cpu_has(X86_FEATURE_TSCRATEMSR)) {
+ 			tsc_scaling = false;
+@@ -5726,6 +5759,10 @@
+ 	svm_hv_hardware_setup();
+ 
+ 	enable_apicv = avic_hardware_setup();
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running)
++		enable_apicv = false;
++#endif
+ 	if (!enable_apicv) {
+ 		enable_ipiv = false;
+ 		svm_x86_ops.vcpu_blocking = NULL;
+diff -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+--- a/arch/x86/kvm/vmx/vmx.c	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/x86/kvm/vmx/vmx.c	2026-12-03 10:12:00.000000000 +0000
+@@ -4269,7 +4269,12 @@
+ 	if (!cpu_has_vmx_msr_bitmap())
+ 		return;
+ 
++#ifdef CONFIG_REWIND_GUEST
++	if (!rewind_running)
++		vmx_disable_intercept_for_msr(vcpu, MSR_IA32_TSC, MSR_TYPE_R);
++#else
+ 	vmx_disable_intercept_for_msr(vcpu, MSR_IA32_TSC, MSR_TYPE_R);
++#endif
+ #ifdef CONFIG_X86_64
+ 	vmx_disable_intercept_for_msr(vcpu, MSR_FS_BASE, MSR_TYPE_RW);
+ 	vmx_disable_intercept_for_msr(vcpu, MSR_GS_BASE, MSR_TYPE_RW);
+@@ -4627,10 +4632,15 @@
+ 	 * Not used by KVM, but fully supported for nesting, i.e. are allowed in
+ 	 * vmcs12 and propagated to vmcs02 when set in vmcs12.
+ 	 */
+-	exec_control &= ~(CPU_BASED_RDTSC_EXITING |
+-			  CPU_BASED_USE_IO_BITMAPS |
++	exec_control &= ~(CPU_BASED_USE_IO_BITMAPS |
+ 			  CPU_BASED_MONITOR_TRAP_FLAG |
+ 			  CPU_BASED_PAUSE_EXITING);
++#ifdef CONFIG_REWIND_GUEST
++	if (!rewind_running)
++		exec_control &= ~CPU_BASED_RDTSC_EXITING;
++#else
++	exec_control &= ~CPU_BASED_RDTSC_EXITING;
++#endif
+ 
+ 	/* INTR_WINDOW_EXITING and NMI_WINDOW_EXITING are toggled dynamically */
+ 	exec_control &= ~(CPU_BASED_INTR_WINDOW_EXITING |
+@@ -6330,6 +6341,8 @@
+ 	[EXIT_REASON_INVD]		      = kvm_emulate_invd,
+ 	[EXIT_REASON_INVLPG]		      = handle_invlpg,
+ 	[EXIT_REASON_RDPMC]                   = kvm_emulate_rdpmc,
++	[EXIT_REASON_RDTSC]                   = kvm_emulate_rdtsc,
++	[EXIT_REASON_RDTSCP]                  = kvm_emulate_rdtscp,
+ 	[EXIT_REASON_VMCALL]                  = kvm_emulate_hypercall,
+ 	[EXIT_REASON_VMCLEAR]		      = handle_vmx_instruction,
+ 	[EXIT_REASON_VMLAUNCH]		      = handle_vmx_instruction,
+@@ -8675,6 +8688,18 @@
+ 	}
+ #endif
+ 
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running) {
++		ple_gap = 0;
++		ple_window = 0;
++		ple_window_grow = 0;
++		ple_window_max = 0;
++		ple_window_shrink = 0;
++		enable_apicv = 0;
++		enable_preemption_timer = false;
++		nested = false;
++	}
++#endif
+ 	if (!cpu_has_vmx_ple()) {
+ 		ple_gap = 0;
+ 		ple_window = 0;
+diff -ruN a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+--- a/arch/x86/kvm/x86.c	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/x86/kvm/x86.c	2026-12-03 10:12:00.000000000 +0000
+@@ -1580,6 +1580,44 @@
+ int kvm_msr_read(struct kvm_vcpu *vcpu, u32 index, u64 *data)
+ {
+ 	return __kvm_get_msr(vcpu, index, data, true);
+ }
++
++int kvm_emulate_rdtsc(struct kvm_vcpu *vcpu)
++{
++	u64 tsc;
++
++	if (kvm_read_cr4_bits(vcpu, X86_CR4_TSD) &&
++	    kvm_x86_call(get_cpl)(vcpu) > 0) {
++		kvm_inject_gp(vcpu, 0);
++		return 1;
++	}
++
++	tsc = kvm_read_l1_tsc(vcpu, kvm_host_tsc());
++	kvm_eax_write(vcpu, tsc);
++	kvm_edx_write(vcpu, tsc >> 32);
++	return kvm_skip_emulated_instruction(vcpu);
++}
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_emulate_rdtsc);
++
++int kvm_emulate_rdtscp(struct kvm_vcpu *vcpu)
++{
++	u64 tsc, tsc_aux = 0;
++
++	if (!guest_cpu_cap_has(vcpu, X86_FEATURE_RDTSCP))
++		return kvm_handle_invalid_op(vcpu);
++	if (kvm_read_cr4_bits(vcpu, X86_CR4_TSD) &&
++	    kvm_x86_call(get_cpl)(vcpu) > 0) {
++		kvm_inject_gp(vcpu, 0);
++		return 1;
++	}
++
++	tsc = kvm_read_l1_tsc(vcpu, kvm_host_tsc());
++	(void)kvm_msr_read(vcpu, MSR_TSC_AUX, &tsc_aux);
++	kvm_eax_write(vcpu, tsc);
++	kvm_edx_write(vcpu, tsc >> 32);
++	kvm_ecx_write(vcpu, tsc_aux);
++	return kvm_skip_emulated_instruction(vcpu);
++}
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_emulate_rdtscp);
+ 
+ static int kvm_get_msr_ignored_check(struct kvm_vcpu *vcpu,
+@@ -2101,7 +2137,7 @@
+ 
+ 	/* TSC scaling supported? */
+ 	if (!kvm_caps.has_tsc_control) {
+-		if (user_tsc_khz > tsc_khz) {
++		if (user_tsc_khz > kvm_host_tsc_khz()) {
+ 			vcpu->arch.tsc_catchup = 1;
+ 			vcpu->arch.tsc_always_catchup = 1;
+ 			return 0;
+@@ -2113,7 +2149,7 @@
+ 
+ 	/* TSC scaling required  - calculate ratio */
+ 	ratio = mul_u64_u32_div(1ULL << kvm_caps.tsc_scaling_ratio_frac_bits,
+-				user_tsc_khz, tsc_khz);
++				user_tsc_khz, kvm_host_tsc_khz());
+ 
+ 	if (ratio == 0 || ratio >= kvm_caps.max_tsc_scaling_ratio) {
+ 		pr_warn_ratelimited("Invalid TSC scaling ratio - virtual-tsc-khz=%u\n",
+@@ -2149,8 +2185,8 @@
+ 	 * rate being applied is within that bounds of the hardware
+ 	 * rate.  If so, no scaling or compensation need be done.
+ 	 */
+-	thresh_lo = adjust_tsc_khz(tsc_khz, -tsc_tolerance_ppm);
+-	thresh_hi = adjust_tsc_khz(tsc_khz, tsc_tolerance_ppm);
++	thresh_lo = adjust_tsc_khz(kvm_host_tsc_khz(), -tsc_tolerance_ppm);
++	thresh_hi = adjust_tsc_khz(kvm_host_tsc_khz(), tsc_tolerance_ppm);
+ 	if (user_tsc_khz < thresh_lo || user_tsc_khz > thresh_hi) {
+ 		pr_debug("requested TSC rate %u falls outside tolerance [%u,%u]\n",
+ 			 user_tsc_khz, thresh_lo, thresh_hi);
+@@ -2235,7 +2271,7 @@
+ {
+ 	u64 tsc;
+ 
+-	tsc = kvm_scale_tsc(rdtsc(), vcpu->arch.l1_tsc_scaling_ratio);
++	tsc = kvm_scale_tsc(kvm_host_tsc(), vcpu->arch.l1_tsc_scaling_ratio);
+ 
+ 	return target_tsc - tsc;
+ }
+@@ -2767,6 +2803,10 @@
+  */
+ static unsigned long get_cpu_tsc_khz(void)
+ {
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running)
++		return REWIND_KVM_TSC_KHZ;
++#endif
+ 	if (static_cpu_has(X86_FEATURE_CONSTANT_TSC))
+ 		return tsc_khz;
+ 	else
+@@ -2793,7 +2833,7 @@
+ 			data->flags |= KVM_CLOCK_REALTIME | KVM_CLOCK_HOST_TSC;
+ 		} else
+ #endif
+-		data->host_tsc = rdtsc();
++		data->host_tsc = kvm_host_tsc();
+ 
+ 		data->flags |= KVM_CLOCK_TSC_STABLE;
+ 		hv_clock.tsc_timestamp = ka->master_cycle_now;
+@@ -2912,7 +2952,7 @@
+ 		return 1;
+ 	}
+ 	if (!use_master_clock) {
+-		host_tsc = rdtsc();
++		host_tsc = kvm_host_tsc();
+ 		kernel_ns = get_kvmclock_base_ns();
+ 	}
+ 
+@@ -3999,7 +4039,7 @@
+ 			ratio = vcpu->arch.tsc_scaling_ratio;
+ 		}
+ 
+-		msr_info->data = kvm_scale_tsc(rdtsc(), ratio) + offset;
++		msr_info->data = kvm_scale_tsc(kvm_host_tsc(), ratio) + offset;
+ 		break;
+ 	}
+ 	case MSR_IA32_CR_PAT:
+@@ -4775,7 +4815,7 @@
+ 
+ 	if (unlikely(vcpu->cpu != cpu) || kvm_check_tsc_unstable()) {
+ 		s64 tsc_delta = !vcpu->arch.last_host_tsc ? 0 :
+-				rdtsc() - vcpu->arch.last_host_tsc;
++				kvm_host_tsc() - vcpu->arch.last_host_tsc;
+ 		if (tsc_delta < 0)
+ 			mark_tsc_unstable("KVM discovered backwards TSC");
+ 
+@@ -4882,7 +4922,7 @@
+ 	}
+ 
+ 	kvm_x86_call(vcpu_put)(vcpu);
+-	vcpu->arch.last_host_tsc = rdtsc();
++	vcpu->arch.last_host_tsc = kvm_host_tsc();
+ }
+ 
+ static int kvm_vcpu_ioctl_get_lapic(struct kvm_vcpu *vcpu,
+@@ -5499,7 +5539,7 @@
+ 			   kvm->arch.last_tsc_khz == vcpu->arch.virtual_tsc_khz &&
+ 			   kvm->arch.last_tsc_offset == offset);
+ 
+-		tsc = kvm_scale_tsc(rdtsc(), vcpu->arch.l1_tsc_scaling_ratio) + offset;
++		tsc = kvm_scale_tsc(kvm_host_tsc(), vcpu->arch.l1_tsc_scaling_ratio) + offset;
+ 		ns = get_kvmclock_base_ns();
+ 
+ 		__kvm_synchronize_tsc(vcpu, offset, tsc, ns, matched, true);
+@@ -6038,7 +6078,7 @@
+ 			goto out;
+ 
+ 		if (user_tsc_khz == 0)
+-			user_tsc_khz = tsc_khz;
++			user_tsc_khz = kvm_host_tsc_khz();
+ 
+ 		if (!kvm_set_tsc_khz(vcpu, user_tsc_khz))
+ 			r = 0;
+@@ -7082,7 +7122,7 @@
+ 			goto out;
+ 
+ 		if (user_tsc_khz == 0)
+-			user_tsc_khz = tsc_khz;
++			user_tsc_khz = kvm_host_tsc_khz();
+ 
+ 		mutex_lock(&kvm->lock);
+ 		if (!kvm->created_vcpus) {
+@@ -9301,7 +9341,7 @@
+ 	else
+ 		khz = cpufreq_quick_get(raw_smp_processor_id());
+ 	if (!khz)
+-		khz = tsc_khz;
++		khz = kvm_host_tsc_khz();
+ 	__this_cpu_write(cpu_tsc_khz, khz);
+ }
+ 
+@@ -9321,9 +9361,9 @@
+ 	/* TSC frequency always matches when on Hyper-V */
+ 	if (!boot_cpu_has(X86_FEATURE_CONSTANT_TSC)) {
+ 		for_each_present_cpu(cpu)
+-			per_cpu(cpu_tsc_khz, cpu) = tsc_khz;
++			per_cpu(cpu_tsc_khz, cpu) = kvm_host_tsc_khz();
+ 	}
+-	kvm_caps.max_guest_tsc_khz = tsc_khz;
++	kvm_caps.max_guest_tsc_khz = kvm_host_tsc_khz();
+ 
+ 	list_for_each_entry(kvm, &vm_list, vm_list) {
+ 		__kvm_start_pvclock_update(kvm);
+@@ -9442,7 +9482,7 @@
+ static void kvm_timer_init(void)
+ {
+ 	if (!boot_cpu_has(X86_FEATURE_CONSTANT_TSC)) {
+-		max_tsc_khz = tsc_khz;
++		max_tsc_khz = kvm_host_tsc_khz();
+ 
+ 		if (IS_ENABLED(CONFIG_CPU_FREQ)) {
+ 			struct cpufreq_policy *policy;
+@@ -9713,6 +9753,10 @@
+ 	 * require unwinding.
+ 	 */
+ 	kvm_timer_init();
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running)
++		halt_poll_ns = 0;
++#endif
+ 
+ 	if (pi_inject_timer == -1)
+ 		pi_inject_timer = housekeeping_enabled(HK_TYPE_TIMER);
+@@ -9739,7 +9783,7 @@
+ 		 * be 1 on all machines.
+ 		 */
+ 		u64 max = min(0x7fffffffULL,
+-			      __scale_tsc(kvm_caps.max_tsc_scaling_ratio, tsc_khz));
++			      __scale_tsc(kvm_caps.max_tsc_scaling_ratio, kvm_host_tsc_khz()));
+ 		kvm_caps.max_guest_tsc_khz = max;
+ 	}
+ 	kvm_caps.default_tsc_scaling_ratio = 1ULL << kvm_caps.tsc_scaling_ratio_frac_bits;
+@@ -11014,7 +11058,7 @@
+ 		hw_breakpoint_restore();
+ 
+ 	vcpu->arch.last_vmentry_cpu = vcpu->cpu;
+-	vcpu->arch.last_guest_tsc = kvm_read_l1_tsc(vcpu, rdtsc());
++	vcpu->arch.last_guest_tsc = kvm_read_l1_tsc(vcpu, kvm_host_tsc());
+ 
+ 	vcpu->mode = OUTSIDE_GUEST_MODE;
+ 	smp_wmb();
+@@ -12325,7 +12369,7 @@
+ 	if (ret != 0)
+ 		return ret;
+ 
+-	local_tsc = rdtsc();
++	local_tsc = kvm_host_tsc();
+ 	stable = !kvm_check_tsc_unstable();
+ 	list_for_each_entry(kvm, &vm_list, vm_list) {
+ 		kvm_for_each_vcpu(i, vcpu, kvm) {
+@@ -12501,7 +12545,7 @@
+ 	pvclock_update_vm_gtod_copy(kvm);
+ 	raw_spin_unlock_irqrestore(&kvm->arch.tsc_write_lock, flags);
+ 
+-	kvm->arch.default_tsc_khz = max_tsc_khz ? : tsc_khz;
++	kvm->arch.default_tsc_khz = max_tsc_khz ? : kvm_host_tsc_khz();
+ 	kvm->arch.apic_bus_cycle_ns = APIC_BUS_CYCLE_NS_DEFAULT;
+ 	kvm->arch.guest_can_read_msr_platform_info = true;
+ 	kvm->arch.enable_pmu = enable_pmu && !kvm->arch.has_protected_pmu;
+diff -ruN a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
+--- a/arch/x86/kvm/x86.h	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/x86/kvm/x86.h	2026-12-03 10:12:00.000000000 +0000
+@@ -586,6 +586,30 @@
+ })
+ 
+ int kvm_emulate_hypercall(struct kvm_vcpu *vcpu);
++int kvm_emulate_rdtsc(struct kvm_vcpu *vcpu);
++int kvm_emulate_rdtscp(struct kvm_vcpu *vcpu);
++
++#ifdef CONFIG_REWIND_GUEST
++#include <asm/hypervisor.h>
++#endif
++
++static inline u64 kvm_host_tsc(void)
++{
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running)
++		return rewind_kvm_tsc_read();
++#endif
++	return rdtsc();
++}
++
++static inline unsigned long kvm_host_tsc_khz(void)
++{
++#ifdef CONFIG_REWIND_GUEST
++	if (rewind_running)
++		return REWIND_KVM_TSC_KHZ;
++#endif
++	return tsc_khz;
++}
+ 
+ #define CET_US_RESERVED_BITS		GENMASK(9, 6)
+ #define CET_US_SHSTK_MASK_BITS		GENMASK(1, 0)

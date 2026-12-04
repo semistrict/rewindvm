@@ -74,6 +74,19 @@ CONFIG_DEVTMPFS_MOUNT=y
 CONFIG_BLK_DEV_INITRD=y
 CONFIG_BLK_DEV_LOOP=y
 
+# Nested KVM support for `nested_kvm=true` nodes. When `nested_kvm=false`, L0
+# masks VMX and SVM in CPUID so both drivers immediately return -EOPNOTSUPP
+# during boot with zero runtime overhead.
+CONFIG_VIRTUALIZATION=y
+CONFIG_KVM=y
+CONFIG_KVM_INTEL=y
+CONFIG_KVM_AMD=y
+CONFIG_KVM_IOAPIC=y
+# CONFIG_KVM_HYPERV is not set
+# CONFIG_KVM_SMM is not set
+# CONFIG_KVM_XEN is not set
+# CONFIG_KVM_AMD_SEV is not set
+
 # The early serial console, for debugging a boot before the Rewind console
 # registers.
 CONFIG_SERIAL_8250=y

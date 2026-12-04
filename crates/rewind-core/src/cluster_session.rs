@@ -523,6 +523,7 @@ const SAVED_SNAP_VERSION_V8: u32 = 8;
 const SAVED_SNAP_VERSION_V9: u32 = 9;
 const SAVED_SNAP_VERSION_V10: u32 = 10;
 const SAVED_SNAP_VERSION_V11: u32 = 11;
+const SAVED_SNAP_VERSION_V12: u32 = 12;
 /// 3: pre-CoW-disk snapshot bincode. 4: CoW-disk snapshot bincode, before
 /// coverage. 7: CoW-disk snapshot bincode followed by each keyframe's nodes'
 /// coverage carried from earlier boots in the v3 coverage layout. 8: v7
@@ -536,9 +537,11 @@ const SAVED_SNAP_VERSION_V11: u32 = 11;
 /// schedules, reboot base seeds, and pending delayed branch faults. 12: v11
 /// with [`rewind_vmm::coverage::Coverage`] carries including guest syscall
 /// coverage (`syscalls`); v7..v11 decode pre-syscall
-/// [`rewind_vmm::coverage::LegacyCoverageV11`] carries explicitly. Unshipped
-/// dev versions 5 and 6 are rejected fail-closed.
-const SAVED_SNAP_VERSION: u32 = 12;
+/// [`rewind_vmm::coverage::LegacyCoverageV11`] carries explicitly. 13: v12
+/// followed by per-keyframe [`crate::cluster::ClusterNestedStateExtension`]
+/// carrying optional x86_64 `kvm_nested_state` blobs. Unshipped dev versions 5
+/// and 6 are rejected fail-closed.
+const SAVED_SNAP_VERSION: u32 = 13;
 
 /// Portable on-disk cluster snapshot metadata referencing content-addressed
 /// guest RAM pages in `home.store()`. Multiple independent worker processes can
@@ -600,6 +603,12 @@ fn encode_saved_snapshot(snap: &SavedClusterSnapshot) -> Result<Vec<u8>> {
         .map(crate::cluster::extract_branch_ext)
         .collect::<Result<_>>()?;
     out.extend_from_slice(&bincode::serialize(&branch_exts)?);
+    let nested_exts: Vec<_> = snap
+        .keyframes
+        .iter()
+        .map(crate::cluster::extract_nested_state_ext)
+        .collect();
+    out.extend_from_slice(&bincode::serialize(&nested_exts)?);
     Ok(out)
 }
 
@@ -783,11 +792,11 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
             .expect("four bytes"),
     );
     let raw = match version {
-        SAVED_SNAP_VERSION | SAVED_SNAP_VERSION_V11 => {
+        SAVED_SNAP_VERSION | SAVED_SNAP_VERSION_V12 | SAVED_SNAP_VERSION_V11 => {
             let mut rest = &bytes[hdr..];
             let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
             let carries: Vec<Vec<Option<Box<rewind_vmm::coverage::Coverage>>>> =
-                if version == SAVED_SNAP_VERSION {
+                if version >= SAVED_SNAP_VERSION_V12 {
                     bincode::deserialize_from(&mut rest)?
                 } else {
                     let legacy: Vec<Vec<Option<Box<rewind_vmm::coverage::LegacyCoverageV11>>>> =
@@ -801,8 +810,17 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 bincode::deserialize_from(&mut rest)?;
             let virtio_exts: Vec<crate::cluster::ClusterVirtioExtension> =
                 bincode::deserialize_from(&mut rest)?;
-            let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
-                crate::cluster::bincode_deserialize_exact(rest)?;
+            let (branch_exts, nested_exts) = if version == SAVED_SNAP_VERSION {
+                let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
+                    crate::cluster::bincode_deserialize_exact(rest)?;
+                (branch_exts, Some(nested_exts))
+            } else {
+                let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
+                    crate::cluster::bincode_deserialize_exact(rest)?;
+                (branch_exts, None)
+            };
             if carries.len() != snap.keyframes.len() {
                 bail!(
                     "cluster snapshot carries coverage for {} keyframes, has {}",
@@ -831,13 +849,23 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                     snap.keyframes.len()
                 );
             }
-            for ((((kf, c), sc_json), vext), bext) in snap
+            if let Some(nested_exts) = nested_exts.as_ref()
+                && nested_exts.len() != snap.keyframes.len()
+            {
+                bail!(
+                    "cluster snapshot carries nested-state extensions for {} keyframes, has {}",
+                    nested_exts.len(),
+                    snap.keyframes.len()
+                );
+            }
+            for (idx, ((((kf, c), sc_json), vext), bext)) in snap
                 .keyframes
                 .iter_mut()
                 .zip(carries)
                 .zip(switch_configs_json)
                 .zip(virtio_exts)
                 .zip(branch_exts)
+                .enumerate()
             {
                 crate::cluster::restore_carries(kf, c)?;
                 kf.switch_config = sc_json
@@ -848,6 +876,9 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                     .transpose()?;
                 crate::cluster::restore_virtio_ext(kf, vext)?;
                 crate::cluster::restore_branch_ext(kf, bext)?;
+                if let Some(nested_exts) = nested_exts.as_ref() {
+                    crate::cluster::restore_nested_state_ext(kf, nested_exts[idx].clone())?;
+                }
             }
             RawSavedSnapshot {
                 manifest_json: snap.manifest_json,
@@ -3517,6 +3548,7 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> rewind_trace::cluste
             disk_image_hash: None,
             disk_mount: None,
             nested_kvm: false,
+            x86_nested_kvm: false,
             coverage: true,
             virtio_devices: true,
             virtio_devices_v2: true,
@@ -3911,6 +3943,96 @@ mod saved_snapshot_tests {
 
         let truncated = &good[..good.len() - 1];
         assert_both_reject(truncated, &mut store, "truncated snapshot");
+
+        // Legacy v12 snapshot carrying syscall Coverage (without nested_state
+        // extension) decodes cleanly in both restore and GC.
+        let v12_carries: Vec<Vec<Option<Box<Coverage>>>> =
+            vec![vec![Some(Box::new(carry.clone())), None]];
+        let mut v12 = SAVED_SNAP_MAGIC.to_vec();
+        v12.extend_from_slice(&SAVED_SNAP_VERSION_V12.to_le_bytes());
+        v12.extend_from_slice(&bincode::serialize(&snap).expect("serialize v12"));
+        v12.extend_from_slice(&bincode::serialize(&v12_carries).expect("v12 carries"));
+        v12.extend_from_slice(&bincode::serialize(&vec![None::<String>]).expect("v12 sc"));
+        v12.extend_from_slice(
+            &bincode::serialize(&vec![crate::cluster::extract_virtio_ext(
+                &snap.keyframes[0],
+            )])
+            .expect("v12 virtio"),
+        );
+        v12.extend_from_slice(
+            &bincode::serialize(&vec![
+                crate::cluster::extract_branch_ext(&snap.keyframes[0]).expect("v12 branch"),
+            ])
+            .expect("v12 branch bincode"),
+        );
+        let decoded_v12 = decode_saved_snapshot(&v12, &mut store).expect("decode legacy v12");
+        assert_eq!(
+            decoded_v12.keyframes[0].nodes[0].coverage_carry.as_deref(),
+            Some(&carry)
+        );
+        decode_saved_snapshot_live_assets(&v12).expect("gc accepts legacy v12");
+
+        // Valid v13 with nested_state round-trips when manifest enables x86_nested_kvm,
+        // and fails closed in both restore and GC on mismatch, missing state, or invalid payloads.
+        let mut svm_blob = vec![0u8; rewind_vmm::X86_NESTED_STATE_HDR_LEN];
+        let svm_len = svm_blob.len() as u32;
+        svm_blob[2..4].copy_from_slice(&1u16.to_le_bytes());
+        svm_blob[4..8].copy_from_slice(&svm_len.to_le_bytes());
+        let mut nested_snap = snap.clone();
+        let mut nested_manifest = test_cluster_manifest(&["n0", "n1"]);
+        nested_manifest.nodes[0].nested_kvm = true;
+        nested_manifest.nodes[0].x86_nested_kvm = true;
+        nested_snap.manifest_json =
+            serde_json::to_string(&nested_manifest).expect("nested manifest");
+        let mut nested_vkf = rewind_vmm::snapshot::Keyframe::default();
+        nested_vkf.set_virtio_state(rewind_vmm::virtio_mmio::VirtioDevicesSnapshot {
+            console: Some(rewind_vmm::virtio_console::VirtioConsole::new().snapshot()),
+            rng: Some(rewind_vmm::virtio_rng::VirtioRng::new([1u8; 32]).snapshot()),
+            ..Default::default()
+        });
+        nested_vkf.set_nested_state(Some(svm_blob.clone()));
+        nested_snap.keyframes[0].nodes[0].keyframe = Some(nested_vkf.clone());
+        let nested_bytes = encode_saved_snapshot(&nested_snap).expect("encode nested v12");
+        let decoded_nested = decode_saved_snapshot(&nested_bytes, &mut store).expect("decode v12");
+        assert_eq!(
+            decoded_nested.keyframes[0].nodes[0]
+                .keyframe
+                .as_ref()
+                .unwrap()
+                .nested_state(),
+            Some(svm_blob.as_slice())
+        );
+        decode_saved_snapshot_live_assets(&nested_bytes).expect("gc accepts nested v12");
+
+        // Missing nested_state when manifest enables x86_nested_kvm fails both restore and GC.
+        let mut missing_ns_snap = nested_snap.clone();
+        let mut missing_vkf = nested_vkf.clone();
+        missing_vkf.set_nested_state(None);
+        missing_ns_snap.keyframes[0].nodes[0].keyframe = Some(missing_vkf);
+        assert_both_reject(
+            &encode_saved_snapshot(&missing_ns_snap).expect("encode missing nested"),
+            &mut store,
+            "v12 missing nested_state when manifest enables x86_nested_kvm",
+        );
+
+        // Same nested_state blob against a legacy manifest (nested_kvm=true, x86_nested_kvm=false)
+        // or non-nested manifest fails both restore and GC.
+        nested_manifest.nodes[0].x86_nested_kvm = false;
+        nested_snap.manifest_json =
+            serde_json::to_string(&nested_manifest).expect("legacy nested manifest");
+        assert_both_reject(
+            &encode_saved_snapshot(&nested_snap).expect("encode legacy bad nested"),
+            &mut store,
+            "v12 nested_state when manifest has x86_nested_kvm=false",
+        );
+        nested_manifest.nodes[0].nested_kvm = false;
+        nested_snap.manifest_json =
+            serde_json::to_string(&nested_manifest).expect("non-nested manifest");
+        assert_both_reject(
+            &encode_saved_snapshot(&nested_snap).expect("encode bad nested"),
+            &mut store,
+            "v12 nested_state when manifest disables nested_kvm",
+        );
 
         // Corrupt 1st byte of recorded_faults_json (preserving byte length)
         // must be rejected by BOTH restore AND GC (#1357).

@@ -9,7 +9,7 @@ diff -ruN a/arch/x86/include/asm/hypervisor.h b/arch/x86/include/asm/hypervisor.
  };
  
  #ifdef CONFIG_HYPERVISOR_GUEST
-@@ -66,9 +67,25 @@
+@@ -66,9 +67,27 @@
  extern const struct hypervisor_x86 x86_hyper_jailhouse;
  extern const struct hypervisor_x86 x86_hyper_acrn;
  extern const struct hypervisor_x86 x86_hyper_bhyve;
@@ -23,6 +23,8 @@ diff -ruN a/arch/x86/include/asm/hypervisor.h b/arch/x86/include/asm/hypervisor.
 +bool rewind_fixup_rdtsc(struct pt_regs *regs);
 +extern bool rewind_running;
 +u64 rewind_sched_clock(void);
++u64 rewind_kvm_tsc_read(void);
++#define REWIND_KVM_TSC_KHZ 1000000UL
 +struct cpumask;
 +struct task_struct;
 +void rewind_remember_cpus(struct task_struct *p, const struct cpumask *mask);
@@ -76,7 +78,7 @@ diff -ruN a/arch/x86/include/asm/timex.h b/arch/x86/include/asm/timex.h
 diff -ruN a/arch/x86/Kconfig b/arch/x86/Kconfig
 --- a/arch/x86/Kconfig	2026-09-30 15:14:16.676167241 -0700
 +++ b/arch/x86/Kconfig	2026-09-30 15:14:16.704399691 -0700
-@@ -894,6 +894,18 @@
+@@ -894,6 +894,19 @@
  	  when doing so. More details about Bhyve can be found at https://bhyve.org
  	  and https://wiki.freebsd.org/bhyve/.
  
@@ -85,6 +87,7 @@ diff -ruN a/arch/x86/Kconfig b/arch/x86/Kconfig
 +	depends on X86_64 && !SMP
 +	select X86_HV_CALLBACK_VECTOR
 +	select TRACEPOINTS
++	select UPROBES if ARCH_SUPPORTS_UPROBES
 +	help
 +	  This option allows Linux to run as a guest of Rewind VM, a
 +	  deterministic virtual machine monitor on KVM. Time is virtual and

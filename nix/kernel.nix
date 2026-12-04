@@ -58,6 +58,9 @@ let
     # A TLB flush where a write fault makes a page writable, so every kind
     # of core takes the same page faults
     ../guest/linux/rewind-tlb.patch
+    # Deterministic L1 x86_64 KVM (RDTSC/RDTSCP trapping on SVM and VMX,
+    # virtual 1 GHz TSC, hrtimer-only LAPIC timers, zero halt polling)
+    ../guest/linux/rewind-x86-nested-kvm.patch
   ];
 
   arm64Patches = [
