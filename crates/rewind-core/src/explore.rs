@@ -1932,7 +1932,8 @@ fn seal_input_file(
 
     let already_sealed = std::fs::metadata(&final_path)
         .ok()
-        .is_some_and(|m| m.is_file() && m.len() == hashed_len);
+        .is_some_and(|m| m.is_file() && m.len() == hashed_len)
+        && hash_file_once(&final_path).ok() == Some(hash);
     if !already_sealed {
         use std::io::Seek;
         file.seek(std::io::SeekFrom::Start(0))
@@ -1977,13 +1978,10 @@ fn seal_input_file(
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
         }
-        match std::fs::rename(&tmp_path, &final_path) {
-            Ok(()) => {}
-            Err(_) if final_path.is_file() => {
-                let _ = std::fs::remove_file(&tmp_path);
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp_path);
+        // Atomically install (or heal a damaged same-length copy) at `final_path` (#3036).
+        if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            if hash_file_once(&final_path).ok() != Some(hash) {
                 return Err(e).with_context(|| {
                     format!("publishing sealed input {}", final_path.display())
                 });
@@ -2026,12 +2024,27 @@ fn seal_config_and_cache_key(
         };
 
         let dh = if let Some(disk_img) = node.config.disk_image.as_ref() {
-            let h = hash_file_cached(disk_img, &mut disk_memo)?;
-            // `VirtualDisk::open` verifies `disk_image_hash` against the exact
-            // opened FD so a replacement fails closed rather than restoring
-            // against mismatched disk bytes (#3022).
-            node.config.disk_image_hash = Some(h);
-            Some(h)
+            let actual = hash_file_cached(disk_img, &mut disk_memo)?;
+            // Preserve any digest pinned by the cluster manifest, failing
+            // closed if the disk image changed on disk (#3034).
+            if let Some(pinned) = node.config.disk_image_hash {
+                if actual != pinned {
+                    bail!(
+                        "node {:?} base disk image {} changed from manifest digest \
+                         (expected {}, got {})",
+                        node.name,
+                        disk_img.display(),
+                        blake3::Hash::from(pinned).to_hex(),
+                        blake3::Hash::from(actual).to_hex()
+                    );
+                }
+                Some(pinned)
+            } else {
+                // `VirtualDisk::open` verifies `disk_image_hash` against the
+                // exact opened FD so a replacement fails closed (#3022).
+                node.config.disk_image_hash = Some(actual);
+                Some(actual)
+            }
         } else {
             None
         };
@@ -2043,6 +2056,23 @@ fn seal_config_and_cache_key(
     Ok((sealed, key))
 }
 
+fn hash_file_once(path: &Path) -> Result<[u8; 32]> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("opening {} for warm-root digest check", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("reading {} for warm-root digest check", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
 fn hash_file_cached(
     path: &Path,
     memo: &mut HashMap<PathBuf, [u8; 32]>,
@@ -2050,20 +2080,7 @@ fn hash_file_cached(
     if let Some(&h) = memo.get(path) {
         return Ok(h);
     }
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("opening {} for warm-root cache key", path.display()))?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .with_context(|| format!("reading {} for warm-root cache key", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let hash = *hasher.finalize().as_bytes();
+    let hash = hash_file_once(path)?;
     memo.insert(path.to_path_buf(), hash);
     Ok(hash)
 }
@@ -2261,6 +2278,68 @@ impl WarmRootLoadError {
     }
 }
 
+/// True when an error reflects a transient host OS resource or permission
+/// condition (e.g. `EMFILE`, `ENFILE`, `ENOMEM`, `EACCES`) that must NOT cause
+/// eviction of a healthy shared warm-root cache entry (#3037).
+fn is_transient_host_io_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::OutOfMemory
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::Interrupted
+            ) {
+                return true;
+            }
+            #[cfg(unix)]
+            if matches!(
+                io_err.raw_os_error(),
+                Some(
+                    libc::EMFILE
+                        | libc::ENFILE
+                        | libc::ENOMEM
+                        | libc::EAGAIN
+                        | libc::EACCES
+                        | libc::EPERM
+                )
+            ) {
+                return true;
+            }
+        }
+    }
+    let msg = format!("{err:#}");
+    msg.contains("Too many open files")
+        || msg.contains("Cannot allocate memory")
+        || msg.contains("Permission denied")
+}
+
+/// True when an error (including one propagated across an HVF child-worker IPC
+/// boundary where the child opened the page store directly) indicates a
+/// verified page-store integrity/corruption failure rather than a host runtime
+/// failure (#3037).
+fn is_store_integrity_error(err: &anyhow::Error) -> bool {
+    if is_transient_host_io_error(err) {
+        return false;
+    }
+    let msg = format!("{err:#}");
+    msg.contains("in the store is damaged")
+        || msg.contains("is not in the store")
+        || msg.contains("bytes, expected")
+        || msg.contains("zstd")
+        || msg.contains("failed to fill whole buffer")
+        || msg.contains("unexpected end of file")
+}
+
+fn classify_cache_io_err(err: anyhow::Error) -> WarmRootLoadError {
+    if is_transient_host_io_error(&err) {
+        WarmRootLoadError::Runtime(err)
+    } else {
+        WarmRootLoadError::Corrupt(err)
+    }
+}
+
 struct TrackingReadPages<'a> {
     store: &'a rewind_store::Store,
     store_failed: &'a AtomicBool,
@@ -2275,7 +2354,9 @@ impl rewind_vmm::snapshot::Pages for TrackingReadPages<'_> {
         match self.store.get(hash, out) {
             Ok(()) => Ok(()),
             Err(e) => {
-                self.store_failed.store(true, Ordering::Relaxed);
+                if !is_transient_host_io_error(&e) {
+                    self.store_failed.store(true, Ordering::Relaxed);
+                }
                 Err(e)
             }
         }
@@ -2289,7 +2370,7 @@ impl rewind_vmm::snapshot::Pages for TrackingReadPages<'_> {
 /// Restores a [`WarmCluster`] from a previously saved warm-root directory,
 /// failing closed on any version, key, metadata, keyframe, or store error, and
 /// distinguishing cache integrity failures from host/hypervisor runtime errors
-/// (#3023).
+/// (#3023, #3035, #3037).
 fn load_warm_root(
     config: ClusterConfig,
     entry_dir: &Path,
@@ -2307,7 +2388,7 @@ fn load_warm_root(
 
     let meta_bytes = std::fs::read(entry_dir.join(WARM_ROOT_META_FILE))
         .with_context(|| format!("reading warm-root metadata in {}", entry_dir.display()))
-        .map_err(WarmRootLoadError::Corrupt)?;
+        .map_err(classify_cache_io_err)?;
     let meta = WarmRootEnvelope::open(&meta_bytes).map_err(WarmRootLoadError::Corrupt)?;
     if meta.version != WARM_ROOT_CACHE_VERSION {
         return Err(WarmRootLoadError::Corrupt(anyhow!(
@@ -2334,14 +2415,14 @@ fn load_warm_root(
 
     let kf_bytes = std::fs::read(entry_dir.join(WARM_ROOT_KF_FILE))
         .with_context(|| format!("reading warm-root keyframe in {}", entry_dir.display()))
-        .map_err(WarmRootLoadError::Corrupt)?;
+        .map_err(classify_cache_io_err)?;
     let actual_kf_blake3 = blake3::hash(&kf_bytes).to_hex().to_string();
     if actual_kf_blake3 != meta.kf_blake3 {
         return Err(WarmRootLoadError::Corrupt(anyhow!(
             "warm-root keyframe digest mismatch"
         )));
     }
-    let kf = crate::cluster::decode_keyframe(&kf_bytes)
+    let mut kf = crate::cluster::decode_keyframe(&kf_bytes)
         .context("decoding warm-root cluster keyframe")
         .map_err(WarmRootLoadError::Corrupt)?;
     if kf.nodes.len() != node_meta.len() {
@@ -2356,9 +2437,31 @@ fn load_warm_root(
             meta.root_ns
         )));
     }
+    // Rebind cached disk snapshots from the publisher's original path to the
+    // caller's current verified base disk path after confirming matching BLAKE3
+    // digests (#3035).
+    for (node_cfg, nk) in config.nodes.iter().zip(kf.nodes.iter_mut()) {
+        if let Some(disk_snap) = nk.disk.as_mut()
+            && let Some(snap_hash) = disk_snap.base_image_hash
+        {
+            match (
+                node_cfg.config.disk_image.as_ref(),
+                node_cfg.config.disk_image_hash,
+            ) {
+                (Some(cur_path), Some(cur_hash)) if cur_hash == snap_hash => {
+                    disk_snap.base_image = Some(cur_path.clone());
+                }
+                _ => {
+                    return Err(WarmRootLoadError::Corrupt(anyhow!(
+                        "warm-root disk snapshot base digest does not match node config"
+                    )));
+                }
+            }
+        }
+    }
     let store = rewind_store::Store::open(&entry_dir.join(WARM_ROOT_STORE_DIR))
         .context("opening warm-root page store")
-        .map_err(WarmRootLoadError::Corrupt)?;
+        .map_err(classify_cache_io_err)?;
     for nk in &kf.nodes {
         if let Some(k) = nk.keyframe.as_ref() {
             for (_, hash) in &k.pages {
@@ -2381,11 +2484,15 @@ fn load_warm_root(
     {
         Ok(c) => c,
         Err(e) => {
-            return Err(if store_failed.load(Ordering::Relaxed) {
-                WarmRootLoadError::Corrupt(e)
-            } else {
-                WarmRootLoadError::Runtime(e)
-            });
+            return Err(
+                if !is_transient_host_io_error(&e)
+                    && (store_failed.load(Ordering::Relaxed) || is_store_integrity_error(&e))
+                {
+                    WarmRootLoadError::Corrupt(e)
+                } else {
+                    WarmRootLoadError::Runtime(e)
+                },
+            );
         }
     };
     drop(store);
@@ -4916,7 +5023,15 @@ impl ExplorePool {
         // identical immutable files (#3022).
         let mut ephemeral_dir: Option<EphemeralWarmDir> = None;
         let mut effective_config: Option<ClusterConfig> = None;
-        let cache_plan = if root_until_ns > 0 && (warm_cache_dir.is_some() || count > 1) {
+        let can_key_host_cpu = !base_config
+            .nodes
+            .iter()
+            .any(|n| n.config.cpu == CpuModel::Host)
+            || rewind_vmm::host_cpu_fingerprint().is_ok();
+        let cache_plan = if root_until_ns > 0
+            && can_key_host_cpu
+            && (warm_cache_dir.is_some() || count > 1)
+        {
             let target_parent = match warm_cache_dir {
                 Some(dir) => Some((dir, true)),
                 None => create_private_unique_dir(&std::env::temp_dir(), "rewind-warm-root")
@@ -4928,16 +5043,12 @@ impl ExplorePool {
             };
             match target_parent {
                 Some((parent, is_persistent)) => {
-                    match seal_config_and_cache_key(&parent, base_config, root_until_ns) {
-                        Ok((sealed_cfg, key)) => {
-                            effective_config = Some(sealed_cfg);
-                            Some((parent, key, is_persistent))
-                        }
-                        Err(_) => {
-                            ephemeral_dir = None;
-                            None
-                        }
-                    }
+                    // Propagate input sealing / pinned disk digest mismatch
+                    // errors fail-closed rather than silently bypassing (#3034).
+                    let (sealed_cfg, key) =
+                        seal_config_and_cache_key(&parent, base_config, root_until_ns)?;
+                    effective_config = Some(sealed_cfg);
+                    Some((parent, key, is_persistent))
                 }
                 None => None,
             }

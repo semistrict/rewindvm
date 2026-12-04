@@ -837,24 +837,42 @@ impl Machine {
         let old_timer_armed_at = self.dev.timer_armed_at;
 
         // Remove any debugger int3s before applying target CPU/device state so
-        // a failed debug ioctl cannot leave target registers paired with old RAM,
-        // and roll back already-removed breakpoints if any removal fails (#3020).
-        let old_lifted = self.int3s.lifted;
-        let mut removed_int3s: Vec<u64> = Vec::new();
-        if !self.int3s.replaced.is_empty() {
-            let int3s: Vec<u64> = self.int3s.replaced.keys().copied().collect();
-            for physical in int3s {
-                if let Err(err) = self.remove_int3(physical) {
-                    let mut rb_err: Option<anyhow::Error> = None;
-                    for &p in &removed_int3s {
-                        if let Err(e) = self.insert_int3(p)
-                            && rb_err.is_none()
-                        {
-                            rb_err = Some(e);
-                        }
+        // a failed debug ioctl cannot leave target registers paired with old RAM.
+        // Snapshot the full breakpoint set (including any lifted breakpoint's
+        // original instruction bytes) so rollback restores the exact pre-rewind
+        // debugger state, including a failing `remove_int3` address and without
+        // writing a trap over a previously lifted instruction (#3032).
+        let saved_int3s: Vec<u64> = self.int3s.replaced.keys().copied().collect();
+        let saved_lifted = self.int3s.lifted;
+        let saved_lifted_orig = saved_lifted.and_then(|p| self.int3s.replaced.get(&p).copied());
+        let restore_breakpoints = |m: &mut Machine| -> Result<()> {
+            let mut first_err: Option<anyhow::Error> = None;
+            for &p in &saved_int3s {
+                if Some(p) == saved_lifted {
+                    if let Some(orig) = saved_lifted_orig {
+                        m.int3s.replaced.insert(p, orig);
                     }
-                    self.int3s.lifted = old_lifted;
-                    if let Some(re) = rb_err {
+                } else if let Err(e) = m.insert_int3(p)
+                    && first_err.is_none()
+                {
+                    first_err = Some(e);
+                }
+            }
+            m.int3s.lifted = saved_lifted;
+            if let Err(e) = m.apply_guest_debug()
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+            match first_err {
+                None => Ok(()),
+                Some(e) => Err(e),
+            }
+        };
+        if !saved_int3s.is_empty() {
+            for &physical in &saved_int3s {
+                if let Err(err) = self.remove_int3(physical) {
+                    if let Err(re) = restore_breakpoints(self) {
                         let msg = format!(
                             "{REWIND_ROLLBACK_FAILED_MARKER} while restoring breakpoints: {re:#}"
                         );
@@ -863,7 +881,6 @@ impl Machine {
                     }
                     return Err(err);
                 }
-                removed_int3s.push(physical);
             }
         }
 
@@ -915,14 +932,12 @@ impl Machine {
             self.dev.inspect = old_inspect;
             self.dev.input_sent = old_input_sent;
             self.dev.timer_armed_at = old_timer_armed_at;
-            for &p in &removed_int3s {
-                if let Err(e) = self.insert_int3(p)
-                    && rb_err.is_none()
-                {
-                    rb_err = Some(e);
-                }
+            if !saved_int3s.is_empty()
+                && let Err(e) = restore_breakpoints(self)
+                && rb_err.is_none()
+            {
+                rb_err = Some(e);
             }
-            self.int3s.lifted = old_lifted;
             return match rb_err {
                 None => Err(apply_err),
                 Some(re) => {

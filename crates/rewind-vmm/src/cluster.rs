@@ -6285,6 +6285,7 @@ impl Cluster {
         // workers into `node.backend` infallibly (parking or shutting down the
         // outgoing worker according to `swap_outgoing_has_cps`).
         let mut any_committed = false;
+        let mut any_rollback_failed = false;
         #[cfg(target_os = "macos")]
         for (idx, target_gen) in swap_target_gen.into_iter().enumerate() {
             if let Some(vg) = target_gen {
@@ -6422,6 +6423,11 @@ impl Cluster {
                     match local_res {
                         Ok(()) => any_committed = true,
                         Err(e) => {
+                            if format!("{e:#}")
+                                .contains(crate::checkpoint::REWIND_ROLLBACK_FAILED_MARKER)
+                            {
+                                any_rollback_failed = true;
+                            }
                             first_err = Some(e);
                             break;
                         }
@@ -6454,6 +6460,11 @@ impl Cluster {
                     worker_metas[idx] = Some(pair);
                 }
                 Err(e) => {
+                    if format!("{e:#}")
+                        .contains(crate::checkpoint::REWIND_ROLLBACK_FAILED_MARKER)
+                    {
+                        any_rollback_failed = true;
+                    }
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
@@ -6461,9 +6472,7 @@ impl Cluster {
             }
         }
         if let Some(err) = first_err {
-            if any_committed
-                || format!("{err:#}").contains(crate::checkpoint::REWIND_ROLLBACK_FAILED_MARKER)
-            {
+            if any_committed || any_rollback_failed {
                 self.poisoned = Some(format!("mid-commit rewind failure: {err:#}"));
             }
             return Err(err);
