@@ -59,10 +59,9 @@ code a clock close to the real one.
 With either clock, a thread gives up the CPU only at a step. A loop that
 spins waiting for another thread, without making a system call, keeps the
 CPU and the run hangs. Locks, sleeps and I/O all make system calls, so they
-are fine. Go's garbage collector is the common exception: at `GOMAXPROCS`
-above 1, which `--cores` above 1 sets by default, it spins this way
-waiting for another thread. Run Go programs with `GOGC=off` if they fit in
-the VM's memory.
+are fine, and the guest kernel attaches deterministic yield uprobes to Go's
+background sweeper so Go garbage collection works at `GOMAXPROCS` above 1
+without needing `GOGC=off`.
 
 ## Why AMD needs a setting
 

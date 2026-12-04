@@ -70,6 +70,18 @@ impl Keyframe {
     pub fn set_virtio_state(&mut self, virtio: crate::virtio_mmio::VirtioDevicesSnapshot) {
         self.devices.virtio = virtio;
     }
+
+    /// Out-of-band x86_64 KVM nested state (unused on Apple Silicon HVF; kept
+    /// for cross-platform envelope codec parity).
+    pub fn nested_state(&self) -> Option<&[u8]> {
+        self.devices.nested_state.as_deref()
+    }
+
+    /// Replaces the out-of-band x86_64 KVM nested state after decoding a
+    /// versioned envelope.
+    pub fn set_nested_state(&mut self, nested_state: Option<Vec<u8>>) {
+        self.devices.nested_state = nested_state;
+    }
 }
 
 /// Complete architectural ARM64 vCPU state captured from HVF.
@@ -106,6 +118,10 @@ pub(crate) struct DeviceState {
     /// so historical keyframes remain byte-for-byte decodable.
     #[serde(skip)]
     pub(crate) virtio: crate::virtio_mmio::VirtioDevicesSnapshot,
+    /// Out-of-band x86_64 nested KVM state (unused on Apple Silicon HVF; kept
+    /// for cross-platform envelope codec parity).
+    #[serde(skip)]
+    pub(crate) nested_state: Option<Vec<u8>>,
 }
 
 #[cfg(not(test))]
@@ -447,6 +463,7 @@ impl Machine {
                     .as_ref()
                     .map(crate::virtio_rng::VirtioRng::snapshot),
             },
+            nested_state: None,
         };
         let irqchips = if self.vm.gic_enabled() {
             vec![self.vm.capture_gic_state()?]
@@ -583,6 +600,9 @@ impl Machine {
                 cpu.simd.len()
             );
         }
+        if devices.nested_state.is_some() {
+            bail!("cannot restore x86 nested KVM state onto an Apple Silicon HVF machine");
+        }
         // Validate VirtIO snapshot payloads before mutating any live state.
         devices.virtio.validate()?;
         if let Some(saved) = devices.virtio.fs.as_ref() {
@@ -626,6 +646,9 @@ impl Machine {
                 "ARM64 keyframe holds {} SIMD registers; expected 32",
                 cpu.simd.len()
             );
+        }
+        if devices.nested_state.is_some() {
+            bail!("cannot restore x86 nested KVM state onto an Apple Silicon HVF machine");
         }
         // Validate VirtIO snapshot payloads before mutating any live state.
         devices.virtio.validate()?;

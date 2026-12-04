@@ -430,18 +430,25 @@ pub fn host_cpu_fingerprint() -> Result<[u8; 32]> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         if let Ok(kvm) = kvm::open()
-            && let Ok(cpuid) = cpu::cpuid(&kvm, CpuModel::Host)
+            && let Ok(cpuid) = cpu::cpuid(&kvm, CpuModel::Host, false)
             && !cpuid.as_slice().is_empty()
         {
+            let hash_cpuid = |hasher: &mut blake3::Hasher, table: &kvm_bindings::CpuId| {
+                for e in table.as_slice() {
+                    hasher.update(&e.function.to_le_bytes());
+                    hasher.update(&e.index.to_le_bytes());
+                    hasher.update(&e.flags.to_le_bytes());
+                    hasher.update(&e.eax.to_le_bytes());
+                    hasher.update(&e.ebx.to_le_bytes());
+                    hasher.update(&e.ecx.to_le_bytes());
+                    hasher.update(&e.edx.to_le_bytes());
+                }
+            };
             h.update(b"kvm-cpuid");
-            for e in cpuid.as_slice() {
-                h.update(&e.function.to_le_bytes());
-                h.update(&e.index.to_le_bytes());
-                h.update(&e.flags.to_le_bytes());
-                h.update(&e.eax.to_le_bytes());
-                h.update(&e.ebx.to_le_bytes());
-                h.update(&e.ecx.to_le_bytes());
-                h.update(&e.edx.to_le_bytes());
+            hash_cpuid(&mut h, &cpuid);
+            if let Ok(nested) = cpu::cpuid(&kvm, CpuModel::Host, true) {
+                h.update(b"kvm-cpuid-nested");
+                hash_cpuid(&mut h, &nested);
             }
             return Ok(*h.finalize().as_bytes());
         }
@@ -1166,6 +1173,11 @@ pub struct Machine {
     pub(crate) virtio_rng: Option<virtio_rng::VirtioRng>,
     pub(crate) static_ram_slots: Vec<(u32, u64, u64)>,
     pub(crate) dax_slots: Vec<KvmDaxSlot>,
+    /// Canonical non-nested `kvm_nested_state` header captured at `Machine::create`
+    /// when `config.nested_kvm` is enabled; applied at the start of `apply_state`
+    /// so in-place restores always leave VMXON / L2 guest mode before writing
+    /// L1 registers and capability MSRs.
+    pub(crate) blank_nested_state: Option<kvm_bindings::nested::KvmNestedStateBuffer>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1198,6 +1210,104 @@ impl std::fmt::Debug for Machine {
             .finish_non_exhaustive()
     }
 }
+
+/// Linux UAPI `struct kvm_nested_state` header size in bytes (128).
+pub const X86_NESTED_STATE_HDR_LEN: usize = 128;
+
+/// Linux UAPI `kvm_nested_state` size with one 4 KiB VMCS12/VMCB12 page (`128 + 4096 = 4224`).
+pub const X86_NESTED_STATE_VMCS12_LEN: usize = 128 + 4096;
+
+/// Maximum Linux UAPI `kvm_nested_state` payload size (`128 + 8192 = 8320` bytes
+/// for VMX vmcs12 + shadow_vmcs12; SVM is `128 + 4096 = 4224`).
+pub const X86_NESTED_STATE_MAX_LEN: usize = 8320;
+
+const KVM_STATE_NESTED_FORMAT_VMX: u16 = 0;
+const KVM_STATE_NESTED_FORMAT_SVM: u16 = 1;
+const KVM_STATE_NESTED_GUEST_MODE: u16 = 0x0001;
+const KVM_STATE_NESTED_RUN_PENDING: u16 = 0x0002;
+const KVM_STATE_NESTED_EVMCS: u16 = 0x0004;
+const KVM_STATE_NESTED_MTF_PENDING: u16 = 0x0008;
+const KVM_STATE_NESTED_GIF_SET: u16 = 0x0100;
+
+const VMX_NESTED_KNOWN_FLAGS: u16 = KVM_STATE_NESTED_GUEST_MODE
+    | KVM_STATE_NESTED_RUN_PENDING
+    | KVM_STATE_NESTED_EVMCS
+    | KVM_STATE_NESTED_MTF_PENDING;
+const SVM_NESTED_KNOWN_FLAGS: u16 =
+    KVM_STATE_NESTED_GUEST_MODE | KVM_STATE_NESTED_RUN_PENDING | KVM_STATE_NESTED_GIF_SET;
+
+/// Validates an x86_64 `kvm_nested_state` byte slice (shared across restore
+/// paths, cluster keyframe decoding, and `rewind gc`).
+pub fn validate_x86_nested_state(bytes: &[u8]) -> Result<()> {
+    if bytes.len() < X86_NESTED_STATE_HDR_LEN || bytes.len() > X86_NESTED_STATE_MAX_LEN {
+        bail!(
+            "invalid x86 nested KVM state length {} (expected {}..={})",
+            bytes.len(),
+            X86_NESTED_STATE_HDR_LEN,
+            X86_NESTED_STATE_MAX_LEN
+        );
+    }
+    let flags = u16::from_le_bytes(bytes[0..2].try_into().expect("two bytes"));
+    let format = u16::from_le_bytes(bytes[2..4].try_into().expect("two bytes"));
+    let size = u32::from_le_bytes(bytes[4..8].try_into().expect("four bytes")) as usize;
+    if size != bytes.len() {
+        bail!(
+            "x86 nested KVM state header size ({size}) does not match byte length ({})",
+            bytes.len()
+        );
+    }
+    let in_guest_mode = (flags & KVM_STATE_NESTED_GUEST_MODE) != 0;
+    match format {
+        KVM_STATE_NESTED_FORMAT_VMX => {
+            if (flags & !VMX_NESTED_KNOWN_FLAGS) != 0 {
+                bail!("invalid VMX nested KVM state flags {flags:#x}");
+            }
+            if !matches!(
+                size,
+                X86_NESTED_STATE_HDR_LEN | X86_NESTED_STATE_VMCS12_LEN | X86_NESTED_STATE_MAX_LEN
+            ) {
+                bail!(
+                    "invalid VMX nested KVM state size {size} (expected {}, {}, or {})",
+                    X86_NESTED_STATE_HDR_LEN,
+                    X86_NESTED_STATE_VMCS12_LEN,
+                    X86_NESTED_STATE_MAX_LEN
+                );
+            }
+            if in_guest_mode && size < X86_NESTED_STATE_VMCS12_LEN {
+                bail!(
+                    "VMX nested KVM state sets GUEST_MODE without vmcs12 payload (size {size})"
+                );
+            }
+        }
+        KVM_STATE_NESTED_FORMAT_SVM => {
+            if (flags & !SVM_NESTED_KNOWN_FLAGS) != 0 {
+                bail!("invalid SVM nested KVM state flags {flags:#x}");
+            }
+            let expected_size = if in_guest_mode {
+                X86_NESTED_STATE_VMCS12_LEN
+            } else {
+                X86_NESTED_STATE_HDR_LEN
+            };
+            if size != expected_size {
+                bail!(
+                    "invalid SVM nested KVM state size {size} for flags {flags:#x} (expected {expected_size})"
+                );
+            }
+        }
+        _ => {
+            bail!("invalid x86 nested KVM state format {format} (expected 0=VMX or 1=SVM)");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+    assert!(size_of::<kvm_bindings::kvm_nested_state>() == X86_NESTED_STATE_HDR_LEN);
+    assert!(
+        size_of::<kvm_bindings::nested::KvmNestedStateBuffer>() == X86_NESTED_STATE_MAX_LEN
+    );
+};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 impl Machine {
@@ -1319,10 +1429,45 @@ impl Machine {
             }
         };
 
+        if config.nested_kvm {
+            let max_nested = kvm.check_extension_int(kvm_ioctls::Cap::NestedState);
+            if max_nested <= 0 {
+                bail!(
+                    "nested KVM on x86_64 requires host KVM_CAP_NESTED_STATE support \
+                     (enable kvm_intel.nested=1 or kvm_amd.nested=1)"
+                );
+            }
+            if max_nested as usize > X86_NESTED_STATE_MAX_LEN {
+                bail!(
+                    "host KVM nested state size ({max_nested}) exceeds supported maximum ({X86_NESTED_STATE_MAX_LEN})"
+                );
+            }
+        }
         let mut vcpu = vm.create_vcpu(0).context("creating the vCPU")?;
-        let cpuid = cpu::cpuid(&kvm, config.cpu)?;
+        let cpuid = cpu::cpuid(&kvm, config.cpu, config.nested_kvm)?;
         vcpu.set_cpuid2(&cpuid)?;
         cpu::setup_capability_msrs(&kvm, &vcpu, cpuid.as_slice())?;
+        let blank_nested_state = if config.nested_kvm {
+            let mut buf = kvm_bindings::nested::KvmNestedStateBuffer::empty();
+            vcpu.nested_state(&mut buf)
+                .context("capturing initial non-nested KVM state")?;
+            let size = buf.size as usize;
+            if size != X86_NESTED_STATE_HDR_LEN {
+                bail!(
+                    "new vCPU returned unexpected initial nested state size {size} \
+                     (expected {X86_NESTED_STATE_HDR_LEN})"
+                );
+            }
+            // SAFETY: `KvmNestedStateBuffer` is a plain C layout initialized by KVM.
+            let raw = unsafe { std::slice::from_raw_parts((&raw const buf).cast::<u8>(), size) };
+            validate_x86_nested_state(raw)?;
+            // Preserve KVM's exact non-nested header (on AMD SVM, GIF_SET=0x100
+            // is required when EFER.SVME=0 on Linux <= 6.18; on Intel VMX,
+            // vmxon_pa and vmcs12_pa are INVALID_GPA and flags=0).
+            Some(buf)
+        } else {
+            None
+        };
         let immediate_exit = std::ptr::addr_of_mut!(vcpu.get_kvm_run().immediate_exit);
         let virtio_fs = config
             .virtio_devices
@@ -1441,6 +1586,7 @@ impl Machine {
             virtio_rng,
             static_ram_slots,
             dax_slots,
+            blank_nested_state,
         })
     }
 
@@ -4503,5 +4649,207 @@ mod machine_tests {
             m.release_checkpoint(cp2).is_err(),
             "cp2 must still be the active anchor after failed rewind to cp1"
         );
+    }
+
+    /// Exercises a live x86_64 AMD SVM vCPU actively stopped inside L2 guest
+    /// mode (`KVM_STATE_NESTED_GUEST_MODE`, 4224-byte `vmcb12` payload):
+    ///   - live `GUEST_MODE` -> `GUEST_MODE` in-place `rewind()` (`rewind_local`)
+    ///   - live `GUEST_MODE` -> non-nested `pre_l2` in-place `rewind()`
+    ///   - stage-then-commit rejection of cross-vendor / missing `nested_state`
+    ///     while live in `GUEST_MODE` without mutating live vCPU state.
+    #[test]
+    fn nested_svm_live_guest_mode_in_place_restore_and_rewind() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        if cpu::cpuid(&kvm, CpuModel::Host, true).is_err() {
+            eprintln!("skipped: host does not support x86_64 nested KVM");
+            return;
+        }
+
+        let mut cfg = config(CpuModel::Host);
+        cfg.nested_kvm = true;
+        let mut m = Machine::create(&cfg, DirtyLog::On).unwrap();
+        let Some(blank) = m.blank_nested_state.as_ref() else {
+            panic!("nested_kvm=true machine must capture blank_nested_state");
+        };
+        if blank.format != KVM_STATE_NESTED_FORMAT_SVM {
+            eprintln!("skipped: bare-metal VMRUN test requires AMD SVM host");
+            return;
+        }
+
+        const HSAVE_GPA: u64 = 0x20000;
+        const VMCB12_GPA: u64 = 0x21000;
+        const L1_CODE_GPA: u64 = 0x30000;
+        const L2_CODE_GPA: u64 = 0x31000;
+        const L2_STACK_GPA: u64 = 0x38ff0;
+        const MSR_VM_HSAVE_PA: u32 = 0xc001_0117;
+        const EFER_SVME: u64 = 1 << 12;
+
+        // Identity-map the first 1 GiB (2 MiB pages) and install the boot GDT.
+        m.dev.ram_write(PML4, &(PDPT | 0x3).to_le_bytes()).unwrap();
+        m.dev.ram_write(PDPT, &(PD | 0x3).to_le_bytes()).unwrap();
+        for i in 0u64..512 {
+            let pde = (i << 21) | 0x83;
+            m.dev.ram_write(PD + i * 8, &pde.to_le_bytes()).unwrap();
+        }
+        for (i, &entry) in cpu::GDT_ENTRIES.iter().enumerate() {
+            m.dev
+                .ram_write(GDT + (i as u64) * 8, &entry.to_le_bytes())
+                .unwrap();
+        }
+
+        // L1 code: mov eax, VMCB12_GPA; vmrun; mov al, 0xee; out 0xe9, al
+        let l1_code: [u8; 12] = [
+            0xb8, 0x00, 0x10, 0x02, 0x00, 0x0f, 0x01, 0xd8, 0xb0, 0xee, 0xe6, 0xe9,
+        ];
+        m.dev.ram_write(L1_CODE_GPA, &l1_code).unwrap();
+
+        // L2 code: out 0xe9, 0x42; out 0xe9, 0x43; vmmcall
+        // Because VMCB12 clears IOIO intercept, each `out 0xe9` exits straight
+        // to L0 KVM_RUN while `is_guest_mode(vcpu)` is true.
+        let l2_code: [u8; 11] = [
+            0xb0, 0x42, 0xe6, 0xe9, 0xb0, 0x43, 0xe6, 0xe9, 0x0f, 0x01, 0xd9,
+        ];
+        m.dev.ram_write(L2_CODE_GPA, &l2_code).unwrap();
+
+        cpu::setup_sregs(&m.vcpu).unwrap();
+        cpu::setup_regs(&m.vcpu, L1_CODE_GPA).unwrap();
+        cpu::setup_fpu(&m.vcpu).unwrap();
+        cpu::setup_msrs(&m.vcpu).unwrap();
+
+        let mut sregs = m.vcpu.get_sregs().unwrap();
+        sregs.efer |= EFER_SVME;
+        m.vcpu.set_sregs(&sregs).unwrap();
+        let hsave_msr = kvm_bindings::Msrs::from_entries(&[kvm_bindings::kvm_msr_entry {
+            index: MSR_VM_HSAVE_PA,
+            data: HSAVE_GPA,
+            ..Default::default()
+        }])
+        .unwrap();
+        assert_eq!(m.vcpu.set_msrs(&hsave_msr).unwrap(), 1);
+
+        // Populate minimal architectural 4 KiB VMCB12 for 64-bit L2 guest.
+        let mut vmcb = vec![0u8; 4096];
+        let put_u16 = |b: &mut [u8], off: usize, v: u16| b[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        let put_u32 = |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        let put_u64 = |b: &mut [u8], off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        put_u32(&mut vmcb, 0x010, 1); // INTERCEPT_VMRUN (required by KVM)
+        put_u32(&mut vmcb, 0x058, 1); // ASID = 1
+        let write_seg = |b: &mut [u8], off: usize, sel: u16, attrib: u16, limit: u32, base: u64| {
+            put_u16(b, off, sel);
+            put_u16(b, off + 2, attrib);
+            put_u32(b, off + 4, limit);
+            put_u64(b, off + 8, base);
+        };
+        write_seg(&mut vmcb, 0x400, 0x10, 0x0c93, 0xffff_ffff, 0); // ES
+        write_seg(&mut vmcb, 0x410, 0x08, 0x0a9b, 0xffff_ffff, 0); // CS (64-bit)
+        write_seg(&mut vmcb, 0x420, 0x10, 0x0c93, 0xffff_ffff, 0); // SS
+        write_seg(&mut vmcb, 0x430, 0x10, 0x0c93, 0xffff_ffff, 0); // DS
+        write_seg(
+            &mut vmcb,
+            0x460,
+            0,
+            0,
+            (cpu::GDT_ENTRIES.len() * 8 - 1) as u32,
+            GDT,
+        ); // GDTR
+        write_seg(&mut vmcb, 0x480, 0, 0, 7, IDT); // IDTR
+        put_u64(&mut vmcb, 0x4d0, sregs.efer);
+        put_u64(&mut vmcb, 0x548, sregs.cr4);
+        put_u64(&mut vmcb, 0x550, sregs.cr3);
+        put_u64(&mut vmcb, 0x558, sregs.cr0);
+        put_u64(&mut vmcb, 0x560, 0x400); // DR7
+        put_u64(&mut vmcb, 0x568, 0xffff_0ff0); // DR6
+        put_u64(&mut vmcb, 0x570, 0x2); // RFLAGS
+        put_u64(&mut vmcb, 0x578, L2_CODE_GPA); // RIP
+        put_u64(&mut vmcb, 0x5d8, L2_STACK_GPA); // RSP
+        put_u64(&mut vmcb, 0x668, 0x0007_0406_0007_0406); // g_pat
+        m.dev.ram_write(VMCB12_GPA, &vmcb).unwrap();
+
+        let nested_flags_and_len = |machine: &Machine| -> (u16, usize) {
+            let (cpu_s, _, _) = machine.state().unwrap();
+            let ns = cpu_s.nested_state.expect("nested_state present");
+            let flags = u16::from_le_bytes(ns[0..2].try_into().unwrap());
+            (flags, ns.len())
+        };
+
+        // 1. Pre-L2 checkpoint: not in guest mode, header-only 128 bytes.
+        let (flags_pre, len_pre) = nested_flags_and_len(&m);
+        assert_eq!(flags_pre & KVM_STATE_NESTED_GUEST_MODE, 0);
+        assert_eq!(len_pre, X86_NESTED_STATE_HDR_LEN);
+        let cp_pre = m.checkpoint().unwrap();
+
+        // 2. Run L1 VMRUN -> L2 first `out 0xe9, 0x42` -> L0 exit while LIVE in GUEST_MODE.
+        let exit1 = m.vcpu.run().unwrap();
+        assert!(matches!(exit1, VcpuExit::IoOut(0xe9, data) if data == [0x42]));
+        let (flags_l2, len_l2) = nested_flags_and_len(&m);
+        assert_ne!(flags_l2 & KVM_STATE_NESTED_GUEST_MODE, 0);
+        assert_eq!(len_l2, X86_NESTED_STATE_VMCS12_LEN);
+        let cp_l2_1 = m.checkpoint().unwrap();
+        let rip_l2_1 = m.vcpu.get_regs().unwrap().rip;
+
+        // 3. Advance L2 to the second `out 0xe9, 0x43` (still LIVE in GUEST_MODE).
+        let exit2 = m.vcpu.run().unwrap();
+        assert!(matches!(exit2, VcpuExit::IoOut(0xe9, data) if data == [0x43]));
+        let (flags_l2_2, len_l2_2) = nested_flags_and_len(&m);
+        assert_ne!(flags_l2_2 & KVM_STATE_NESTED_GUEST_MODE, 0);
+        assert_eq!(len_l2_2, X86_NESTED_STATE_VMCS12_LEN);
+        assert!(m.vcpu.get_regs().unwrap().rip > rip_l2_1);
+
+        // 4. Live GUEST_MODE -> GUEST_MODE in-place rewind back to `cp_l2_1`:
+        //    must stay in GUEST_MODE at `rip_l2_1` and replay `out 0xe9, 0x43`.
+        m.rewind_local(cp_l2_1).unwrap();
+        let (flags_after_l2_rw, len_after_l2_rw) = nested_flags_and_len(&m);
+        assert_ne!(flags_after_l2_rw & KVM_STATE_NESTED_GUEST_MODE, 0);
+        assert_eq!(len_after_l2_rw, X86_NESTED_STATE_VMCS12_LEN);
+        assert_eq!(m.vcpu.get_regs().unwrap().rip, rip_l2_1);
+        let exit2_again = m.vcpu.run().unwrap();
+        assert!(matches!(exit2_again, VcpuExit::IoOut(0xe9, data) if data == [0x43]));
+
+        // 5. Stage-then-commit rejection while LIVE in GUEST_MODE: cross-vendor
+        //    VMX blob and missing nested_state must both fail before mutating
+        //    the live vCPU, leaving GUEST_MODE and RIP intact.
+        let (live_cpu, live_irq, live_dev) = m.state().unwrap();
+        let live_rip_before_err = m.vcpu.get_regs().unwrap().rip;
+        let mut bad_vmx_cpu = live_cpu.clone();
+        let mut vmx_hdr = vec![0u8; X86_NESTED_STATE_HDR_LEN];
+        vmx_hdr[2..4].copy_from_slice(&KVM_STATE_NESTED_FORMAT_VMX.to_le_bytes());
+        vmx_hdr[4..8].copy_from_slice(&(X86_NESTED_STATE_HDR_LEN as u32).to_le_bytes());
+        bad_vmx_cpu.nested_state = Some(vmx_hdr);
+        let vmx_err = m.apply_state(&bad_vmx_cpu, &live_irq, &live_dev).unwrap_err();
+        assert!(
+            vmx_err.to_string().contains("format"),
+            "unexpected error for cross-vendor nested state: {vmx_err:#}"
+        );
+        let mut missing_ns_cpu = live_cpu.clone();
+        missing_ns_cpu.nested_state = None;
+        let missing_err = m
+            .apply_state(&missing_ns_cpu, &live_irq, &live_dev)
+            .unwrap_err();
+        assert!(
+            missing_err.to_string().contains("missing required x86 nested"),
+            "unexpected error for missing nested state: {missing_err:#}"
+        );
+        let (flags_after_err, len_after_err) = nested_flags_and_len(&m);
+        assert_ne!(flags_after_err & KVM_STATE_NESTED_GUEST_MODE, 0);
+        assert_eq!(len_after_err, X86_NESTED_STATE_VMCS12_LEN);
+        assert_eq!(m.vcpu.get_regs().unwrap().rip, live_rip_before_err);
+
+        // 6. Live GUEST_MODE -> non-nested `cp_pre` in-place rewind:
+        //    must leave GUEST_MODE (header-only 128 bytes), reset the SVM MMU
+        //    so `vmcb01` does not spin on stale `nested_cr3`, restore L1 RIP,
+        //    and re-execute L1 VMRUN -> L2 `out 0xe9, 0x42`.
+        m.rewind_local(cp_pre).unwrap();
+        let (flags_after_pre, len_after_pre) = nested_flags_and_len(&m);
+        assert_eq!(flags_after_pre & KVM_STATE_NESTED_GUEST_MODE, 0);
+        assert_eq!(len_after_pre, X86_NESTED_STATE_HDR_LEN);
+        assert_eq!(m.vcpu.get_regs().unwrap().rip, L1_CODE_GPA);
+        let exit1_again = m.vcpu.run().unwrap();
+        assert!(matches!(exit1_again, VcpuExit::IoOut(0xe9, data) if data == [0x42]));
+        let (flags_reentered, len_reentered) = nested_flags_and_len(&m);
+        assert_ne!(flags_reentered & KVM_STATE_NESTED_GUEST_MODE, 0);
+        assert_eq!(len_reentered, X86_NESTED_STATE_VMCS12_LEN);
     }
 }

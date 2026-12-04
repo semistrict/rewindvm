@@ -533,9 +533,9 @@ rewind: a shell at step 2689 of d08ca83e53608e25; exit it to leave
 4
 ```
 
-Go programs see the extra CPUs too, and Go's garbage collector can then
-spin waiting for a thread that never runs. Run them with `GOGC=off` if they
-fit in the VM's memory.
+Go programs see the extra CPUs too; the guest kernel attaches deterministic
+yield uprobes to Go's background sweeper so garbage collection completes
+normally at `GOMAXPROCS` above 1 without `GOGC=off`.
 
 ## See where the time went
 

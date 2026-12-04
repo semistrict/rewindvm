@@ -376,9 +376,9 @@ $ printf 'nproc; echo $NIX_BUILD_CORES; exit\n' | rewind shell {{cores_run|short
 
 <!-- assert: test "$(tail -2 {{out:nproc}} | tr '\n' ' ')" = '4 4 ' -->
 
-Go programs see the extra CPUs too, and Go's garbage collector can then
-spin waiting for a thread that never runs. Run them with `GOGC=off` if they
-fit in the VM's memory.
+Go programs see the extra CPUs too; the guest kernel attaches deterministic
+yield uprobes to Go's background sweeper so garbage collection completes
+normally at `GOMAXPROCS` above 1 without `GOGC=off`.
 
 ## See where the time went
 

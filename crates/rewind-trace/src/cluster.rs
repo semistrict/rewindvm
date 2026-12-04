@@ -213,8 +213,8 @@ pub struct NodeSpecFile {
     /// Mount point inside the guest for the virtual disk (default `"/data"` when `disk_mib` or `disk_image` is set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_mount: Option<String>,
-    /// Enable nested hardware virtualization (EL2 + GICv3 on Apple Silicon HVF)
-    /// so the guest exposes `/dev/kvm`.
+    /// Enable nested hardware virtualization (EL2 + GICv3 on Apple Silicon HVF,
+    /// or VMX/SVM on x86_64 Linux KVM) so the guest exposes `/dev/kvm`.
     #[serde(default)]
     pub nested_kvm: bool,
     #[serde(default)]
@@ -299,6 +299,12 @@ pub struct ClusterNodeManifest {
     pub disk_mount: Option<String>,
     #[serde(default)]
     pub nested_kvm: bool,
+    /// Whether x86_64 nested KVM (VMX/SVM + `kvm_nested_state`) is enabled for
+    /// this node. False for legacy x86_64 manifests recorded before x86_64
+    /// nested KVM existed (where `nested_kvm` was ignored) and for non-x86_64
+    /// recordings.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub x86_nested_kvm: bool,
     /// Whether the node has a coverage region (`/dev/rewind-cov`). False for
     /// nodes recorded before it existed.
     #[serde(default)]

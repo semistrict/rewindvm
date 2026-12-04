@@ -82,6 +82,18 @@ impl Keyframe {
     pub fn set_virtio_state(&mut self, virtio: crate::virtio_mmio::VirtioDevicesSnapshot) {
         self.devices.virtio = virtio;
     }
+
+    /// Out-of-band x86_64 KVM nested state (unused on ARM64 KVM; kept for
+    /// cross-platform envelope codec parity).
+    pub fn nested_state(&self) -> Option<&[u8]> {
+        self.devices.nested_state.as_deref()
+    }
+
+    /// Replaces the out-of-band x86_64 KVM nested state after decoding a
+    /// versioned envelope.
+    pub fn set_nested_state(&mut self, nested_state: Option<Vec<u8>>) {
+        self.devices.nested_state = nested_state;
+    }
 }
 
 /// Complete architectural ARM64 vCPU state captured from Linux KVM.
@@ -105,6 +117,10 @@ pub(crate) struct DeviceState {
     /// so historical keyframes remain byte-for-byte decodable.
     #[serde(skip)]
     pub(crate) virtio: crate::virtio_mmio::VirtioDevicesSnapshot,
+    /// Out-of-band x86_64 nested KVM state (unused on ARM64 KVM; kept for
+    /// cross-platform envelope codec parity).
+    #[serde(skip)]
+    pub(crate) nested_state: Option<Vec<u8>>,
 }
 
 #[cfg(not(test))]
@@ -880,6 +896,7 @@ impl Machine {
                     .as_ref()
                     .map(crate::virtio_rng::VirtioRng::snapshot),
             },
+            nested_state: None,
         };
         let irqchips = if let Some(gic) = self.gic.as_ref() {
             vec![capture_gic_v3(gic, &self.vcpu)?]
@@ -990,6 +1007,9 @@ impl Machine {
             && !blob.is_empty()
         {
             validate_gic_v3(gic, blob)?;
+        }
+        if devices.nested_state.is_some() {
+            bail!("cannot restore x86 nested KVM state onto an ARM64 KVM machine");
         }
         devices.virtio.validate()?;
         if let Some(saved) = devices.virtio.fs.as_ref() {

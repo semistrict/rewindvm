@@ -100,6 +100,24 @@ const MSR_NAMES: &[(u32, &str)] = &[
     (0x176, "SYSENTER_EIP"),
     (0x277, "PAT"),
     (0x345, "PERF_CAPABILITIES"),
+    (0x480, "VMX_BASIC"),
+    (0x481, "VMX_PINBASED_CTLS"),
+    (0x482, "VMX_PROCBASED_CTLS"),
+    (0x483, "VMX_EXIT_CTLS"),
+    (0x484, "VMX_ENTRY_CTLS"),
+    (0x485, "VMX_MISC"),
+    (0x486, "VMX_CR0_FIXED0"),
+    (0x487, "VMX_CR0_FIXED1"),
+    (0x488, "VMX_CR4_FIXED0"),
+    (0x489, "VMX_CR4_FIXED1"),
+    (0x48a, "VMX_VMCS_ENUM"),
+    (0x48b, "VMX_PROCBASED_CTLS2"),
+    (0x48c, "VMX_EPT_VPID_CAP"),
+    (0x48d, "VMX_TRUE_PINBASED_CTLS"),
+    (0x48e, "VMX_TRUE_PROCBASED_CTLS"),
+    (0x48f, "VMX_TRUE_EXIT_CTLS"),
+    (0x490, "VMX_TRUE_ENTRY_CTLS"),
+    (0x491, "VMX_VMFUNC"),
     (0x6e0, "TSC_DEADLINE"),
     (0xc000_0080, "EFER"),
     (0xc000_0081, "STAR"),
@@ -110,6 +128,8 @@ const MSR_NAMES: &[(u32, &str)] = &[
     (0xc000_0101, "GS_BASE"),
     (0xc000_0102, "KERNEL_GS_BASE"),
     (0xc000_0103, "TSC_AUX"),
+    (0xc001_0114, "VM_CR"),
+    (0xc001_0117, "VM_HSAVE_PA"),
     (0x4000_0010, "Hyper-V VP runtime"),
     (0x4000_0020, "Hyper-V reference counter"),
     (0x4000_0022, "Hyper-V TSC frequency"),
@@ -224,6 +244,9 @@ impl Keyframe {
         fields.push(("DR7".into(), d.dr7.to_le_bytes().to_vec()));
         let mp = unpod::<kvm_mp_state>(&c.mp_state)?;
         fields.push(("run state".into(), mp.mp_state.to_le_bytes().to_vec()));
+        if let Some(nested) = c.nested_state.as_deref() {
+            fields.push(("nested KVM state".into(), nested.to_vec()));
+        }
 
         // The interrupt controllers, as KVM lays them out.
         for (chip, bytes) in ["PIC (master)", "PIC (slave)", "IO-APIC"]

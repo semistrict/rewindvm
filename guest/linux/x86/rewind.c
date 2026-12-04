@@ -94,6 +94,11 @@ static u64 rewind_clock_read(struct clocksource *cs)
 	return rewind_common_clock_read();
 }
 
+u64 rewind_kvm_tsc_read(void)
+{
+	return rewind_clock_read(NULL);
+}
+
 static struct clocksource rewind_clocksource = {
 	.name	= "rewind",
 	.rating	= 400,

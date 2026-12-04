@@ -19,6 +19,7 @@
 #include <linux/console.h>
 #include <linux/cpumask.h>
 #include <linux/delay.h>
+#include <linux/elf.h>
 #include <linux/err.h>
 #include <linux/fcntl.h>
 #include <linux/file.h>
@@ -47,6 +48,10 @@
 #include <linux/tty_driver.h>
 #include <linux/uaccess.h>
 #include <linux/umh.h>
+#ifdef CONFIG_UPROBES
+#include <linux/unaligned.h>
+#include <linux/uprobes.h>
+#endif
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
@@ -209,6 +214,16 @@ static void rewind_io_append(u8 kind, struct file *file, const void *data,
 }
 
 /*
+ * Kernel-entry clock: a task spinning on non-exiting syscalls (such as
+ * epoll_wait(..., 0), poll(0), getpid(), or non-blocking read()) would never
+ * advance virtual time or yield the single vCPU. After this many consecutive
+ * syscalls without a monitor exit, yield() deterministically so virtual time
+ * moves and runnable or sleeping peer threads can make progress.
+ */
+#define REWIND_SYSCALL_YIELD_BUDGET	1024U
+static u32 rewind_syscalls_since_exit;
+
+/*
  * Write one record to the monitor. The record is assembled in a single
  * static buffer with interrupts off: the vCPU is the only CPU, and nothing
  * in this kernel raises an NMI, so nothing else can touch the buffer
@@ -235,6 +250,7 @@ void rewind_emit(u16 kind, u16 flags, u32 pid, u32 tid, u32 aux,
 	if (blen)
 		memcpy(rec->data + alen, b, blen);
 	rewind_arch_emit(__pa_symbol(rewind_buf));
+	WRITE_ONCE(rewind_syscalls_since_exit, 0);
 	local_irq_restore(irqflags);
 	rewind_arch_after_emit();
 }
@@ -324,6 +340,7 @@ u64 rewind_common_clock_read(void)
  */
 void rewind_yield(void)
 {
+	WRITE_ONCE(rewind_syscalls_since_exit, 0);
 	if (rewind_running)
 		rewind_arch_yield();
 }
@@ -554,6 +571,950 @@ const struct cpumask *rewind_fold_cpus(const struct cpumask *mask)
  * what the guest does, beyond the exit each record costs.
  */
 
+#ifdef CONFIG_UPROBES
+/*
+ * Go garbage collector background sweeper yield probes.
+ *
+ * At GOMAXPROCS > 1 on a single vCPU, Go's bgsweep goroutine can spin in user
+ * space without system calls when another thread holds sweep.active and
+ * sched.npidle > 0 causes goschedIfBusy() to return without yielding. Attaching
+ * kernel uprobes to runtime.freeSomeWbufs and runtime.goschedIfBusy on Go
+ * ELF64 binaries turns each spin iteration into a deterministic yield() (one
+ * rewind_yield() exit plus scheduler handoff) with zero PMU or wall-clock
+ * dependence.
+ */
+
+#define REWIND_GO_MAX_PROBES		2
+#define REWIND_GO_PCLN_MAGIC_118	0xfffffff0U
+#define REWIND_GO_PCLN_MAGIC_120	0xfffffff1U
+#define REWIND_R_X86_64_RELATIVE	8U
+#define REWIND_R_AARCH64_RELATIVE	1027U
+#define REWIND_GO_CHUNK			4096U
+#define REWIND_GO_MODDATA_WORDS		24U
+#define REWIND_GO_MODDATA_BYTES		(REWIND_GO_MODDATA_WORDS * sizeof(u64))
+#define REWIND_GO_MAX_CANDS		16U
+
+struct rewind_gopclnhdr {
+	u32 magic;
+	u8 pad1;
+	u8 pad2;
+	u8 min_lc;
+	u8 ptr_size;
+	u64 nfunc;
+	u64 nfiles;
+	u64 text_start;
+	u64 funcname_off;
+	u64 cu_off;
+	u64 filetab_off;
+	u64 pctab_off;
+	u64 pcln_off;
+} __packed;
+
+struct rewind_go_sec {
+	u64 addr;
+	u64 off;
+	u64 size;
+	bool present;
+};
+
+struct rewind_go_entry {
+	struct list_head list;
+	struct inode *inode;
+	struct uprobe *uprobes[REWIND_GO_MAX_PROBES];
+	struct uprobe_consumer ucs[REWIND_GO_MAX_PROBES];
+	unsigned int nr_uprobes;
+	atomic_t refs;
+};
+
+struct rewind_go_proc {
+	struct list_head list;
+	pid_t tgid;
+	struct rewind_go_entry *entry;
+	union {
+		struct callback_head tw;
+		struct work_struct work;
+	};
+};
+
+struct rewind_go_exec_ctx {
+	struct callback_head tw;
+	struct file *file;
+};
+
+static const char *const rewind_go_targets[REWIND_GO_MAX_PROBES] = {
+	"runtime.freeSomeWbufs",
+	"runtime.goschedIfBusy",
+};
+
+static DEFINE_MUTEX(rewind_go_lock);
+static DEFINE_SPINLOCK(rewind_go_proc_lock);
+static LIST_HEAD(rewind_go_entries);
+static LIST_HEAD(rewind_go_procs);
+static atomic_t rewind_go_active = ATOMIC_INIT(0);
+
+static void rewind_unlock(struct mutex *lock);
+
+static int rewind_go_yield_handler(struct uprobe_consumer *uc,
+				   struct pt_regs *regs, __u64 *data)
+{
+	yield();
+	return 0;
+}
+
+static bool rewind_read_exact(struct file *file, void *buf, size_t len,
+			      loff_t pos)
+{
+	ssize_t n = kernel_read(file, buf, len, &pos);
+
+	return n == (ssize_t)len;
+}
+
+static bool rewind_sec_name_eq(struct file *file, u64 str_off, u64 str_size,
+			       u32 name_idx, const char *want)
+{
+	char tmp[32];
+	size_t want_len = strlen(want);
+
+	if (want_len + 1 > sizeof(tmp) || want_len + 1 > str_size ||
+	    (u64)name_idx > str_size - (want_len + 1))
+		return false;
+	if (!rewind_read_exact(file, tmp, want_len + 1, str_off + name_idx))
+		return false;
+	return memcmp(tmp, want, want_len + 1) == 0;
+}
+
+static u64 rewind_go_check_moduledata(const u8 *buf, u64 pcln_addr,
+				      const struct rewind_gopclnhdr *hdr)
+{
+	u64 minpc, maxpc;
+
+	if (get_unaligned_le64(buf) != pcln_addr)
+		return 0;
+	if (get_unaligned_le64(buf + 8) != pcln_addr + hdr->funcname_off)
+		return 0;
+	if (get_unaligned_le64(buf + 32) != pcln_addr + hdr->cu_off)
+		return 0;
+	if (get_unaligned_le64(buf + 56) != pcln_addr + hdr->filetab_off)
+		return 0;
+	if (get_unaligned_le64(buf + 128) != pcln_addr + hdr->pcln_off)
+		return 0;
+	if (get_unaligned_le64(buf + 136) != hdr->nfunc + 1)
+		return 0;
+
+	minpc = get_unaligned_le64(buf + 160);
+	maxpc = get_unaligned_le64(buf + 168);
+	return (minpc != 0 && minpc < maxpc) ? minpc : 0;
+}
+
+/*
+ * Locate runtime.moduledata in PIE binaries using at most two linear passes
+ * over .rela.dyn: first collect offsets whose relative addend points at
+ * .gopclntab, then read those 192-byte slices and apply matching relocations
+ * in a single second pass.
+ */
+static u64 rewind_go_find_moduledata_rela(struct file *file,
+					  const struct rewind_go_sec *secs,
+					  unsigned int nr_secs,
+					  const struct rewind_go_sec *rela,
+					  u64 pcln_addr,
+					  const struct rewind_gopclnhdr *hdr)
+{
+	struct elf64_rela *ents;
+	u8 *cand_bufs = NULL;
+	u64 cand_vaddr[REWIND_GO_MAX_CANDS];
+	u64 cand_foff[REWIND_GO_MAX_CANDS];
+	unsigned int nr_cands = 0, c;
+	u64 pos = 0, result = 0;
+
+	if (!rela->present || rela->size < sizeof(*ents) ||
+	    rela->size > (16ULL << 20))
+		return 0;
+
+	ents = kmalloc(REWIND_GO_CHUNK, GFP_KERNEL);
+	if (!ents)
+		return 0;
+
+	while (pos < rela->size && nr_cands < REWIND_GO_MAX_CANDS) {
+		size_t todo = min_t(u64, REWIND_GO_CHUNK, rela->size - pos);
+		size_t count = todo / sizeof(*ents);
+		size_t i;
+
+		if (count == 0)
+			break;
+		if (!rewind_read_exact(file, ents, count * sizeof(*ents),
+				       rela->off + pos))
+			break;
+		for (i = 0; i < count && nr_cands < REWIND_GO_MAX_CANDS; i++) {
+			u32 rtype = ELF64_R_TYPE(ents[i].r_info);
+			u64 roff = ents[i].r_offset;
+			unsigned int s;
+
+			if ((rtype != REWIND_R_X86_64_RELATIVE &&
+			     rtype != REWIND_R_AARCH64_RELATIVE) ||
+			    (u64)ents[i].r_addend != pcln_addr)
+				continue;
+
+			for (s = 0; s < nr_secs; s++) {
+				u64 rel;
+				bool dup = false;
+
+				if (!secs[s].present ||
+				    secs[s].size < REWIND_GO_MODDATA_BYTES ||
+				    secs[s].size > (8ULL << 20))
+					continue;
+				if (roff < secs[s].addr ||
+				    roff - secs[s].addr >
+				    secs[s].size - REWIND_GO_MODDATA_BYTES)
+					continue;
+				rel = roff - secs[s].addr;
+				for (c = 0; c < nr_cands; c++) {
+					if (cand_vaddr[c] == roff) {
+						dup = true;
+						break;
+					}
+				}
+				if (!dup) {
+					cand_vaddr[nr_cands] = roff;
+					cand_foff[nr_cands] = secs[s].off + rel;
+					nr_cands++;
+				}
+				break;
+			}
+		}
+		pos += count * sizeof(*ents);
+	}
+
+	if (nr_cands == 0)
+		goto out;
+
+	cand_bufs = kmalloc_array(nr_cands, REWIND_GO_MODDATA_BYTES,
+				  GFP_KERNEL);
+	if (!cand_bufs)
+		goto out;
+
+	for (c = 0; c < nr_cands; c++) {
+		if (!rewind_read_exact(file,
+				       cand_bufs + c * REWIND_GO_MODDATA_BYTES,
+				       REWIND_GO_MODDATA_BYTES, cand_foff[c]))
+			memset(cand_bufs + c * REWIND_GO_MODDATA_BYTES, 0,
+			       REWIND_GO_MODDATA_BYTES);
+	}
+
+	pos = 0;
+	while (pos < rela->size) {
+		size_t todo = min_t(u64, REWIND_GO_CHUNK, rela->size - pos);
+		size_t count = todo / sizeof(*ents);
+		size_t i;
+
+		if (count == 0)
+			break;
+		if (!rewind_read_exact(file, ents, count * sizeof(*ents),
+				       rela->off + pos))
+			break;
+		for (i = 0; i < count; i++) {
+			u32 rtype = ELF64_R_TYPE(ents[i].r_info);
+			u64 roff = ents[i].r_offset;
+
+			if (rtype != REWIND_R_X86_64_RELATIVE &&
+			    rtype != REWIND_R_AARCH64_RELATIVE)
+				continue;
+			for (c = 0; c < nr_cands; c++) {
+				u64 base = cand_vaddr[c];
+
+				if (roff < base ||
+				    roff - base >
+				    REWIND_GO_MODDATA_BYTES - sizeof(u64))
+					continue;
+				put_unaligned_le64((u64)ents[i].r_addend,
+						   cand_bufs +
+						   c * REWIND_GO_MODDATA_BYTES +
+						   (roff - base));
+			}
+		}
+		pos += count * sizeof(*ents);
+	}
+
+	for (c = 0; c < nr_cands; c++) {
+		result = rewind_go_check_moduledata(
+				cand_bufs + c * REWIND_GO_MODDATA_BYTES,
+				pcln_addr, hdr);
+		if (result != 0)
+			break;
+	}
+out:
+	kfree(cand_bufs);
+	kfree(ents);
+	return result;
+}
+
+static u64 rewind_go_find_moduledata_raw(struct file *file,
+					 const struct rewind_go_sec *sec,
+					 u64 pcln_addr,
+					 const struct rewind_gopclnhdr *hdr)
+{
+	u8 *buf;
+	u64 pos = 0;
+	u64 result = 0;
+	size_t step = REWIND_GO_CHUNK - REWIND_GO_MODDATA_BYTES;
+
+	if (!sec->present || sec->size < REWIND_GO_MODDATA_BYTES ||
+	    sec->size > (8ULL << 20))
+		return 0;
+
+	buf = kmalloc(REWIND_GO_CHUNK, GFP_KERNEL);
+	if (!buf)
+		return 0;
+
+	while (pos < sec->size) {
+		size_t len = min_t(u64, REWIND_GO_CHUNK, sec->size - pos);
+		size_t off;
+
+		if (len < REWIND_GO_MODDATA_BYTES)
+			break;
+		if (!rewind_read_exact(file, buf, len, sec->off + pos))
+			break;
+
+		for (off = 0; off + REWIND_GO_MODDATA_BYTES <= len; off += 8) {
+			result = rewind_go_check_moduledata(buf + off,
+							    pcln_addr, hdr);
+			if (result != 0)
+				goto out;
+		}
+		if (pos + len >= sec->size)
+			break;
+		pos += step;
+	}
+out:
+	kfree(buf);
+	return result;
+}
+
+static void rewind_go_find_funcname_offs(struct file *file, u64 base, u64 len,
+					 s32 name_offs[REWIND_GO_MAX_PROBES])
+{
+	u8 *buf;
+	u64 pos = 0;
+	const size_t overlap = 64;
+	unsigned int i, found = 0;
+
+	for (i = 0; i < REWIND_GO_MAX_PROBES; i++)
+		name_offs[i] = -1;
+	if (len == 0 || len > (32ULL << 20))
+		return;
+
+	buf = kmalloc(REWIND_GO_CHUNK, GFP_KERNEL);
+	if (!buf)
+		return;
+
+	while (pos < len && found < REWIND_GO_MAX_PROBES) {
+		size_t chunk = min_t(u64, REWIND_GO_CHUNK, len - pos);
+		size_t off;
+
+		if (!rewind_read_exact(file, buf, chunk, base + pos))
+			break;
+
+		for (off = 0; off < chunk && found < REWIND_GO_MAX_PROBES; off++) {
+			if (pos + off > 0 && (off == 0 || buf[off - 1] != '\0'))
+				continue;
+			for (i = 0; i < REWIND_GO_MAX_PROBES; i++) {
+				size_t tlen;
+
+				if (name_offs[i] >= 0)
+					continue;
+				tlen = strlen(rewind_go_targets[i]);
+				if (off + tlen + 1 > chunk)
+					continue;
+				if (memcmp(buf + off, rewind_go_targets[i],
+					   tlen + 1) == 0) {
+					name_offs[i] = (s32)(pos + off);
+					found++;
+					break;
+				}
+			}
+		}
+		if (pos + chunk >= len)
+			break;
+		pos += chunk - overlap;
+	}
+	kfree(buf);
+}
+
+static bool rewind_go_vaddr_to_foff(struct file *file,
+				    const struct elf64_hdr *ehdr,
+				    u64 file_size, u64 vaddr, loff_t *out)
+{
+	struct elf64_phdr ph;
+	u64 ph_bytes;
+	u16 i;
+
+	if (ehdr->e_phentsize != sizeof(ph) || ehdr->e_phnum > 128)
+		return false;
+	ph_bytes = (u64)ehdr->e_phnum * sizeof(ph);
+	if (ehdr->e_phoff > file_size || ph_bytes > file_size - ehdr->e_phoff)
+		return false;
+
+	for (i = 0; i < ehdr->e_phnum; i++) {
+		u64 ph_off = ehdr->e_phoff + (u64)i * sizeof(ph);
+
+		if (!rewind_read_exact(file, &ph, sizeof(ph), ph_off))
+			return false;
+		if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_X))
+			continue;
+		if (vaddr >= ph.p_vaddr &&
+		    vaddr - ph.p_vaddr < ph.p_filesz) {
+			u64 rel = vaddr - ph.p_vaddr;
+
+			if (ph.p_offset <= file_size &&
+			    rel < file_size - ph.p_offset) {
+				u64 foff = ph.p_offset + rel;
+
+				if (IS_ALIGNED(foff, UPROBE_SWBP_INSN_SIZE)) {
+					*out = (loff_t)foff;
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+static unsigned int rewind_go_find_symtab_vaddrs(struct file *file,
+						 const struct rewind_go_sec *symtab,
+						 const struct rewind_go_sec *strtab,
+						 u64 vaddrs[REWIND_GO_MAX_PROBES])
+{
+	struct elf64_sym *syms;
+	u64 pos = 0;
+	unsigned int found = 0, i;
+
+	for (i = 0; i < REWIND_GO_MAX_PROBES; i++)
+		vaddrs[i] = 0;
+	if (!symtab->present || !strtab->present ||
+	    symtab->size > (32ULL << 20))
+		return 0;
+
+	syms = kmalloc(REWIND_GO_CHUNK, GFP_KERNEL);
+	if (!syms)
+		return 0;
+
+	while (pos < symtab->size && found < REWIND_GO_MAX_PROBES) {
+		size_t todo = min_t(u64, REWIND_GO_CHUNK, symtab->size - pos);
+		size_t count = todo / sizeof(*syms);
+		size_t j;
+
+		if (count == 0)
+			break;
+		if (!rewind_read_exact(file, syms, count * sizeof(*syms),
+				       symtab->off + pos))
+			break;
+		for (j = 0; j < count && found < REWIND_GO_MAX_PROBES; j++) {
+			if (ELF64_ST_TYPE(syms[j].st_info) != STT_FUNC ||
+			    syms[j].st_value == 0)
+				continue;
+			for (i = 0; i < REWIND_GO_MAX_PROBES; i++) {
+				if (vaddrs[i] != 0)
+					continue;
+				if (rewind_sec_name_eq(file, strtab->off,
+						       strtab->size,
+						       syms[j].st_name,
+						       rewind_go_targets[i])) {
+					vaddrs[i] = syms[j].st_value;
+					found++;
+					break;
+				}
+			}
+		}
+		pos += count * sizeof(*syms);
+	}
+	kfree(syms);
+	return found;
+}
+
+static unsigned int rewind_go_find_probes(struct file *file,
+					  loff_t offsets[REWIND_GO_MAX_PROBES])
+{
+	struct elf64_hdr ehdr;
+	struct elf64_shdr shstr, sh;
+	struct rewind_go_sec pcln = {}, text = {}, gomod = {}, noptr = {};
+	struct rewind_go_sec data = {}, rela = {}, symtab = {}, strtab = {};
+	struct rewind_gopclnhdr hdr;
+	bool has_interp = false;
+	loff_t raw_size = i_size_read(file_inode(file));
+	u64 file_size, sh_bytes;
+	u64 vaddrs[REWIND_GO_MAX_PROBES] = {};
+	u64 text_base = 0;
+	s32 name_offs[REWIND_GO_MAX_PROBES];
+	unsigned int nr_out = 0, i;
+	u16 s;
+
+	if (raw_size < (loff_t)sizeof(ehdr))
+		return 0;
+	file_size = (u64)raw_size;
+	if (!rewind_read_exact(file, &ehdr, sizeof(ehdr), 0))
+		return 0;
+	if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
+	    ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+	    ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
+	    (ehdr.e_type != ET_EXEC && ehdr.e_type != ET_DYN))
+		return 0;
+	if (ehdr.e_shentsize != sizeof(sh) || ehdr.e_shnum == 0 ||
+	    ehdr.e_shnum > 4096 || ehdr.e_shstrndx >= ehdr.e_shnum)
+		return 0;
+	sh_bytes = (u64)ehdr.e_shnum * sizeof(sh);
+	if (ehdr.e_shoff > file_size || sh_bytes > file_size - ehdr.e_shoff)
+		return 0;
+	if (!rewind_read_exact(file, &shstr, sizeof(shstr),
+			       ehdr.e_shoff + (u64)ehdr.e_shstrndx * sizeof(sh)))
+		return 0;
+	if (shstr.sh_offset > file_size ||
+	    shstr.sh_size > file_size - shstr.sh_offset)
+		return 0;
+
+	for (s = 0; s < ehdr.e_shnum; s++) {
+		if (!rewind_read_exact(file, &sh, sizeof(sh),
+				       ehdr.e_shoff + (u64)s * sizeof(sh)))
+			return 0;
+		if (sh.sh_offset > file_size ||
+		    sh.sh_size > file_size - sh.sh_offset)
+			continue;
+		if (rewind_sec_name_eq(file, shstr.sh_offset, shstr.sh_size,
+				       sh.sh_name, ".gopclntab")) {
+			pcln = (struct rewind_go_sec){
+				sh.sh_addr, sh.sh_offset, sh.sh_size, true
+			};
+		} else if (rewind_sec_name_eq(file, shstr.sh_offset,
+					      shstr.sh_size, sh.sh_name,
+					      ".text")) {
+			text = (struct rewind_go_sec){
+				sh.sh_addr, sh.sh_offset, sh.sh_size, true
+			};
+		} else if (rewind_sec_name_eq(file, shstr.sh_offset,
+					      shstr.sh_size, sh.sh_name,
+					      ".go.module")) {
+			gomod = (struct rewind_go_sec){
+				sh.sh_addr, sh.sh_offset, sh.sh_size, true
+			};
+		} else if (rewind_sec_name_eq(file, shstr.sh_offset,
+					      shstr.sh_size, sh.sh_name,
+					      ".noptrdata")) {
+			noptr = (struct rewind_go_sec){
+				sh.sh_addr, sh.sh_offset, sh.sh_size, true
+			};
+		} else if (rewind_sec_name_eq(file, shstr.sh_offset,
+					      shstr.sh_size, sh.sh_name,
+					      ".data")) {
+			data = (struct rewind_go_sec){
+				sh.sh_addr, sh.sh_offset, sh.sh_size, true
+			};
+		} else if (sh.sh_type == SHT_RELA &&
+			   rewind_sec_name_eq(file, shstr.sh_offset,
+					      shstr.sh_size, sh.sh_name,
+					      ".rela.dyn")) {
+			rela = (struct rewind_go_sec){
+				sh.sh_addr, sh.sh_offset, sh.sh_size, true
+			};
+		} else if (sh.sh_type == SHT_SYMTAB &&
+			   rewind_sec_name_eq(file, shstr.sh_offset,
+					      shstr.sh_size, sh.sh_name,
+					      ".symtab")) {
+			symtab = (struct rewind_go_sec){
+				sh.sh_addr, sh.sh_offset, sh.sh_size, true
+			};
+			if (sh.sh_link < ehdr.e_shnum) {
+				struct elf64_shdr strsh;
+
+				if (rewind_read_exact(file, &strsh,
+						      sizeof(strsh),
+						      ehdr.e_shoff +
+						      (u64)sh.sh_link *
+						      sizeof(strsh)) &&
+				    strsh.sh_offset <= file_size &&
+				    strsh.sh_size <= file_size - strsh.sh_offset) {
+					strtab = (struct rewind_go_sec){
+						strsh.sh_addr, strsh.sh_offset,
+						strsh.sh_size, true
+					};
+				}
+			}
+		} else if (rewind_sec_name_eq(file, shstr.sh_offset,
+					      shstr.sh_size, sh.sh_name,
+					      ".interp")) {
+			has_interp = true;
+		}
+	}
+
+	if (!pcln.present || pcln.size < sizeof(hdr))
+		return 0;
+	if (!rewind_read_exact(file, &hdr, sizeof(hdr), pcln.off))
+		return 0;
+	if ((hdr.magic != REWIND_GO_PCLN_MAGIC_118 &&
+	     hdr.magic != REWIND_GO_PCLN_MAGIC_120) ||
+	    hdr.ptr_size != 8 || hdr.nfunc == 0 || hdr.nfunc > 500000)
+		return 0;
+
+	text_base = hdr.text_start;
+	if (text_base == 0 && rela.present) {
+		const struct rewind_go_sec secs[3] = { gomod, noptr, data };
+
+		text_base = rewind_go_find_moduledata_rela(file, secs,
+							   ARRAY_SIZE(secs),
+							   &rela, pcln.addr,
+							   &hdr);
+	}
+	if (text_base == 0)
+		text_base = rewind_go_find_moduledata_raw(file, &gomod,
+							  pcln.addr, &hdr);
+	if (text_base == 0)
+		text_base = rewind_go_find_moduledata_raw(file, &noptr,
+							  pcln.addr, &hdr);
+	if (text_base == 0)
+		text_base = rewind_go_find_moduledata_raw(file, &data,
+							  pcln.addr, &hdr);
+
+	if (text_base != 0 || (!has_interp && text.present)) {
+		u64 fn_end;
+		u64 ftab_off, ftab_bytes;
+		u32 *ftab_buf = NULL;
+		u8 *finfo_buf = NULL;
+		u64 finfo_base = 0;
+		size_t finfo_len = 0;
+		unsigned int want = 0, got = 0;
+		u64 idx;
+
+		if (text_base == 0)
+			text_base = text.addr;
+
+		fn_end = hdr.cu_off > hdr.funcname_off ?
+			 min(hdr.cu_off, pcln.size) : pcln.size;
+		if (hdr.funcname_off < fn_end)
+			rewind_go_find_funcname_offs(file,
+						     pcln.off + hdr.funcname_off,
+						     fn_end - hdr.funcname_off,
+						     name_offs);
+		else
+			for (i = 0; i < REWIND_GO_MAX_PROBES; i++)
+				name_offs[i] = -1;
+
+		for (i = 0; i < REWIND_GO_MAX_PROBES; i++)
+			if (name_offs[i] >= 0)
+				want++;
+
+		ftab_off = hdr.pcln_off;
+		ftab_bytes = hdr.nfunc * 8ULL;
+		if (want > 0 && ftab_off < pcln.size &&
+		    ftab_bytes <= pcln.size - ftab_off) {
+			ftab_buf = kmalloc(REWIND_GO_CHUNK, GFP_KERNEL);
+			finfo_buf = kmalloc(REWIND_GO_CHUNK, GFP_KERNEL);
+		}
+
+		for (idx = 0; ftab_buf && finfo_buf && idx < hdr.nfunc && got < want; ) {
+			size_t batch = min_t(u64, REWIND_GO_CHUNK / 8,
+					     hdr.nfunc - idx);
+			size_t b;
+
+			if (!rewind_read_exact(file, ftab_buf, batch * 8,
+					       pcln.off + ftab_off + idx * 8))
+				break;
+			for (b = 0; b < batch && got < want; b++) {
+				u32 entry_off = ftab_buf[b * 2];
+				u32 func_off = ftab_buf[b * 2 + 1];
+				u64 noff_pos;
+				s32 fname_off;
+
+				if ((u64)func_off + 8 > pcln.size - ftab_off)
+					continue;
+				noff_pos = pcln.off + ftab_off + (u64)func_off + 4;
+				if (finfo_len < 4 || noff_pos < finfo_base ||
+				    noff_pos - finfo_base > finfo_len - 4) {
+					size_t rlen = min_t(u64, REWIND_GO_CHUNK,
+							    (pcln.off + pcln.size) - noff_pos);
+
+					if (rlen < 4 ||
+					    !rewind_read_exact(file, finfo_buf,
+							       rlen, noff_pos))
+						continue;
+					finfo_base = noff_pos;
+					finfo_len = rlen;
+				}
+				fname_off = (s32)get_unaligned_le32(
+						finfo_buf + (noff_pos - finfo_base));
+				for (i = 0; i < REWIND_GO_MAX_PROBES; i++) {
+					if (vaddrs[i] == 0 &&
+					    name_offs[i] >= 0 &&
+					    fname_off == name_offs[i]) {
+						vaddrs[i] = text_base + entry_off;
+						got++;
+						break;
+					}
+				}
+			}
+			idx += batch;
+		}
+		kfree(ftab_buf);
+		kfree(finfo_buf);
+	}
+
+	if (vaddrs[0] == 0 && vaddrs[1] == 0)
+		rewind_go_find_symtab_vaddrs(file, &symtab, &strtab, vaddrs);
+
+	for (i = 0; i < REWIND_GO_MAX_PROBES; i++) {
+		loff_t foff;
+		unsigned int j;
+		bool dup = false;
+
+		if (vaddrs[i] == 0)
+			continue;
+		if (!rewind_go_vaddr_to_foff(file, &ehdr, file_size,
+					     vaddrs[i], &foff))
+			continue;
+		for (j = 0; j < nr_out; j++) {
+			if (offsets[j] == foff) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup)
+			offsets[nr_out++] = foff;
+	}
+	return nr_out;
+}
+
+static void rewind_go_entry_put_locked(struct rewind_go_entry *entry)
+{
+	unsigned int i;
+
+	if (!atomic_dec_and_test(&entry->refs))
+		return;
+	list_del(&entry->list);
+	for (i = 0; i < entry->nr_uprobes; i++)
+		uprobe_unregister_nosync(entry->uprobes[i], &entry->ucs[i]);
+	if (entry->nr_uprobes > 0)
+		uprobe_unregister_sync();
+	iput(entry->inode);
+	kfree(entry);
+}
+
+static void rewind_go_detach_tgid_locked(pid_t tgid)
+{
+	struct rewind_go_proc *proc, *found = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&rewind_go_proc_lock, flags);
+	list_for_each_entry(proc, &rewind_go_procs, list) {
+		if (proc->tgid == tgid) {
+			list_del(&proc->list);
+			atomic_dec(&rewind_go_active);
+			found = proc;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&rewind_go_proc_lock, flags);
+
+	if (found) {
+		rewind_go_entry_put_locked(found->entry);
+		kfree(found);
+	}
+}
+
+static void rewind_go_exec_work(struct callback_head *tw)
+{
+	struct rewind_go_exec_ctx *ctx =
+		container_of(tw, struct rewind_go_exec_ctx, tw);
+	struct file *file = ctx->file;
+	struct inode *inode = d_real_inode(file_dentry(file));
+	struct rewind_go_entry *entry = NULL, *cur;
+	struct rewind_go_proc *proc;
+	loff_t offsets[REWIND_GO_MAX_PROBES];
+	unsigned int nr = 0, i;
+	unsigned long flags;
+
+	kfree(ctx);
+
+	mutex_lock(&rewind_go_lock);
+	rewind_go_detach_tgid_locked(current->tgid);
+	if (current->flags & PF_EXITING) {
+		rewind_unlock(&rewind_go_lock);
+		fput(file);
+		return;
+	}
+
+	list_for_each_entry(cur, &rewind_go_entries, list) {
+		if (cur->inode == inode) {
+			atomic_inc(&cur->refs);
+			entry = cur;
+			break;
+		}
+	}
+
+	if (!entry) {
+		nr = rewind_go_find_probes(file, offsets);
+		if (nr > 0) {
+			struct inode *pinned = igrab(inode);
+
+			if (pinned) {
+				entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+				if (!entry) {
+					iput(pinned);
+				} else {
+					entry->inode = pinned;
+					atomic_set(&entry->refs, 1);
+					for (i = 0; i < nr; i++) {
+						struct uprobe *u;
+
+						entry->ucs[entry->nr_uprobes].handler =
+							rewind_go_yield_handler;
+						u = uprobe_register(pinned,
+								    offsets[i],
+								    0,
+								    &entry->ucs[entry->nr_uprobes]);
+						if (!IS_ERR(u))
+							entry->uprobes[entry->nr_uprobes++] = u;
+					}
+					if (entry->nr_uprobes == 0) {
+						iput(pinned);
+						kfree(entry);
+						entry = NULL;
+					} else {
+						list_add(&entry->list,
+							 &rewind_go_entries);
+					}
+				}
+			}
+		}
+	}
+
+	if (entry) {
+		proc = kmalloc(sizeof(*proc), GFP_KERNEL);
+		if (proc) {
+			proc->tgid = current->tgid;
+			proc->entry = entry;
+			spin_lock_irqsave(&rewind_go_proc_lock, flags);
+			list_add(&proc->list, &rewind_go_procs);
+			atomic_inc(&rewind_go_active);
+			spin_unlock_irqrestore(&rewind_go_proc_lock, flags);
+		} else {
+			rewind_go_entry_put_locked(entry);
+		}
+	}
+	rewind_unlock(&rewind_go_lock);
+	fput(file);
+}
+
+static void rewind_go_exit_work(struct callback_head *tw)
+{
+	struct rewind_go_proc *proc =
+		container_of(tw, struct rewind_go_proc, tw);
+
+	mutex_lock(&rewind_go_lock);
+	rewind_go_entry_put_locked(proc->entry);
+	rewind_unlock(&rewind_go_lock);
+	kfree(proc);
+}
+
+static void rewind_go_exit_work_fallback(struct work_struct *work)
+{
+	struct rewind_go_proc *proc =
+		container_of(work, struct rewind_go_proc, work);
+
+	mutex_lock(&rewind_go_lock);
+	rewind_go_entry_put_locked(proc->entry);
+	rewind_unlock(&rewind_go_lock);
+	kfree(proc);
+}
+
+static void rewind_go_on_exec(struct task_struct *p, struct linux_binprm *bprm)
+{
+	struct rewind_go_exec_ctx *ctx;
+
+	if (!bprm->file || !S_ISREG(file_inode(bprm->file)->i_mode))
+		return;
+	ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
+	if (!ctx)
+		return;
+	init_task_work(&ctx->tw, rewind_go_exec_work);
+	ctx->file = get_file(bprm->file);
+	if (task_work_add(p, &ctx->tw, TWA_RESUME)) {
+		fput(ctx->file);
+		kfree(ctx);
+	}
+}
+
+static void rewind_go_on_fork(struct task_struct *parent,
+			      struct task_struct *child)
+{
+	struct rewind_go_proc *cur, *copy;
+	struct rewind_go_entry *entry = NULL;
+	unsigned long flags;
+
+	if (child->tgid == parent->tgid ||
+	    atomic_read(&rewind_go_active) == 0)
+		return;
+
+	spin_lock_irqsave(&rewind_go_proc_lock, flags);
+	list_for_each_entry(cur, &rewind_go_procs, list) {
+		if (cur->tgid == parent->tgid) {
+			entry = cur->entry;
+			atomic_inc(&entry->refs);
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&rewind_go_proc_lock, flags);
+
+	if (!entry)
+		return;
+
+	copy = kmalloc(sizeof(*copy), GFP_ATOMIC);
+	if (!copy) {
+		/*
+		 * Rare OOM during fork: keep entry pinned rather than freeing
+		 * an active uprobe from atomic context.
+		 */
+		return;
+	}
+	copy->tgid = child->tgid;
+	copy->entry = entry;
+	spin_lock_irqsave(&rewind_go_proc_lock, flags);
+	list_add(&copy->list, &rewind_go_procs);
+	atomic_inc(&rewind_go_active);
+	spin_unlock_irqrestore(&rewind_go_proc_lock, flags);
+}
+
+static void rewind_go_on_exit(struct task_struct *p, bool group_dead)
+{
+	struct rewind_go_proc *cur, *found = NULL;
+	unsigned long flags;
+
+	if (!group_dead || atomic_read(&rewind_go_active) == 0)
+		return;
+
+	spin_lock_irqsave(&rewind_go_proc_lock, flags);
+	list_for_each_entry(cur, &rewind_go_procs, list) {
+		if (cur->tgid == p->tgid) {
+			list_del(&cur->list);
+			atomic_dec(&rewind_go_active);
+			found = cur;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&rewind_go_proc_lock, flags);
+
+	if (!found)
+		return;
+
+	init_task_work(&found->tw, rewind_go_exit_work);
+	if (task_work_add(p, &found->tw, TWA_NONE)) {
+		INIT_WORK(&found->work, rewind_go_exit_work_fallback);
+		schedule_work(&found->work);
+	}
+}
+#else
+static inline void rewind_go_on_exec(struct task_struct *p,
+				     struct linux_binprm *bprm) {}
+static inline void rewind_go_on_fork(struct task_struct *parent,
+				     struct task_struct *child) {}
+static inline void rewind_go_on_exit(struct task_struct *p, bool group_dead) {}
+#endif
+
 static void rewind_probe_exec(void *data, struct task_struct *p,
 			      pid_t old_pid, struct linux_binprm *bprm)
 {
@@ -574,6 +1535,7 @@ static void rewind_probe_exec(void *data, struct task_struct *p,
 
 	rewind_emit(REWIND_EV_EXEC, 0, p->tgid, p->pid, old_pid,
 		    bprm->filename, strlen(bprm->filename) + 1, args, len);
+	rewind_go_on_exec(p, bprm);
 }
 
 static void rewind_probe_fork(void *data, struct task_struct *parent,
@@ -585,6 +1547,7 @@ static void rewind_probe_fork(void *data, struct task_struct *parent,
 	child->rewind_sc_count = 0;
 	rewind_emit(REWIND_EV_FORK, flags, parent->tgid, parent->pid,
 		    child->pid, NULL, 0, NULL, 0);
+	rewind_go_on_fork(parent, child);
 }
 
 /*
@@ -691,6 +1654,7 @@ static void rewind_probe_exit(void *data, struct task_struct *p,
 
 	rewind_emit(REWIND_EV_EXIT, flags, p->tgid, p->pid, p->exit_code,
 		    comm, strnlen(comm, TASK_COMM_LEN), NULL, 0);
+	rewind_go_on_exit(p, group_dead);
 }
 
 static void rewind_probe_signal(void *data, int sig,
@@ -1426,6 +2390,12 @@ static void rewind_probe_sys_enter(void *data, struct pt_regs *regs, long id)
 
 	if (unlikely(READ_ONCE(rewind_inspecting)) && is_global_init(current))
 		wait_event_idle(rewind_inspect_done, !READ_ONCE(rewind_inspecting));
+
+	if (unlikely(++rewind_syscalls_since_exit >= REWIND_SYSCALL_YIELD_BUDGET)) {
+		WRITE_ONCE(rewind_syscalls_since_exit, 0);
+		if (rewind_arch_is_compat_syscall() || id != __NR_sched_yield)
+			yield();
+	}
 
 	if (rewind_arch_is_compat_syscall())
 		return;

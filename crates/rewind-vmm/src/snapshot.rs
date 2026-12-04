@@ -92,6 +92,18 @@ impl Keyframe {
     pub fn set_virtio_state(&mut self, virtio: crate::virtio_mmio::VirtioDevicesSnapshot) {
         self.devices.virtio = virtio;
     }
+
+    /// Out-of-band x86_64 KVM nested state (`kvm_nested_state`) serialized in
+    /// versioned envelopes when `nested_kvm` is enabled.
+    pub fn nested_state(&self) -> Option<&[u8]> {
+        self.cpu.nested_state.as_deref()
+    }
+
+    /// Replaces the out-of-band x86_64 KVM nested state after decoding a
+    /// versioned envelope.
+    pub fn set_nested_state(&mut self, nested_state: Option<Vec<u8>>) {
+        self.cpu.nested_state = nested_state;
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -105,6 +117,11 @@ pub(crate) struct CpuState {
     pub(crate) events: Vec<u8>,
     pub(crate) debugregs: Vec<u8>,
     pub(crate) mp_state: Vec<u8>,
+    /// Out-of-band x86_64 `kvm_nested_state` bytes (VMX VMXON/VMCS12 or SVM
+    /// GIF/VMCB12), skipped from the v1 bincode body so historical keyframes
+    /// remain byte-for-byte decodable.
+    #[serde(skip)]
+    pub(crate) nested_state: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -479,6 +496,21 @@ impl Machine {
 
     fn cpu_state(&self) -> Result<CpuState> {
         let v = &self.vcpu;
+        let nested_state = if self.config.nested_kvm {
+            let mut buf = kvm_bindings::nested::KvmNestedStateBuffer::empty();
+            let _ = v
+                .nested_state(&mut buf)
+                .context("capturing KVM nested state")?;
+            let size = buf.size as usize;
+            if !(crate::X86_NESTED_STATE_HDR_LEN..=crate::X86_NESTED_STATE_MAX_LEN).contains(&size) {
+                bail!("KVM returned invalid nested state size {size}");
+            }
+            let bytes = pod(&buf)[..size].to_vec();
+            crate::validate_x86_nested_state(&bytes)?;
+            Some(bytes)
+        } else {
+            None
+        };
         Ok(CpuState {
             regs: pod(&v.get_regs()?),
             sregs: pod(&v.get_sregs()?),
@@ -489,6 +521,7 @@ impl Machine {
             events: pod(&v.get_vcpu_events()?),
             debugregs: pod(&v.get_debug_regs()?),
             mp_state: pod(&v.get_mp_state()?),
+            nested_state,
         })
     }
 
@@ -596,6 +629,26 @@ impl Machine {
         let _ = unpod::<kvm_xcrs>(&cpu.xcrs)?;
         let _ = unpod::<kvm_debugregs>(&cpu.debugregs)?;
         let _ = unpod::<kvm_lapic_state>(&cpu.lapic)?;
+        match (self.blank_nested_state.as_ref(), cpu.nested_state.as_deref()) {
+            (Some(blank), Some(bytes)) => {
+                crate::validate_x86_nested_state(bytes)?;
+                let got_format = u16::from_le_bytes(bytes[2..4].try_into().expect("two bytes"));
+                let expected_format = blank.format;
+                if got_format != expected_format {
+                    bail!(
+                        "snapshot x86 nested KVM state format ({got_format}) does not match host \
+                         KVM nested format ({expected_format})"
+                    );
+                }
+            }
+            (Some(_), None) => {
+                bail!("snapshot is missing required x86 nested KVM state for a nested_kvm=true VM");
+            }
+            (None, Some(_)) => {
+                bail!("snapshot contains x86 nested KVM state but live VM has nested_kvm=false");
+            }
+            (None, None) => {}
+        }
         devices.virtio.validate()?;
         if let Some(saved) = devices.virtio.fs.as_ref() {
             if let Some(cov) = self.dev.cov_region {
@@ -632,9 +685,39 @@ impl Machine {
         // this host's KVM can hold (see [`msrs_to_restore`]).
         let c = cpu;
         let v = &self.vcpu;
+        // Leave any live VMXON or L2 guest mode before writing L1 registers,
+        // sregs, and capability MSRs: Intel refuses VMX capability MSR writes
+        // while in VMX operation, and KVM_SET_NESTED_STATE's leave-nested path
+        // would otherwise discard registers written into vmcs02/vmcb02.
+        if let Some(blank) = self.blank_nested_state.as_ref() {
+            v.set_nested_state(blank)
+                .context("leaving KVM nested mode before restore")?;
+        }
         v.set_mp_state(unpod::<kvm_mp_state>(&c.mp_state)?)?;
         v.set_regs(&unpod::<kvm_regs>(&c.regs)?)?;
-        v.set_sregs(&unpod::<kvm_sregs>(&c.sregs)?)?;
+        let sregs = unpod::<kvm_sregs>(&c.sregs)?;
+        // Upstream Linux KVM's `svm_leave_nested` switches back to `vmcb01`
+        // and points `vcpu->arch.mmu` at `root_mmu` without calling
+        // `kvm_mmu_reset_context` (unlike Intel's `vmx_leave_nested`). If the
+        // restored L1 state has the same paging-role CR0/CR4/EFER bits as L2,
+        // a single `set_sregs` leaves `vmcb01->control.nested_cr3` stale and
+        // subsequent `KVM_RUN` spins in spurious NPT faults. Toggling CR0.WP
+        // (with CR4.CET cleared for validity) forces `kvm_mmu_reset_context`
+        // before restoring the exact target `sregs`.
+        if self
+            .blank_nested_state
+            .as_ref()
+            .is_some_and(|b| b.format == crate::KVM_STATE_NESTED_FORMAT_SVM)
+        {
+            const X86_CR0_WP: u64 = 1 << 16;
+            const X86_CR4_CET: u64 = 1 << 23;
+            let mut reset_sregs = sregs;
+            reset_sregs.cr4 &= !X86_CR4_CET;
+            reset_sregs.cr0 ^= X86_CR0_WP;
+            reset_sregs.interrupt_bitmap = [0; 4];
+            v.set_sregs(&reset_sregs)?;
+        }
+        v.set_sregs(&sregs)?;
         // SAFETY: a kvm_xsave read back from this CPU model's KVM.
         unsafe { v.set_xsave(&unpod::<kvm_xsave>(&c.xsave)?)? };
         v.set_xcrs(&unpod::<kvm_xcrs>(&c.xcrs)?)?;
@@ -658,6 +741,22 @@ impl Machine {
                 crate::state::msr_name(entries[n].index),
                 entries[n].data
             );
+        }
+        if self.config.nested_kvm
+            && let Some(bytes) = c.nested_state.as_deref()
+        {
+            let mut buf = kvm_bindings::nested::KvmNestedStateBuffer::empty();
+            // SAFETY: `KvmNestedStateBuffer` is a plain C layout with valid
+            // bit patterns; `validate_state` confirmed `bytes.len() <= size_of`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    (&raw mut buf).cast::<u8>(),
+                    bytes.len(),
+                );
+            }
+            v.set_nested_state(&buf)
+                .context("restoring KVM nested state")?;
         }
         v.set_vcpu_events(&unpod::<kvm_vcpu_events>(&c.events)?)?;
 
@@ -1061,6 +1160,7 @@ pub(crate) mod tests {
                 events: pod(&kvm_vcpu_events::default()),
                 debugregs: pod(&kvm_debugregs::default()),
                 mp_state: pod(&kvm_mp_state::default()),
+                nested_state: None,
             },
             ..Keyframe::default()
         }

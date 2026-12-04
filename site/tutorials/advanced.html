@@ -780,9 +780,9 @@ rewind: packing 21 store paths for --with
 4
 4</code></pre>
         <p>
-          Go programs see the extra CPUs too, and Go's garbage collector can then spin waiting for a
-          thread that never runs. Run them with <code>GOGC=off</code> if they fit in the VM's
-          memory.
+          Go programs see the extra CPUs too; the guest kernel attaches deterministic yield uprobes
+          to Go's background sweeper so garbage collection completes normally at
+          <code>GOMAXPROCS</code> above 1 without <code>GOGC=off</code>.
         </p>
       </section>
 

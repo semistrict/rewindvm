@@ -64,6 +64,7 @@ const CKF_VERSION_V8: u32 = 8;
 const CKF_VERSION_V9: u32 = 9;
 const CKF_VERSION_V10: u32 = 10;
 const CKF_VERSION_V11: u32 = 11;
+const CKF_VERSION_V12: u32 = 12;
 /// The layout after the header. 3: pre-CoW-disk keyframe bincode. 4: CoW-disk
 /// keyframe bincode, before coverage. 7: CoW-disk keyframe bincode followed by
 /// each node's coverage carried from earlier boots in the v3 coverage layout
@@ -78,8 +79,10 @@ const CKF_VERSION_V11: u32 = 11;
 /// pending delayed branch faults across keyframe and snapshot restores.
 /// 12: v11 with [`Coverage`] carries including presence-only guest syscall
 /// coverage (`syscalls`); v7..v11 decode pre-syscall [`LegacyCoverageV11`]
-/// carries explicitly. Unshipped dev versions 5 and 6 are rejected fail-closed.
-const CKF_VERSION: u32 = 12;
+/// carries explicitly. 13: v12 followed by [`ClusterNestedStateExtension`]
+/// carrying optional per-node x86_64 `kvm_nested_state` blobs. Unshipped dev
+/// versions 5 and 6 are rejected fail-closed.
+const CKF_VERSION: u32 = 13;
 
 /// Historical `.ckf` v9 / saved snapshot v9 extension carrying the 6-device
 /// [`rewind_vmm::virtio_mmio::VirtioDevicesSnapshotV1`] layout.
@@ -234,6 +237,63 @@ pub(crate) fn restore_branch_ext(
     Ok(())
 }
 
+/// Out-of-band per-node x86_64 `kvm_nested_state` bytes appended in `.ckf` v13
+/// and saved cluster snapshot v13 so v3..v12 files keep their exact layouts.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ClusterNestedStateExtension {
+    pub(crate) node_nested_state: Vec<Option<Vec<u8>>>,
+}
+
+pub(crate) fn extract_nested_state_ext(ckf: &ClusterKeyframe) -> ClusterNestedStateExtension {
+    ClusterNestedStateExtension {
+        node_nested_state: ckf
+            .nodes
+            .iter()
+            .map(|n| {
+                n.keyframe
+                    .as_ref()
+                    .and_then(|kf| kf.nested_state().map(ToOwned::to_owned))
+            })
+            .collect(),
+    }
+}
+
+pub(crate) fn restore_nested_state_ext(
+    ckf: &mut ClusterKeyframe,
+    ext: ClusterNestedStateExtension,
+) -> Result<()> {
+    if ext.node_nested_state.len() != ckf.nodes.len() {
+        bail!(
+            "cluster keyframe nested-state extension has {} nodes, expected {}",
+            ext.node_nested_state.len(),
+            ckf.nodes.len()
+        );
+    }
+    for (i, (node, nested)) in ckf
+        .nodes
+        .iter_mut()
+        .zip(ext.node_nested_state)
+        .enumerate()
+    {
+        match (node.keyframe.as_mut(), nested) {
+            (Some(kf), Some(bytes)) => {
+                rewind_vmm::validate_x86_nested_state(&bytes).with_context(|| {
+                    format!("cluster keyframe node {i} invalid x86 nested KVM state")
+                })?;
+                kf.set_nested_state(Some(bytes));
+            }
+            (Some(kf), None) => kf.set_nested_state(None),
+            (None, None) => {}
+            (None, Some(_)) => {
+                bail!(
+                    "cluster keyframe node {i} carries x86 nested KVM state without a VM keyframe"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether multi-node parallel execution across host threads is enabled
 /// (defaults to `true`; set `REWIND_CLUSTER_PARALLEL=0` to run the exact same
 /// deterministic lookahead schedule sequentially on one thread).
@@ -317,6 +377,7 @@ pub fn encode_keyframe(ckf: &ClusterKeyframe) -> Result<Vec<u8>> {
     out.extend_from_slice(&bincode::serialize(&switch_cfg_json)?);
     out.extend_from_slice(&bincode::serialize(&extract_virtio_ext(ckf))?);
     out.extend_from_slice(&bincode::serialize(&extract_branch_ext(ckf)?)?);
+    out.extend_from_slice(&bincode::serialize(&extract_nested_state_ext(ckf))?);
     Ok(out)
 }
 
@@ -401,10 +462,10 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             .expect("four bytes"),
     );
     match version {
-        CKF_VERSION | CKF_VERSION_V11 => {
+        CKF_VERSION | CKF_VERSION_V12 | CKF_VERSION_V11 => {
             let mut rest = &bytes[header_len..];
             let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
-            let carries: Vec<Option<Box<Coverage>>> = if version == CKF_VERSION {
+            let carries: Vec<Option<Box<Coverage>>> = if version >= CKF_VERSION_V12 {
                 bincode::deserialize_from(&mut rest)?
             } else {
                 let legacy: Vec<Option<Box<LegacyCoverageV11>>> =
@@ -413,7 +474,14 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             };
             let switch_cfg_json: Option<String> = bincode::deserialize_from(&mut rest)?;
             let virtio_ext: ClusterVirtioExtension = bincode::deserialize_from(&mut rest)?;
-            let branch_ext: ClusterBranchExtension = bincode_deserialize_exact(rest)?;
+            let (branch_ext, nested_ext) = if version == CKF_VERSION {
+                let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
+                let nested_ext: ClusterNestedStateExtension = bincode_deserialize_exact(rest)?;
+                (branch_ext, Some(nested_ext))
+            } else {
+                let branch_ext: ClusterBranchExtension = bincode_deserialize_exact(rest)?;
+                (branch_ext, None)
+            };
             ckf.switch_config = switch_cfg_json
                 .map(|json| {
                     serde_json::from_str(&json)
@@ -423,6 +491,9 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             restore_carries(&mut ckf, carries)?;
             restore_virtio_ext(&mut ckf, virtio_ext)?;
             restore_branch_ext(&mut ckf, branch_ext)?;
+            if let Some(nested_ext) = nested_ext {
+                restore_nested_state_ext(&mut ckf, nested_ext)?;
+            }
             validate_keyframe(&ckf)?;
             Ok(DecodedKeyframeFile::Current(Box::new(ckf)))
         }
@@ -977,6 +1048,38 @@ pub(crate) fn validate_cluster_keyframe_virtio(
             let Some(vkf) = node_kf.keyframe.as_ref() else {
                 continue;
             };
+            if node_m.x86_nested_kvm && !node_m.nested_kvm {
+                bail!(
+                    "cluster keyframe {kf_idx} node {node_idx} ({:?}) manifest enables \
+                     x86_nested_kvm without nested_kvm",
+                    node_m.name
+                );
+            }
+            match (node_m.x86_nested_kvm, vkf.nested_state()) {
+                (true, Some(ns)) => {
+                    rewind_vmm::validate_x86_nested_state(ns).with_context(|| {
+                        format!(
+                            "cluster keyframe {kf_idx} node {node_idx} ({:?}) invalid x86 nested KVM state",
+                            node_m.name
+                        )
+                    })?;
+                }
+                (true, None) => {
+                    bail!(
+                        "cluster keyframe {kf_idx} node {node_idx} ({:?}) is missing required \
+                         x86 nested KVM state for an x86_nested_kvm node",
+                        node_m.name
+                    );
+                }
+                (false, Some(_)) => {
+                    bail!(
+                        "cluster keyframe {kf_idx} node {node_idx} ({:?}) contains x86 nested KVM \
+                         state while manifest disables x86_nested_kvm",
+                        node_m.name
+                    );
+                }
+                (false, None) => {}
+            }
             let v = vkf.virtio_state();
             let v2_expected = node_m.virtio_devices && node_m.virtio_devices_v2;
             if !v2_expected {
@@ -2083,6 +2186,7 @@ pub fn prepare_cluster(
             disk_image_hash,
             disk_mount: n.disk_mount.clone(),
             nested_kvm: n.nested_kvm,
+            x86_nested_kvm: cfg!(target_arch = "x86_64") && n.nested_kvm,
             // Every new cluster node has a coverage region: its probes,
             // BUGGIFY sites and sanitizer counters are what exploration reads.
             coverage: true,
@@ -2104,6 +2208,12 @@ pub fn prepare_cluster(
             clock_drift_ppm: n.clock_drift_ppm,
             base_seed: node_seed,
         });
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if node_manifests.iter().any(|n| n.x86_nested_kvm) {
+        let kvm = rewind_vmm::kvm::open()?;
+        rewind_vmm::cpu::check_with_nested(&kvm, opts.cpu, true)?;
     }
 
     let network_json = serde_json::to_value(&net_config)?;
@@ -2207,6 +2317,9 @@ pub(crate) fn compute_cluster_id(
         if n.nested_kvm {
             hasher.update(b"nested_kvm=1");
         }
+        if n.x86_nested_kvm {
+            hasher.update(b"x86_nested_kvm=1");
+        }
         if n.virtio_devices {
             hasher.update(b"virtio_devices=1");
         }
@@ -2281,7 +2394,20 @@ fn node_machine_config(
     cfg.disk_image = n.disk_image.clone();
     cfg.disk_image_hash = disk_image_hash;
     cfg.disk_dir = Some(home.disks());
-    cfg.nested_kvm = n.nested_kvm;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if n.x86_nested_kvm && !n.nested_kvm {
+            bail!(
+                "node {:?} manifest enables x86_nested_kvm without nested_kvm",
+                n.name
+            );
+        }
+        cfg.nested_kvm = n.nested_kvm && n.x86_nested_kvm;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        cfg.nested_kvm = n.nested_kvm;
+    }
     cfg.coverage = n.coverage;
     cfg.virtio_devices = n.virtio_devices;
     cfg.virtio_devices_v2 = n.virtio_devices_v2;
@@ -5783,7 +5909,7 @@ mod keyframe_file_tests {
         assert!(decode_keyframe_live_assets(truncated).is_err());
 
         let mut bad_branch_v11 = CKF_MAGIC.to_vec();
-        bad_branch_v11.extend_from_slice(&CKF_VERSION.to_le_bytes());
+        bad_branch_v11.extend_from_slice(&CKF_VERSION_V11.to_le_bytes());
         bad_branch_v11.extend_from_slice(&bincode::serialize(&v11_kf).expect("body"));
         bad_branch_v11.extend_from_slice(
             &bincode::serialize(&vec![None::<Box<Coverage>>]).expect("carries"),
@@ -5800,6 +5926,175 @@ mod keyframe_file_tests {
         bad_branch_v11.extend_from_slice(&bincode::serialize(&mismatched).expect("mismatched"));
         assert!(decode_keyframe(&bad_branch_v11).is_err());
         assert!(decode_keyframe_live_assets(&bad_branch_v11).is_err());
+
+        // Legacy v11 file (without ClusterNestedStateExtension) decodes cleanly in restore and GC.
+        let mut v11_legacy = CKF_MAGIC.to_vec();
+        v11_legacy.extend_from_slice(&CKF_VERSION_V11.to_le_bytes());
+        v11_legacy.extend_from_slice(&bincode::serialize(&v11_kf).expect("v11 body"));
+        v11_legacy.extend_from_slice(
+            &bincode::serialize(&vec![None::<Box<Coverage>>]).expect("v11 carries"),
+        );
+        v11_legacy.extend_from_slice(&bincode::serialize(&None::<String>).expect("v11 sc"));
+        v11_legacy.extend_from_slice(
+            &bincode::serialize(&extract_virtio_ext(&v11_kf)).expect("v11 virtio"),
+        );
+        v11_legacy.extend_from_slice(
+            &bincode::serialize(&extract_branch_ext(&v11_kf).expect("v11 branch"))
+                .expect("v11 branch enc"),
+        );
+        let back_v11_legacy = decode_keyframe(&v11_legacy).expect("decode legacy v11");
+        assert!(
+            back_v11_legacy.nodes[0]
+                .keyframe
+                .as_ref()
+                .unwrap()
+                .nested_state()
+                .is_none()
+        );
+        decode_keyframe_live_assets(&v11_legacy).expect("gc accepts valid legacy v11");
+
+        // Legacy v12 file (with syscall Coverage carry, without
+        // ClusterNestedStateExtension) decodes cleanly in restore and GC.
+        let mut v12_carry = Coverage::default();
+        v12_carry.syscalls.arch = rewind_vmm::coverage::SYSCALL_ARCH_X86_64;
+        v12_carry
+            .syscalls
+            .entries
+            .insert(rewind_vmm::coverage::SyscallEntry {
+                nr: 257,
+                outcome: 2,
+                kind: rewind_vmm::coverage::SC_KIND_BASE,
+                val: 0,
+            });
+        let mut v12_legacy = CKF_MAGIC.to_vec();
+        v12_legacy.extend_from_slice(&CKF_VERSION_V12.to_le_bytes());
+        v12_legacy.extend_from_slice(&bincode::serialize(&v11_kf).expect("v12 body"));
+        v12_legacy.extend_from_slice(
+            &bincode::serialize(&vec![Some(Box::new(v12_carry.clone()))]).expect("v12 carries"),
+        );
+        v12_legacy.extend_from_slice(&bincode::serialize(&None::<String>).expect("v12 sc"));
+        v12_legacy.extend_from_slice(
+            &bincode::serialize(&extract_virtio_ext(&v11_kf)).expect("v12 virtio"),
+        );
+        v12_legacy.extend_from_slice(
+            &bincode::serialize(&extract_branch_ext(&v11_kf).expect("v12 branch"))
+                .expect("v12 branch enc"),
+        );
+        let back_v12_legacy = decode_keyframe(&v12_legacy).expect("decode legacy v12");
+        assert_eq!(
+            back_v12_legacy.nodes[0].coverage_carry.as_deref(),
+            Some(&v12_carry)
+        );
+        assert!(
+            back_v12_legacy.nodes[0]
+                .keyframe
+                .as_ref()
+                .unwrap()
+                .nested_state()
+                .is_none()
+        );
+        decode_keyframe_live_assets(&v12_legacy).expect("gc accepts valid legacy v12");
+
+        // v13 round-trips valid x86 nested KVM state and rejects malformed payloads in restore and GC.
+        let mut svm_blob = vec![0u8; rewind_vmm::X86_NESTED_STATE_HDR_LEN];
+        let svm_len = svm_blob.len() as u32;
+        svm_blob[2..4].copy_from_slice(&1u16.to_le_bytes()); // KVM_STATE_NESTED_FORMAT_SVM
+        svm_blob[4..8].copy_from_slice(&svm_len.to_le_bytes());
+        let mut v13_kf = v11_kf.clone();
+        v13_kf.nodes[0]
+            .keyframe
+            .as_mut()
+            .unwrap()
+            .set_nested_state(Some(svm_blob.clone()));
+        let v13_bytes = encode_keyframe(&v13_kf).expect("encode v13");
+        let back_v13 = decode_keyframe(&v13_bytes).expect("decode v13");
+        assert_eq!(
+            back_v13.nodes[0]
+                .keyframe
+                .as_ref()
+                .unwrap()
+                .nested_state(),
+            Some(svm_blob.as_slice())
+        );
+        decode_keyframe_live_assets(&v13_bytes).expect("gc accepts valid v13");
+
+        // Corrupt nested_state payloads fail both restore and GC: header size
+        // mismatch, SVM > 4224, intermediate length, unknown flags, GUEST_MODE
+        // without vmcb12/vmcs12, and cross-vendor flag bits.
+        let bad_blobs: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "header size mismatch",
+                {
+                    let mut b = svm_blob.clone();
+                    b[4..8].copy_from_slice(&999u32.to_le_bytes());
+                    b
+                },
+            ),
+            (
+                "svm oversize 8320",
+                {
+                    let mut b = vec![0u8; rewind_vmm::X86_NESTED_STATE_MAX_LEN];
+                    let len = b.len() as u32;
+                    b[0..2].copy_from_slice(&0x0001u16.to_le_bytes());
+                    b[2..4].copy_from_slice(&1u16.to_le_bytes());
+                    b[4..8].copy_from_slice(&len.to_le_bytes());
+                    b
+                },
+            ),
+            (
+                "intermediate vmx length",
+                {
+                    let mut b = vec![0u8; 256];
+                    b[2..4].copy_from_slice(&0u16.to_le_bytes());
+                    b[4..8].copy_from_slice(&256u32.to_le_bytes());
+                    b
+                },
+            ),
+            (
+                "unknown flag bit",
+                {
+                    let mut b = svm_blob.clone();
+                    b[0..2].copy_from_slice(&0x8000u16.to_le_bytes());
+                    b
+                },
+            ),
+            (
+                "svm guest mode without vmcb12",
+                {
+                    let mut b = svm_blob.clone();
+                    b[0..2].copy_from_slice(&0x0001u16.to_le_bytes());
+                    b
+                },
+            ),
+            (
+                "vmx with svm gif flag",
+                {
+                    let mut b = vec![0u8; rewind_vmm::X86_NESTED_STATE_HDR_LEN];
+                    let len = b.len() as u32;
+                    b[0..2].copy_from_slice(&0x0100u16.to_le_bytes());
+                    b[2..4].copy_from_slice(&0u16.to_le_bytes());
+                    b[4..8].copy_from_slice(&len.to_le_bytes());
+                    b
+                },
+            ),
+        ];
+        for (label, bad_ns) in bad_blobs {
+            let mut bad_v12_kf = v11_kf.clone();
+            bad_v12_kf.nodes[0]
+                .keyframe
+                .as_mut()
+                .unwrap()
+                .set_nested_state(Some(bad_ns));
+            let bad_v12_bytes = encode_keyframe(&bad_v12_kf).expect("encode bad v12");
+            assert!(
+                decode_keyframe(&bad_v12_bytes).is_err(),
+                "restore must reject {label}"
+            );
+            assert!(
+                decode_keyframe_live_assets(&bad_v12_bytes).is_err(),
+                "gc must reject {label}"
+            );
+        }
 
         let mut nested_v11 = v11_kf.clone();
         nested_v11.dynamic_faults = vec![(
@@ -6180,8 +6475,17 @@ mod keyframe_file_tests {
         );
         let mut nested_nodes = fast_exits_nodes.clone();
         nested_nodes[0].nested_kvm = true;
-        let id_nested = compute_cluster_id(
+        let id_legacy_nested = compute_cluster_id(
             &nested_nodes,
+            &prepared.manifest.network_json,
+            prepared.cluster_config.stop_when,
+            prepared.manifest.max_virtual_ns,
+            prepared.manifest.slice_ns,
+        );
+        let mut x86_nested_nodes = nested_nodes.clone();
+        x86_nested_nodes[0].x86_nested_kvm = true;
+        let id_x86_nested = compute_cluster_id(
+            &x86_nested_nodes,
             &prepared.manifest.network_json,
             prepared.cluster_config.stop_when,
             prepared.manifest.max_virtual_ns,
@@ -6197,7 +6501,25 @@ mod keyframe_file_tests {
             id_virtio, id_fast_exits,
             "fast_cluster_exits cluster must have distinct ID"
         );
-        assert_ne!(id_fast_exits, id_nested, "nested_kvm cluster must have distinct ID");
+        assert_ne!(
+            id_fast_exits, id_legacy_nested,
+            "nested_kvm cluster must have distinct ID"
+        );
+        assert_ne!(
+            id_legacy_nested, id_x86_nested,
+            "x86_nested_kvm discriminator must distinguish new x86 nested runs from legacy nested_kvm manifests"
+        );
+        // Legacy x86 manifest with nested_kvm=true and x86_nested_kvm=false must
+        // keep cfg.nested_kvm=false on x86_64 so legacy recordings stay replayable.
+        let legacy_cfg =
+            node_machine_config(&home, &nested_nodes[0], None).expect("legacy nested config");
+        #[cfg(target_arch = "x86_64")]
+        assert!(!legacy_cfg.nested_kvm);
+        #[cfg(not(target_arch = "x86_64"))]
+        assert!(legacy_cfg.nested_kvm);
+        let x86_cfg =
+            node_machine_config(&home, &x86_nested_nodes[0], None).expect("x86 nested config");
+        assert!(x86_cfg.nested_kvm);
         assert_eq!(id_fast_exits, prepared.id);
         let _ = fs::remove_dir_all(&dir);
     }

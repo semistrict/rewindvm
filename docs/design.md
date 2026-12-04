@@ -1869,24 +1869,22 @@ trace.
 - **CPU-bound threads are not preempted.** A thread gives up the CPU only at
   a step, so one that computes without system calls runs until it makes one.
   A thread spinning on a flag without yielding stalls the VM; futex-based
-  waits are fine, and so is a loop of `sched_yield`, since each yield is an
+  waits are fine, `sched_yield` makes an exit, and loops of non-exiting
+  system calls (`epoll_wait(..., 0)`, `poll(0)`, non-blocking `read()`)
+  yield deterministically every 1,024 consecutive syscalls without a monitor
   exit. Races that need preemption in the middle of pure computation are
   out of reach, unless the program marks the place with the SDK's
   `point()`, a write of nothing to `/dev/rewind` that makes one exit and
   records nothing. With exit time computation also takes no time; counter
   time ([pmu.md](pmu.md)) fixes that, not the preemption.
-- **Go programs can hang in garbage collection.** At `GOMAXPROCS` above 1,
-  the collector's thread registers as a sweeper and restarts the world; the
-  restart makes an exit, and the vCPU goes to `bgsweep`, which loops on
-  `isSweepDone` in user space, without system calls, and does not yield
-  while it sees an idle P. The collector's thread never runs again to end
-  its registration, so the run makes no more steps. `--cores N` makes N the
-  default `GOMAXPROCS`, but `--cores` does not matter beyond that:
-  `--cores 1` with `GOMAXPROCS=4` hangs the same way. Set `GOGC=off` when
-  the program fits in `--mem`. `GOMAXPROCS=1` avoids the hang too, but runs every
-  goroutine on one thread, where only a system call inside a goroutine, such
-  as the SDK's `point()`, lets another one in; schedules alone did not
-  change goroutine order in any Go test tried.
+- **Go garbage collection works at `GOMAXPROCS` above 1.** On `exec` of a Go
+  ELF64 binary (static, stripped, PIE, or CGO), the guest kernel resolves
+  `runtime.freeSomeWbufs` and `runtime.goschedIfBusy` from `.gopclntab` and
+  attaches deterministic uprobes that call `yield()`. That breaks the
+  `bgsweep` spin loop without PMU counters, `GOGC=off`, or `GOMAXPROCS=1`
+  workarounds, while keeping runs bit-for-bit reproducible under
+  `rewind replay`. Arbitrary user-space spin loops outside the Go runtime's
+  sweeper/yield points still follow the rule above.
 - **One vCPU.** Threads interleave but never run at the same instant, even
   with `--cores` reporting more CPUs. Throughput comes from running many
   machines at once: `check` runs one per core.
@@ -1921,8 +1919,16 @@ trace.
   mapping, `splice` and io_uring are not recorded, and records that do not
   fit in the guest's 1 MiB buffer between two steps are lost. The trace
   says how many were lost at each step.
-- **No network**, other than loopback.
-- **x86_64 Linux hosts with KVM only.**
+- **No outbound internet egress.** Standalone runs have loopback only; cluster
+  runs connect nodes over a deterministic simulated Ethernet switch (`virtio-net`)
+  with no external NAT or internet access.
+- **Supported hosts:** x86_64 Linux (KVM), ARM64 Linux (KVM), and Apple Silicon
+  macOS (Hypervisor.framework). Deterministic nested KVM (`nested_kvm`) is
+  supported on x86_64 Linux KVM (AMD SVM and Intel VMX) and Apple Silicon macOS
+  (M3+ EL2). On x86_64, fixed `v3`/`v3-compat` models pin AMD SVM leaf
+  `0x8000000a` (`rev=1`, 8 ASIDs, `NPT|NRIPS|VMCBCLEAN|FLUSHBYASID`), while
+  Intel VMX currently requires `--cpu host` because VMX capability MSRs are not
+  yet pinned across Intel generations.
 
 ### Counter time
 
