@@ -530,6 +530,7 @@ impl Machine {
                 virtio_blk_enabled,
                 clock_is_exits: config.clock == crate::ClockSource::Exits,
                 fast_cluster_exits: config.fast_cluster_exits,
+                poisoned: None,
             },
             pmem,
             extras,
@@ -724,6 +725,7 @@ impl Machine {
     }
 
     pub fn run(&mut self, until: Option<u64>, obs: &mut dyn Observer) -> Result<Outcome> {
+        self.check_not_poisoned()?;
         self.run_bounded(until, None, false, obs)
     }
 
@@ -781,6 +783,7 @@ impl Machine {
         allow_idle_skip: bool,
         obs: &mut dyn Observer,
     ) -> Result<Outcome> {
+        self.check_not_poisoned()?;
         let until_step = self.dev.step.saturating_add(max_steps);
         self.run_bounded(Some(until_step), Some(horizon_ns), allow_idle_skip, obs)
     }

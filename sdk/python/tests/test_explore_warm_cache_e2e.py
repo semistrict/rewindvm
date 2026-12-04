@@ -83,6 +83,10 @@ class ExploreWarmCacheE2ETest(unittest.TestCase):
                             "warm_cache=False must not populate persistent warm-roots cache",
                         )
 
+                        # Compare identical `jobs=1` guided searches across cold
+                        # (`warm_cache=False`), persistent cache populate, and
+                        # persistent cache hit so `first_wave` and branch
+                        # lineages match identically (#3028).
                         populate = await c.explore(
                             mode="guided",
                             branches=4,
@@ -90,7 +94,7 @@ class ExploreWarmCacheE2ETest(unittest.TestCase):
                             warm_cache=True,
                             sample_ms=50,
                             seed=42,
-                            jobs=2,
+                            jobs=1,
                         )
                         self.assertFalse(populate.get("warm_cache_hit"))
                         self.assertTrue(
@@ -105,17 +109,34 @@ class ExploreWarmCacheE2ETest(unittest.TestCase):
                             warm_cache=True,
                             sample_ms=50,
                             seed=42,
-                            jobs=2,
+                            jobs=1,
                         )
                         self.assertTrue(
                             cached.get("warm_cache_hit"),
                             f"expected persistent warm-root cache hit, got: {cached}",
                         )
 
+                        # Also verify parallel multi-worker restore hits the
+                        # persistent warm-root cache cleanly.
+                        cached_multi = await c.explore(
+                            mode="guided",
+                            branches=4,
+                            warm_ms=100,
+                            warm_cache=True,
+                            sample_ms=50,
+                            seed=42,
+                            jobs=2,
+                        )
+                        self.assertTrue(
+                            cached_multi.get("warm_cache_hit"),
+                            f"expected persistent warm-root cache hit for jobs=2, got: {cached_multi}",
+                        )
+
                     for label, rep in (
                         ("cold", cold),
                         ("populate", populate),
                         ("cached", cached),
+                        ("cached_multi", cached_multi),
                     ):
                         self.assertEqual(
                             rep.get("errors", 0),
@@ -132,6 +153,18 @@ class ExploreWarmCacheE2ETest(unittest.TestCase):
                             4,
                             f"{label} run did not pass all 4 branches: {rep}",
                         )
+
+                    cold_lineages = [o["lineage"] for o in cold["outcomes"]]
+                    self.assertEqual(
+                        cold_lineages,
+                        [o["lineage"] for o in populate["outcomes"]],
+                        "cold vs populate branch lineages diverged",
+                    )
+                    self.assertEqual(
+                        cold_lineages,
+                        [o["lineage"] for o in cached["outcomes"]],
+                        "cold vs cached branch lineages diverged",
+                    )
 
                     for key in (
                         "total_branches",

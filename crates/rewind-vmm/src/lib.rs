@@ -425,10 +425,13 @@ pub fn host_cpu_fingerprint() -> Result<[u8; 32]> {
     h.update(std::env::consts::ARCH.as_bytes());
     h.update(&[0]);
 
+    let mut got_identity = false;
+
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         if let Ok(kvm) = kvm::open()
             && let Ok(cpuid) = cpu::cpuid(&kvm, CpuModel::Host)
+            && !cpuid.as_slice().is_empty()
         {
             h.update(b"kvm-cpuid");
             for e in cpuid.as_slice() {
@@ -444,6 +447,7 @@ pub fn host_cpu_fingerprint() -> Result<[u8; 32]> {
         }
         h.update(b"proc-cpuinfo");
         if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
+            let mut saw_flags = false;
             for line in info.lines() {
                 let key = line.split(':').next().unwrap_or("").trim();
                 if matches!(
@@ -453,9 +457,13 @@ pub fn host_cpu_fingerprint() -> Result<[u8; 32]> {
                     h.update(line.as_bytes());
                     h.update(b"\n");
                     if key == "flags" {
+                        saw_flags = true;
                         break;
                     }
                 }
+            }
+            if saw_flags {
+                got_identity = true;
             }
         }
     }
@@ -466,11 +474,16 @@ pub fn host_cpu_fingerprint() -> Result<[u8; 32]> {
         if let Ok(midr) =
             std::fs::read_to_string("/sys/devices/system/cpu/cpu0/regs/identification/midr_el1")
         {
-            h.update(b"midr:");
-            h.update(midr.trim().as_bytes());
-            h.update(b"\n");
+            let trimmed = midr.trim();
+            if !trimmed.is_empty() {
+                h.update(b"midr:");
+                h.update(trimmed.as_bytes());
+                h.update(b"\n");
+                got_identity = true;
+            }
         }
         if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
+            let mut matched = 0usize;
             for line in info.lines() {
                 let key = line.split(':').next().unwrap_or("").trim();
                 if matches!(
@@ -484,10 +497,14 @@ pub fn host_cpu_fingerprint() -> Result<[u8; 32]> {
                 ) {
                     h.update(line.as_bytes());
                     h.update(b"\n");
+                    matched += 1;
                     if key == "CPU revision" {
                         break;
                     }
                 }
+            }
+            if matched > 0 {
+                got_identity = true;
             }
         }
     }
@@ -532,12 +549,18 @@ pub fn host_cpu_fingerprint() -> Result<[u8; 32]> {
                 let n = len.min(buf.len());
                 h.update(&[1]);
                 h.update(&buf[..n]);
+                if n > 0 {
+                    got_identity = true;
+                }
             } else {
                 h.update(&[0]);
             }
         }
     }
 
+    if !got_identity {
+        bail!("unable to determine host CPU feature profile for CpuModel::Host cache key");
+    }
     Ok(*h.finalize().as_bytes())
 }
 
@@ -1072,6 +1095,9 @@ pub(crate) struct Devices {
     /// True when this recording/config opts into negotiated cluster exit
     /// fast-path hints (`clock_stride` and buffered `REWIND_IO_SWITCH`).
     pub fast_cluster_exits: bool,
+    /// Set if an unrecoverable rollback failure left vCPU/device state
+    /// inconsistent with RAM; blocks all subsequent execution or capture (#3021).
+    pub poisoned: Option<String>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1382,6 +1408,7 @@ impl Machine {
                 virtio_blk_enabled,
                 clock_is_exits: config.clock == ClockSource::Exits,
                 fast_cluster_exits: config.fast_cluster_exits,
+                poisoned: None,
             },
             pmem,
             extras,
@@ -1589,6 +1616,7 @@ impl Machine {
     /// another machine between two calls, as `rewind gdb` runs the forks
     /// it inspects the process with before the fork it debugs goes on.
     pub fn run(&mut self, until: Option<u64>, obs: &mut dyn Observer) -> Result<Outcome> {
+        self.check_not_poisoned()?;
         self.run_bounded(until, None, false, obs)
     }
 
@@ -1665,6 +1693,7 @@ impl Machine {
         allow_idle_skip: bool,
         obs: &mut dyn Observer,
     ) -> Result<Outcome> {
+        self.check_not_poisoned()?;
         let until_step = self.dev.step.saturating_add(max_steps);
         self.run_bounded(Some(until_step), Some(horizon_ns), allow_idle_skip, obs)
     }
@@ -3324,7 +3353,7 @@ impl Devices {
                 if self.fast_cluster_exits
                     && self.cluster_mode
                     && self.clock_is_exits
-                    && (guest_caps & pv::TRACE_FLAG_BUFFER_SWITCH != 0)
+                    && (guest_caps & pv::TRACE_CAP_BUFFER_SWITCH != 0)
                 {
                     self.ram_write(
                         shared + pv::SHARED_CLOCK_STRIDE,
@@ -3792,6 +3821,7 @@ mod tests {
             virtio_blk_enabled: false,
             clock_is_exits: false,
             fast_cluster_exits: false,
+            poisoned: None,
         }
     }
 

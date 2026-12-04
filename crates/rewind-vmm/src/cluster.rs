@@ -3539,6 +3539,15 @@ struct ClusterCheckpoint {
 }
 
 /// Live runtime state of one node in the cluster.
+/// Per-node generation metadata passed to [`Cluster::visit_node_coverage_raw`].
+#[derive(Clone, Copy, Debug)]
+pub struct NodeCoverageMeta {
+    pub node_idx: usize,
+    pub vm_gen: u64,
+    pub carry_gen: u64,
+    pub syscall_clear_gen: u64,
+}
+
 struct LiveNode {
     #[cfg(target_os = "macos")]
     node_idx: usize,
@@ -3596,6 +3605,15 @@ struct LiveNode {
     /// coverage region included, so its counts are kept here and added to
     /// what the next boot counts.
     coverage_carry: Option<Box<Coverage>>,
+    /// Monotonic generation incremented whenever `coverage_carry` is replaced
+    /// or mutated (`crash`, `restart` carry seeding, `rewind`, `restore`,
+    /// trace reset), so samplers refold carried coverage even for syscall-only
+    /// VMs without a coverage region (#3026).
+    carry_gen: u64,
+    /// Monotonic generation incremented whenever the live guest syscall
+    /// coverage table is cleared in place, so samplers reset their sampled slot
+    /// bitsets even within the same `vm_gen` (#3025).
+    syscall_clear_gen: u64,
     /// Active schedule currently applied to this node's live VM (initially
     /// `cfg.config.schedule`, updated on `branch_in_place` / `rewind_with_branch`
     /// and reset to `cfg.config.schedule` on reboot).
@@ -3928,6 +3946,7 @@ impl LiveNode {
             }
         };
         self.coverage_carry = next_carry;
+        self.carry_gen = self.carry_gen.wrapping_add(1);
         self.step_base = self.step_base.saturating_add(steps).saturating_add(1);
         self.meta = None;
         self.paused = false;
@@ -4016,7 +4035,7 @@ impl LiveNode {
 
     /// Resets the node's guest kernel syscall coverage table in place.
     fn clear_syscall_coverage(&mut self) -> Result<()> {
-        match &mut self.backend {
+        let res = match &mut self.backend {
             NodeBackend::Local(opt) => match opt.as_deref_mut() {
                 Some(m) => m.clear_syscall_coverage(),
                 None => Ok(()),
@@ -4034,7 +4053,10 @@ impl LiveNode {
                     ),
                 }
             }
-        }
+        };
+        res?;
+        self.syscall_clear_gen = self.syscall_clear_gen.wrapping_add(1);
+        Ok(())
     }
 
     /// The node's coverage for its current live boot only, without absorbing
@@ -4542,6 +4564,7 @@ impl LiveNode {
                     &region[crate::coverage::SITES_OFFSET..sites_end],
                 )?;
                 self.coverage_carry = Some(Box::new(next_carry));
+                self.carry_gen = self.carry_gen.wrapping_add(1);
             }
         }
         Ok(())
@@ -5003,6 +5026,8 @@ impl Cluster {
                     pending_rx: VecDeque::new(),
                     pending_vsock_responses: VecDeque::new(),
                     coverage_carry: None,
+                    carry_gen: 0,
+                    syscall_clear_gen: 0,
                     active_schedule: node_cfg.config.schedule.clone(),
                 });
             }
@@ -5055,6 +5080,8 @@ impl Cluster {
                     pending_rx: VecDeque::new(),
                     pending_vsock_responses: VecDeque::new(),
                     coverage_carry: None,
+                    carry_gen: 0,
+                    syscall_clear_gen: 0,
                     active_schedule: node_cfg.config.schedule.clone(),
                 });
             }
@@ -5217,6 +5244,8 @@ impl Cluster {
                         .cloned()
                         .collect(),
                     coverage_carry: last_nk.coverage_carry.clone(),
+                    carry_gen: u64::from(last_nk.coverage_carry.is_some()),
+                    syscall_clear_gen: 0,
                     active_schedule,
                 };
                 if last_nk.disk.is_some() {
@@ -5363,6 +5392,8 @@ impl Cluster {
                 pending_rx: last_nk.pending_rx.iter().cloned().collect(),
                 pending_vsock_responses: last_nk.pending_vsock_responses.iter().cloned().collect(),
                 coverage_carry: last_nk.coverage_carry.clone(),
+                carry_gen: u64::from(last_nk.coverage_carry.is_some()),
+                syscall_clear_gen: 0,
                 active_schedule,
             };
             if last_nk.disk.is_some() {
@@ -6430,7 +6461,9 @@ impl Cluster {
             }
         }
         if let Some(err) = first_err {
-            if any_committed {
+            if any_committed
+                || format!("{err:#}").contains(crate::checkpoint::REWIND_ROLLBACK_FAILED_MARKER)
+            {
                 self.poisoned = Some(format!("mid-commit rewind failure: {err:#}"));
             }
             return Err(err);
@@ -6463,6 +6496,8 @@ impl Cluster {
             node.pending_rx = ncp.pending_rx.clone();
             node.pending_vsock_responses = ncp.pending_vsock_responses.clone();
             node.coverage_carry = ncp.coverage_carry.clone();
+            node.carry_gen = node.carry_gen.wrapping_add(1);
+            node.syscall_clear_gen = node.syscall_clear_gen.wrapping_add(1);
             node.cfg.base_seed = node_base_seeds[idx];
             node.active_schedule = node_schedules[idx]
                 .clone()
@@ -7756,6 +7791,8 @@ impl Cluster {
             node.pending_vsock_responses =
                 last_nk.pending_vsock_responses.iter().cloned().collect();
             node.coverage_carry = last_nk.coverage_carry.clone();
+            node.carry_gen = node.carry_gen.wrapping_add(1);
+            node.syscall_clear_gen = node.syscall_clear_gen.wrapping_add(1);
             node.cfg.base_seed = last
                 .node_base_seeds
                 .get(idx)
@@ -8152,33 +8189,33 @@ impl Cluster {
     }
 
     /// Visits every node's live coverage region slice, live syscall coverage
-    /// slice, current `vm_gen`, and optional pre-crash carried [`Coverage`]
+    /// slice, [`NodeCoverageMeta`], and optional pre-crash carried [`Coverage`]
     /// without allocating or cloning guest RAM for local-backed nodes.
     pub fn visit_node_coverage_raw(
         &self,
-        mut f: impl FnMut(usize, u64, Option<&[u8]>, Option<&[u8]>, Option<&Coverage>),
+        mut f: impl FnMut(NodeCoverageMeta, Option<&[u8]>, Option<&[u8]>, Option<&Coverage>),
     ) -> Result<()> {
         for (idx, node) in self.nodes.iter().enumerate() {
+            let meta = NodeCoverageMeta {
+                node_idx: idx,
+                vm_gen: node.vm_gen,
+                carry_gen: node.carry_gen,
+                syscall_clear_gen: node.syscall_clear_gen,
+            };
             let carry = node.coverage_carry.as_deref();
             match &node.backend {
                 NodeBackend::Local(Some(m)) => {
                     m.with_coverage_slices(|region, syscalls| {
-                        f(idx, node.vm_gen, region, syscalls, carry);
+                        f(meta, region, syscalls, carry);
                     })?;
                 }
                 NodeBackend::Local(None) => {
-                    f(idx, node.vm_gen, None, None, carry);
+                    f(meta, None, None, carry);
                 }
                 NodeBackend::Worker(_) => {
                     let region = node.read_coverage_region()?;
                     let syscalls = node.read_syscall_coverage_raw()?;
-                    f(
-                        idx,
-                        node.vm_gen,
-                        region.as_deref(),
-                        syscalls.as_deref(),
-                        carry,
-                    );
+                    f(meta, region.as_deref(), syscalls.as_deref(), carry);
                 }
             }
         }
@@ -8310,6 +8347,7 @@ impl Cluster {
                 carry.syscalls.entries.clear();
                 carry.syscalls.l1_dropped = 0;
                 carry.syscalls.l2_dropped = 0;
+                node.carry_gen = node.carry_gen.wrapping_add(1);
             }
         }
         Ok(())
@@ -10117,6 +10155,8 @@ mod tests {
             pending_rx: VecDeque::new(),
             pending_vsock_responses: VecDeque::new(),
             coverage_carry: None,
+            carry_gen: 0,
+            syscall_clear_gen: 0,
             active_schedule: rewind_trace::schedule::Schedule::default(),
         };
         Cluster {
@@ -10540,6 +10580,8 @@ mod tests {
             pending_rx: VecDeque::new(),
             pending_vsock_responses: VecDeque::new(),
             coverage_carry: None,
+            carry_gen: 0,
+            syscall_clear_gen: 0,
             active_schedule: rewind_trace::schedule::Schedule::default(),
         }
     }

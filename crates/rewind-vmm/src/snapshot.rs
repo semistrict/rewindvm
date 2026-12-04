@@ -280,6 +280,7 @@ impl Machine {
     /// thread without touching a [`Pages`] store, so a parallel cluster worker
     /// never leaves its pinned thread to take a keyframe.
     pub fn prepare_keyframe(&mut self, parent: Option<u64>) -> Result<PreparedKeyframe> {
+        self.check_not_poisoned()?;
         self.complete_pending_exit()?;
 
         let _ = self.dirty_pages()?;
@@ -330,6 +331,7 @@ impl Machine {
     /// with more memory paid more for. A page a full keyframe does not
     /// list restores as zero.
     pub fn keyframe(&mut self, pages: &mut dyn Pages, parent: Option<u64>) -> Result<Keyframe> {
+        self.check_not_poisoned()?;
         self.complete_pending_exit()?;
 
         // The dirty log is read even for a full keyframe, to clear it, so

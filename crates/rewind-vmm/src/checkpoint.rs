@@ -37,6 +37,11 @@ impl CheckpointId {
     }
 }
 
+/// Marker included in errors returned when `rewind_count` fails to roll back
+/// CPU/device state after an apply error, signaling cluster callers to poison
+/// the session even on a single-node cluster (#3021).
+pub(crate) const REWIND_ROLLBACK_FAILED_MARKER: &str = "rewind rollback failed";
+
 /// A guest page number.
 type Page = u32;
 
@@ -484,7 +489,15 @@ impl Machine {
     /// Keeps the machine as it is now, at a step's start, its pending exit
     /// completed, to rewind to later. The memory a debugger's int3 holds
     /// is kept as the guest wrote it.
+    pub(crate) fn check_not_poisoned(&self) -> Result<()> {
+        if let Some(reason) = &self.dev.poisoned {
+            bail!("VM is poisoned after unrecoverable rollback failure: {reason}");
+        }
+        Ok(())
+    }
+
     pub fn checkpoint(&mut self) -> Result<CheckpointId> {
+        self.check_not_poisoned()?;
         let prof = crate::profile_stats::enabled();
         self.complete_pending_exit()?;
         // Drain the hypervisor dirty log into `checkpoints.since` and
@@ -675,6 +688,7 @@ impl Machine {
     }
 
     fn rewind_count(&mut self, id: CheckpointId, pages: &dyn Pages) -> Result<usize> {
+        self.check_not_poisoned()?;
         self.can_rewind(id)?;
         let target_shared = {
             let target = self
@@ -804,19 +818,12 @@ impl Machine {
             None
         };
 
-        // Remove any debugger int3s before applying target CPU/device state so
-        // a failed debug ioctl cannot leave target registers paired with old RAM.
-        if !self.int3s.replaced.is_empty() {
-            let int3s: Vec<u64> = self.int3s.replaced.keys().copied().collect();
-            for physical in int3s {
-                self.remove_int3(physical)?;
-            }
-        }
-
-        // Snapshot current CPU/device state before applying target state so a
-        // mid-apply hypervisor error rolls back cleanly without copying RAM
-        // (RAM is not mutated until after `apply_state_with_shared` succeeds).
+        // Snapshot current CPU/device/stop state BEFORE touching breakpoints or
+        // applying target state, so any error during state capture, breakpoint
+        // removal, or target apply leaves the live machine completely intact
+        // without copying guest RAM (#3020).
         let (old_cpu, old_irqchips, old_devices) = self.state()?;
+        let old_stop = self.dev.stop;
         let old_tx_queue = self.dev.tx_queue.clone();
         let old_tx_pending = self.dev.tx_pending.clone();
         let old_idle = self.dev.idle;
@@ -828,6 +835,37 @@ impl Machine {
         let old_inspect = self.dev.inspect;
         let old_input_sent = self.dev.input_sent;
         let old_timer_armed_at = self.dev.timer_armed_at;
+
+        // Remove any debugger int3s before applying target CPU/device state so
+        // a failed debug ioctl cannot leave target registers paired with old RAM,
+        // and roll back already-removed breakpoints if any removal fails (#3020).
+        let old_lifted = self.int3s.lifted;
+        let mut removed_int3s: Vec<u64> = Vec::new();
+        if !self.int3s.replaced.is_empty() {
+            let int3s: Vec<u64> = self.int3s.replaced.keys().copied().collect();
+            for physical in int3s {
+                if let Err(err) = self.remove_int3(physical) {
+                    let mut rb_err: Option<anyhow::Error> = None;
+                    for &p in &removed_int3s {
+                        if let Err(e) = self.insert_int3(p)
+                            && rb_err.is_none()
+                        {
+                            rb_err = Some(e);
+                        }
+                    }
+                    self.int3s.lifted = old_lifted;
+                    if let Some(re) = rb_err {
+                        let msg = format!(
+                            "{REWIND_ROLLBACK_FAILED_MARKER} while restoring breakpoints: {re:#}"
+                        );
+                        self.dev.poisoned = Some(msg.clone());
+                        return Err(err.context(msg));
+                    }
+                    return Err(err);
+                }
+                removed_int3s.push(physical);
+            }
+        }
 
         // Apply vCPU, IRQ chip, and device state BEFORE mutating guest RAM so
         // any hypervisor error leaves RAM completely untouched without copying
@@ -864,7 +902,8 @@ impl Machine {
         if let Err(apply_err) =
             self.apply_state_with_shared(&cpu, &irqchips, &devices, validated_shared)
         {
-            let rb = self.apply_state(&old_cpu, &old_irqchips, &old_devices);
+            let mut rb_err = self.apply_state(&old_cpu, &old_irqchips, &old_devices).err();
+            self.dev.stop = old_stop;
             self.dev.tx_queue = old_tx_queue;
             self.dev.tx_pending = old_tx_pending;
             self.dev.idle = old_idle;
@@ -876,11 +915,23 @@ impl Machine {
             self.dev.inspect = old_inspect;
             self.dev.input_sent = old_input_sent;
             self.dev.timer_armed_at = old_timer_armed_at;
-            return match rb {
-                Ok(()) => Err(apply_err),
-                Err(rb_err) => Err(apply_err.context(format!(
-                    "rewind rollback failed (VM CPU/device state may be inconsistent): {rb_err:#}"
-                ))),
+            for &p in &removed_int3s {
+                if let Err(e) = self.insert_int3(p)
+                    && rb_err.is_none()
+                {
+                    rb_err = Some(e);
+                }
+            }
+            self.int3s.lifted = old_lifted;
+            return match rb_err {
+                None => Err(apply_err),
+                Some(re) => {
+                    let msg = format!(
+                        "{REWIND_ROLLBACK_FAILED_MARKER} (VM CPU/device state is inconsistent): {re:#}"
+                    );
+                    self.dev.poisoned = Some(msg.clone());
+                    Err(apply_err.context(msg))
+                }
             };
         }
         if let Some(t) = t_apply {

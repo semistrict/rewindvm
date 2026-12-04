@@ -715,6 +715,7 @@ impl Machine {
     /// Captures dirty pages, CPU state, and device state without touching the
     /// [`Pages`] store, so cluster workers can prepare keyframes concurrently.
     pub fn prepare_keyframe(&mut self, parent: Option<u64>) -> Result<PreparedKeyframe> {
+        self.check_not_poisoned()?;
         self.complete_pending_exit()?;
 
         let _ = self.dirty_pages()?;
@@ -755,6 +756,7 @@ impl Machine {
 
     /// Captures the ARM64 KVM VM at its current step.
     pub fn keyframe(&mut self, pages: &mut dyn Pages, parent: Option<u64>) -> Result<Keyframe> {
+        self.check_not_poisoned()?;
         self.complete_pending_exit()?;
 
         let _ = self.dirty_pages()?;

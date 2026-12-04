@@ -170,8 +170,15 @@ static_assert(offsetof(struct rewind_shared, syscall_cov_arch) == 3660);
 static_assert(offsetof(struct rewind_shared, clock_stride) == 3664);
 static_assert(offsetof(struct rewind_shared, trace_flags) == 3668);
 
-/* Monitor-configured trace_flags bits in struct rewind_shared. */
-#define REWIND_TRACE_FLAG_BUFFER_SWITCH	BIT(0)
+/*
+ * Trace/exit fast-path capability and activation bits in `rewind_shared.trace_flags`:
+ * - Guest advertises supported capabilities in bits 16..31 before PORT_SETUP.
+ * - Monitor acknowledges active features in bits 0..15 during PORT_SETUP.
+ * An older monitor never sets bits 0..15, so a newer guest never buffers
+ * switches on an older monitor that cannot decode REWIND_IO_SWITCH (#3019).
+ */
+#define REWIND_TRACE_FLAG_BUFFER_SWITCH		BIT(0)
+#define REWIND_TRACE_CAP_BUFFER_SWITCH		BIT(16)
 
 /*
  * Presence-only syscall coverage shared-memory table.

@@ -323,9 +323,14 @@ const _: () = assert!(SHARED_SYSCALL_COV_ARCH + 4 <= crate::layout::PAGE_SIZE as
 pub const SHARED_CLOCK_STRIDE: u64 = SHARED_SYSCALL_COV_ARCH + 4;
 pub const SHARED_TRACE_FLAGS: u64 = SHARED_CLOCK_STRIDE + 4;
 
-/// Buffer `REWIND_EV_SWITCH` records into `rewind_io_buf` (`REWIND_IO_SWITCH`)
-/// without taking a `PORT_EMIT` VM exit on every context switch.
+/// Monitor-activated flag: buffer `REWIND_EV_SWITCH` records into
+/// `rewind_io_buf` (`REWIND_IO_SWITCH`) without taking a `PORT_EMIT` VM exit
+/// on every context switch.
 pub const TRACE_FLAG_BUFFER_SWITCH: u32 = 1 << 0;
+
+/// Guest-advertised capability bit set before `PORT_SETUP` indicating the guest
+/// understands `SHARED_CLOCK_STRIDE` and `TRACE_FLAG_BUFFER_SWITCH` (#3019).
+pub const TRACE_CAP_BUFFER_SWITCH: u32 = 1 << 16;
 
 /// Consecutive identical `clock_gettime()` / `RDTSC` reads allowed without a
 /// `PORT_CLOCK` VM exit in exits-clock cluster mode. Guarantees monotonic

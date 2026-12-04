@@ -99,12 +99,13 @@ void __init rewind_common_init_shared(void)
 	rewind_shared.syscall_cov_size = sizeof(rewind_syscall_cov);
 	rewind_shared.syscall_cov_arch = arch;
 	/*
-	 * Advertise supported optional trace/exit fast-path capabilities to
-	 * the monitor before PORT_SETUP. Older monitors leave this untouched
-	 * or clear it; monitors that enable cluster exit optimizations confirm
-	 * the active bitmask and clock_stride during PORT_SETUP.
+	 * Advertise supported optional trace/exit fast-path capabilities in
+	 * the upper capability bitmask before PORT_SETUP. Older monitors never
+	 * set the lower activation bits, so switch buffering stays disabled
+	 * unless a capable monitor explicitly enables REWIND_TRACE_FLAG_BUFFER_SWITCH
+	 * during PORT_SETUP (#3019).
 	 */
-	rewind_shared.trace_flags = REWIND_TRACE_FLAG_BUFFER_SWITCH;
+	rewind_shared.trace_flags = REWIND_TRACE_CAP_BUFFER_SWITCH;
 }
 
 enum rewind_io_kind {
