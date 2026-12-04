@@ -185,6 +185,7 @@ fn x86_64_syscall_name(nr: u16) -> Option<&'static str> {
         90 => "chmod",
         91 => "fchmod",
         92 => "chown",
+        95 => "umask",
         96 => "gettimeofday",
         97 => "getrlimit",
         98 => "getrusage",
@@ -193,9 +194,15 @@ fn x86_64_syscall_name(nr: u16) -> Option<&'static str> {
         102 => "getuid",
         103 => "syslog",
         104 => "getgid",
+        105 => "setuid",
+        106 => "setgid",
         107 => "geteuid",
         108 => "getegid",
         110 => "getppid",
+        112 => "setsid",
+        116 => "setgroups",
+        128 => "rt_sigtimedwait",
+        130 => "rt_sigsuspend",
         131 => "sigaltstack",
         137 => "statfs",
         138 => "fstatfs",
@@ -206,10 +213,23 @@ fn x86_64_syscall_name(nr: u16) -> Option<&'static str> {
         157 => "prctl",
         158 => "arch_prctl",
         160 => "setrlimit",
+        161 => "chroot",
         165 => "mount",
         166 => "umount2",
         179 => "quotactl",
         186 => "gettid",
+        188 => "setxattr",
+        189 => "lsetxattr",
+        190 => "fsetxattr",
+        191 => "getxattr",
+        192 => "lgetxattr",
+        193 => "fgetxattr",
+        194 => "listxattr",
+        195 => "llistxattr",
+        196 => "flistxattr",
+        197 => "removexattr",
+        198 => "lremovexattr",
+        199 => "fremovexattr",
         200 => "tkill",
         201 => "time",
         202 => "futex",
@@ -266,6 +286,8 @@ fn x86_64_syscall_name(nr: u16) -> Option<&'static str> {
         299 => "recvmmsg",
         302 => "prlimit64",
         307 => "sendmmsg",
+        310 => "process_vm_readv",
+        311 => "process_vm_writev",
         312 => "kcmp",
         314 => "sched_setattr",
         315 => "sched_getattr",
@@ -282,6 +304,7 @@ fn x86_64_syscall_name(nr: u16) -> Option<&'static str> {
         328 => "pwritev2",
         332 => "statx",
         334 => "rseq",
+        424 => "pidfd_send_signal",
         425 => "io_uring_setup",
         426 => "io_uring_enter",
         427 => "io_uring_register",
@@ -460,4 +483,41 @@ fn arm64_syscall_name(nr: u16) -> Option<&'static str> {
         449 => "futex_waitv",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x86_64_extended_syscall_names_match_linux_abi() {
+        let cases = [
+            (95, "umask"),
+            (105, "setuid"),
+            (106, "setgid"),
+            (112, "setsid"),
+            (116, "setgroups"),
+            (128, "rt_sigtimedwait"),
+            (130, "rt_sigsuspend"),
+            (161, "chroot"),
+            (188, "setxattr"),
+            (189, "lsetxattr"),
+            (190, "fsetxattr"),
+            (191, "getxattr"),
+            (192, "lgetxattr"),
+            (193, "fgetxattr"),
+            (194, "listxattr"),
+            (195, "llistxattr"),
+            (196, "flistxattr"),
+            (197, "removexattr"),
+            (198, "lremovexattr"),
+            (199, "fremovexattr"),
+            (310, "process_vm_readv"),
+            (311, "process_vm_writev"),
+            (424, "pidfd_send_signal"),
+        ];
+        for (nr, expected) in cases {
+            assert_eq!(syscall_name(SYSCALL_ARCH_X86_64, nr), Some(expected));
+        }
+    }
 }

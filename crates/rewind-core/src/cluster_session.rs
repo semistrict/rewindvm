@@ -3520,6 +3520,7 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> rewind_trace::cluste
             coverage: true,
             virtio_devices: true,
             virtio_devices_v2: true,
+            fast_cluster_exits: false,
             spec: Spec {
                 kernel: PathBuf::from("/tmp/fake-kernel"),
                 initrd: PathBuf::from("/tmp/fake-initrd"),

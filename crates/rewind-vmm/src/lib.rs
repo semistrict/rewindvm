@@ -48,6 +48,7 @@ pub mod memory;
 pub mod net;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod pmu;
+pub mod profile_stats;
 pub mod pv;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod snapshot;
@@ -413,6 +414,156 @@ const TSS_ADDRESS: usize = 0xfffb_d000;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const PMEM_ALIGN: usize = 2 << 20;
 
+/// Returns a deterministic BLAKE3 fingerprint of the host CPU feature profile
+/// exposed to `CpuModel::Host` guests, so persistent warm-root snapshots built
+/// with `--cpu host` are never reused across incompatible host CPUs (#3010).
+pub fn host_cpu_fingerprint() -> Result<[u8; 32]> {
+    let mut h = blake3::Hasher::new();
+    h.update(b"rewind-host-cpu-v1");
+    h.update(std::env::consts::OS.as_bytes());
+    h.update(&[0]);
+    h.update(std::env::consts::ARCH.as_bytes());
+    h.update(&[0]);
+
+    let mut got_identity = false;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        if let Ok(kvm) = kvm::open()
+            && let Ok(cpuid) = cpu::cpuid(&kvm, CpuModel::Host)
+            && !cpuid.as_slice().is_empty()
+        {
+            h.update(b"kvm-cpuid");
+            for e in cpuid.as_slice() {
+                h.update(&e.function.to_le_bytes());
+                h.update(&e.index.to_le_bytes());
+                h.update(&e.flags.to_le_bytes());
+                h.update(&e.eax.to_le_bytes());
+                h.update(&e.ebx.to_le_bytes());
+                h.update(&e.ecx.to_le_bytes());
+                h.update(&e.edx.to_le_bytes());
+            }
+            return Ok(*h.finalize().as_bytes());
+        }
+        h.update(b"proc-cpuinfo");
+        if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
+            let mut saw_flags = false;
+            for line in info.lines() {
+                let key = line.split(':').next().unwrap_or("").trim();
+                if matches!(
+                    key,
+                    "vendor_id" | "cpu family" | "model" | "model name" | "stepping" | "flags"
+                ) {
+                    h.update(line.as_bytes());
+                    h.update(b"\n");
+                    if key == "flags" {
+                        saw_flags = true;
+                        break;
+                    }
+                }
+            }
+            if saw_flags {
+                got_identity = true;
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        h.update(b"linux-arm64");
+        if let Ok(midr) =
+            std::fs::read_to_string("/sys/devices/system/cpu/cpu0/regs/identification/midr_el1")
+        {
+            let trimmed = midr.trim();
+            if !trimmed.is_empty() {
+                h.update(b"midr:");
+                h.update(trimmed.as_bytes());
+                h.update(b"\n");
+                got_identity = true;
+            }
+        }
+        if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
+            let mut matched = 0usize;
+            for line in info.lines() {
+                let key = line.split(':').next().unwrap_or("").trim();
+                if matches!(
+                    key,
+                    "Features"
+                        | "CPU implementer"
+                        | "CPU architecture"
+                        | "CPU variant"
+                        | "CPU part"
+                        | "CPU revision"
+                ) {
+                    h.update(line.as_bytes());
+                    h.update(b"\n");
+                    matched += 1;
+                    if key == "CPU revision" {
+                        break;
+                    }
+                }
+            }
+            if matched > 0 {
+                got_identity = true;
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        h.update(b"macos-sysctl");
+        for name in [
+            c"machdep.cpu.brand_string",
+            c"hw.cputype",
+            c"hw.cpusubtype",
+            c"hw.cpufamily",
+            c"hw.cpusubfamily",
+            c"hw.optional.arm.FEAT_LSE",
+            c"hw.optional.arm.FEAT_AES",
+            c"hw.optional.arm.FEAT_SHA256",
+            c"hw.optional.arm.FEAT_SHA512",
+            c"hw.optional.arm.FEAT_CRC32",
+            c"hw.optional.arm.FEAT_FP16",
+            c"hw.optional.arm.FEAT_DotProd",
+            c"hw.optional.arm.FEAT_FHM",
+            c"hw.optional.arm.FEAT_RDM",
+            c"hw.optional.arm.FEAT_BF16",
+            c"hw.optional.arm.FEAT_I8MM",
+            c"hw.optional.arm.FEAT_BTI",
+        ] {
+            let mut buf = [0u8; 256];
+            let mut len = buf.len();
+            // SAFETY: `name` is a valid NUL-terminated C string and `buf` is a
+            // valid writable buffer of length `len`.
+            let rc = unsafe {
+                libc::sysctlbyname(
+                    name.as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            h.update(name.to_bytes());
+            if rc == 0 {
+                let n = len.min(buf.len());
+                h.update(&[1]);
+                h.update(&buf[..n]);
+                if n > 0 {
+                    got_identity = true;
+                }
+            } else {
+                h.update(&[0]);
+            }
+        }
+    }
+
+    if !got_identity {
+        bail!("unable to determine host CPU feature profile for CpuModel::Host cache key");
+    }
+    Ok(*h.finalize().as_bytes())
+}
+
 /// Whether a run on this host reserves the extras slot. The slot ends past
 /// what a CPU with 36 physical address bits reaches, such as an Ivy Bridge
 /// or a VM shown 36 bits, and KVM refuses a memory slot there.
@@ -652,6 +803,12 @@ pub struct Config {
     /// pre-v2 VirtIO recordings replay with their original device topology.
     #[serde(default)]
     pub virtio_devices_v2: bool,
+    /// Negotiate cluster exits-clock fast-path hints (`clock_stride` and
+    /// buffered `REWIND_IO_SWITCH`) with capable guests during `PORT_SETUP`.
+    /// Defaults to `false` so legacy recordings preserve their exact shared
+    /// page layout and exit sequence on replay.
+    #[serde(default)]
+    pub fast_cluster_exits: bool,
 }
 
 /// Whether KVM logs the pages the guest writes, which keyframes and
@@ -809,12 +966,24 @@ pub trait Observer {
     fn stop(&self) -> bool {
         false
     }
+    /// Whether this observer records full trace batches (`REWIND_EV_IO` and
+    /// `REWIND_EV_SWITCH` batches, plus non-mark/non-console events). When
+    /// `false` (such as in-memory exploration), the monitor still clears
+    /// `rewind_shared.io_head`/`io_lost` so guest RAM stays bit-for-bit
+    /// identical to recorded runs, while skipping host-side trace encoding.
+    fn wants_trace_records(&self) -> bool {
+        true
+    }
 }
 
 /// An observer that ignores everything.
 #[derive(Debug)]
 pub struct Ignore;
-impl Observer for Ignore {}
+impl Observer for Ignore {
+    fn wants_trace_records(&self) -> bool {
+        false
+    }
+}
 
 /// Where a forked machine's console input comes from: a person at a
 /// terminal, typing into a shell inside the VM. A machine with an input
@@ -907,12 +1076,28 @@ pub(crate) struct Devices {
     /// `monitor_dirty_pages` stays empty instead of retaining repeated writes.
     pub dirty_log_enabled: bool,
     /// Pages written directly by the monitor (outside guest execution, such
-    /// as `net_rx_ring` slots) since the last keyframe, so delta keyframes
-    /// capture them even though KVM's dirty log only tracks guest writes.
+    /// as `net_rx_ring` slots) since the last `dirty_pages()` drain, so
+    /// checkpoints and keyframes capture them even though the hypervisor dirty
+    /// log only tracks guest writes.
     pub monitor_dirty_pages: std::collections::BTreeSet<usize>,
+    /// Pages dirtied (by guest or monitor) since the last committed keyframe
+    /// or full restore, kept separate from `monitor_dirty_pages` so taking or
+    /// rewinding an in-memory checkpoint never inflates subsequent checkpoint
+    /// or rewind dirty sets while still keeping delta keyframes complete.
+    pub keyframe_dirty_pages: checkpoint::PageBitmap,
     /// True when `virtio-blk` owns the attached disk, suppressing legacy
     /// `SHARED_BLK_ENABLED` advertisement during `PORT_SETUP`.
     pub virtio_blk_enabled: bool,
+    /// True when this VM runs under [`ClockSource::Exits`]; paired with
+    /// `cluster_mode` and `fast_cluster_exits` during `PORT_SETUP` to negotiate
+    /// deterministic clock striding and buffered switch records in `rewind_shared`.
+    pub clock_is_exits: bool,
+    /// True when this recording/config opts into negotiated cluster exit
+    /// fast-path hints (`clock_stride` and buffered `REWIND_IO_SWITCH`).
+    pub fast_cluster_exits: bool,
+    /// Set if an unrecoverable rollback failure left vCPU/device state
+    /// inconsistent with RAM; blocks all subsequent execution or capture (#3021).
+    pub poisoned: Option<String>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1219,7 +1404,11 @@ impl Machine {
                 net_rx_pending: false,
                 dirty_log_enabled: dirty_log == DirtyLog::On,
                 monitor_dirty_pages: std::collections::BTreeSet::new(),
+                keyframe_dirty_pages: checkpoint::PageBitmap::default(),
                 virtio_blk_enabled,
+                clock_is_exits: config.clock == ClockSource::Exits,
+                fast_cluster_exits: config.fast_cluster_exits,
+                poisoned: None,
             },
             pmem,
             extras,
@@ -1427,6 +1616,7 @@ impl Machine {
     /// another machine between two calls, as `rewind gdb` runs the forks
     /// it inspects the process with before the fork it debugs goes on.
     pub fn run(&mut self, until: Option<u64>, obs: &mut dyn Observer) -> Result<Outcome> {
+        self.check_not_poisoned()?;
         self.run_bounded(until, None, false, obs)
     }
 
@@ -1503,6 +1693,7 @@ impl Machine {
         allow_idle_skip: bool,
         obs: &mut dyn Observer,
     ) -> Result<Outcome> {
+        self.check_not_poisoned()?;
         let until_step = self.dev.step.saturating_add(max_steps);
         self.run_bounded(Some(until_step), Some(horizon_ns), allow_idle_skip, obs)
     }
@@ -1898,24 +2089,111 @@ impl Machine {
             // The port of a counted exit; MMIO exits count under MMIO_PORT.
             const MMIO_PORT: u16 = 0xffff;
             let mut debug_stop = None;
-            let counted = match self.vcpu.run() {
+            let prof = profile_stats::enabled();
+            let t_vcpu = prof.then(std::time::Instant::now);
+            let run_res = self.vcpu.run();
+            if let Some(t) = t_vcpu {
+                profile_stats::add(&profile_stats::STATS.vcpu_run_calls, 1);
+                profile_stats::add(
+                    &profile_stats::STATS.vcpu_run_ns,
+                    t.elapsed().as_nanos() as u64,
+                );
+            }
+            let t_exit = prof.then(std::time::Instant::now);
+            let counted = match run_res {
                 // Each step takes the read and write records the guest
                 // buffered before it, ahead of what the step itself
                 // records.
                 Ok(exit) => match exit {
                     VcpuExit::IoOut(port, data) => {
+                        if prof {
+                            match port {
+                                pv::PORT_EMIT => {
+                                    profile_stats::add(&profile_stats::STATS.exit_port_emit, 1)
+                                }
+                                pv::PORT_TIMER => {
+                                    profile_stats::add(&profile_stats::STATS.exit_port_timer, 1)
+                                }
+                                pv::PORT_IDLE => {
+                                    profile_stats::add(&profile_stats::STATS.exit_port_idle, 1)
+                                }
+                                _ => {
+                                    profile_stats::add(&profile_stats::STATS.exit_port_other_io, 1)
+                                }
+                            }
+                        }
                         self.dev.step += 1;
                         self.dev.drain_io(obs)?;
+                        let t_hdl = prof.then(std::time::Instant::now);
                         self.dev.io_out(port, data, obs)?;
+                        if let Some(t) = t_hdl {
+                            profile_stats::add(
+                                &profile_stats::STATS.io_handler_ns,
+                                t.elapsed().as_nanos() as u64,
+                            );
+                        }
                         Some(port)
                     }
                     VcpuExit::IoIn(port, data) => {
+                        if prof {
+                            match port {
+                                pv::PORT_CLOCK => {
+                                    profile_stats::add(&profile_stats::STATS.exit_port_clock, 1)
+                                }
+                                _ => {
+                                    profile_stats::add(&profile_stats::STATS.exit_port_other_io, 1)
+                                }
+                            }
+                        }
                         self.dev.step += 1;
                         self.dev.drain_io(obs)?;
+                        let t_hdl = prof.then(std::time::Instant::now);
                         self.dev.io_in(port, data)?;
+                        if let Some(t) = t_hdl {
+                            profile_stats::add(
+                                &profile_stats::STATS.io_handler_ns,
+                                t.elapsed().as_nanos() as u64,
+                            );
+                        }
                         Some(port)
                     }
                     VcpuExit::MmioRead(addr, data) => {
+                        if prof {
+                            let c = if (VIRTIO_FS_MMIO_BASE
+                                ..VIRTIO_FS_MMIO_BASE + VIRTIO_FS_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_fs
+                            } else if (VIRTIO_VSOCK_MMIO_BASE
+                                ..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_vsock
+                            } else if (VIRTIO_NET_MMIO_BASE
+                                ..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_net
+                            } else if (VIRTIO_BLK_MMIO_BASE
+                                ..VIRTIO_BLK_MMIO_BASE + VIRTIO_BLK_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_blk
+                            } else if (VIRTIO_CONSOLE_MMIO_BASE
+                                ..VIRTIO_CONSOLE_MMIO_BASE + VIRTIO_CONSOLE_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_console
+                            } else if (VIRTIO_RNG_MMIO_BASE
+                                ..VIRTIO_RNG_MMIO_BASE + VIRTIO_RNG_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_rng
+                            } else {
+                                &profile_stats::STATS.exit_mmio_other
+                            };
+                            profile_stats::add(c, 1);
+                        }
                         if (VIRTIO_FS_MMIO_BASE..VIRTIO_FS_MMIO_BASE + VIRTIO_FS_MMIO_SIZE)
                             .contains(&addr)
                             && let Some(vfs) = self.virtio_fs.as_ref()
@@ -2022,6 +2300,42 @@ impl Machine {
                         }
                     }
                     VcpuExit::MmioWrite(addr, data) => {
+                        if prof {
+                            let c = if (VIRTIO_FS_MMIO_BASE
+                                ..VIRTIO_FS_MMIO_BASE + VIRTIO_FS_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_fs
+                            } else if (VIRTIO_VSOCK_MMIO_BASE
+                                ..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_vsock
+                            } else if (VIRTIO_NET_MMIO_BASE
+                                ..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_net
+                            } else if (VIRTIO_BLK_MMIO_BASE
+                                ..VIRTIO_BLK_MMIO_BASE + VIRTIO_BLK_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_blk
+                            } else if (VIRTIO_CONSOLE_MMIO_BASE
+                                ..VIRTIO_CONSOLE_MMIO_BASE + VIRTIO_CONSOLE_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_console
+                            } else if (VIRTIO_RNG_MMIO_BASE
+                                ..VIRTIO_RNG_MMIO_BASE + VIRTIO_RNG_MMIO_SIZE)
+                                .contains(&addr)
+                            {
+                                &profile_stats::STATS.exit_virtio_rng
+                            } else {
+                                &profile_stats::STATS.exit_mmio_other
+                            };
+                            profile_stats::add(c, 1);
+                        }
                         if (VIRTIO_FS_MMIO_BASE..VIRTIO_FS_MMIO_BASE + VIRTIO_FS_MMIO_SIZE)
                             .contains(&addr)
                             && self.virtio_fs.is_some()
@@ -2271,7 +2585,12 @@ impl Machine {
                         debug_stop = self.debug_exit(arch.exception, arch.pc, arch.dr6)?;
                         None
                     }
-                    VcpuExit::Intr => None,
+                    VcpuExit::Intr => {
+                        if prof {
+                            profile_stats::add(&profile_stats::STATS.exit_intr, 1);
+                        }
+                        None
+                    }
                     VcpuExit::Hlt => bail!("the VM executed HLT; is its kernel built for Rewind?"),
                     other => bail!("unexpected exit at step {}: {other:?}", self.dev.step),
                 },
@@ -2282,6 +2601,14 @@ impl Machine {
             // A machine that stopped ends its trace here, whether a step
             // stopped it, as an exit or a stall does, or no step did, as a
             // triple fault.
+            if counted.is_none()
+                && let Some(t) = t_exit
+            {
+                profile_stats::add(
+                    &profile_stats::STATS.virtio_mmio_ns,
+                    t.elapsed().as_nanos() as u64,
+                );
+            }
             if let Some(stop) = self.dev.stop {
                 self.dev.end_trace(stop, obs)?;
                 return Ok(Outcome::Stopped(stop));
@@ -2336,8 +2663,22 @@ impl Machine {
                 let count = counter.read()?;
                 *hash = (*hash ^ count).wrapping_mul(0x100_0000_01b3);
             }
+            let t_after = prof.then(std::time::Instant::now);
             self.after_step(Quantum::Add)?;
+            if let Some(t) = t_after {
+                profile_stats::add(
+                    &profile_stats::STATS.after_step_ns,
+                    t.elapsed().as_nanos() as u64,
+                );
+            }
+            let t_we = prof.then(std::time::Instant::now);
             self.dev.write_event(obs);
+            if let Some(t) = t_we {
+                profile_stats::add(
+                    &profile_stats::STATS.write_event_ns,
+                    t.elapsed().as_nanos() as u64,
+                );
+            }
             if let Some(frame) = self.dev.tx_pending.take() {
                 self.dev.tx_queue.push_back((self.dev.clock.now, frame));
             }
@@ -2795,15 +3136,29 @@ impl Devices {
                 self.record_buffer.resize(len, 0);
                 self.ram.read_gpa(value, &mut self.record_buffer)?;
                 let record = &self.record_buffer;
+                if profile_stats::enabled() && record.len() >= 6 {
+                    let kind = u16::from_le_bytes([record[4], record[5]]) as usize;
+                    let idx = kind.min(profile_stats::EV_KINDS - 1);
+                    profile_stats::add(&profile_stats::STATS.emit_by_kind[idx], 1);
+                }
                 // A switch joins the pending batch, which is written first
                 // when it had no room for the switch.
-                if rewind_trace::switches::is_switch(record)
-                    && let Some(encoder) = self.switches.as_mut()
-                {
-                    if let Some(batch) = encoder.add(self.step, record)? {
+                if rewind_trace::switches::is_switch(record) {
+                    if obs.wants_trace_records()
+                        && let Some(encoder) = self.switches.as_mut()
+                        && let Some(batch) = encoder.add(self.step, record)?
+                    {
                         obs.record(self.step, &batch);
                     }
                     return Ok(());
+                }
+                if !obs.wants_trace_records() && record.len() >= 6 {
+                    let kind = u16::from_le_bytes([record[4], record[5]]);
+                    // Unrecorded exploration only inspects marks (kind 10) and
+                    // kernel console lines (kind 1).
+                    if kind != 10 && kind != 1 {
+                        return Ok(());
+                    }
                 }
 
                 // Any other record is an event, which waits in the record
@@ -2994,6 +3349,26 @@ impl Devices {
                 let (cov_addr, cov_size) = self.cov_region.map_or((0, 0), |c| (c.addr, c.size));
                 self.ram_write(shared + pv::SHARED_COV_ADDR, &cov_addr.to_le_bytes())?;
                 self.ram_write(shared + pv::SHARED_COV_SIZE, &cov_size.to_le_bytes())?;
+                let guest_caps = self.guest_trace_flags(shared)?;
+                if self.fast_cluster_exits
+                    && self.cluster_mode
+                    && self.clock_is_exits
+                    && (guest_caps & pv::TRACE_CAP_BUFFER_SWITCH != 0)
+                {
+                    self.ram_write(
+                        shared + pv::SHARED_CLOCK_STRIDE,
+                        &pv::CLUSTER_EXITS_CLOCK_STRIDE.to_le_bytes(),
+                    )?;
+                    self.ram_write(
+                        shared + pv::SHARED_TRACE_FLAGS,
+                        &pv::TRACE_FLAG_BUFFER_SWITCH.to_le_bytes(),
+                    )?;
+                } else if guest_caps != 0 {
+                    // Clear guest-advertised capability bits when fast exits are
+                    // off, without modifying reserved bytes on legacy v8 guests.
+                    self.ram_write(shared + pv::SHARED_CLOCK_STRIDE, &0u32.to_le_bytes())?;
+                    self.ram_write(shared + pv::SHARED_TRACE_FLAGS, &0u32.to_le_bytes())?;
+                }
                 self.shared = Some(shared);
                 self.io = Some(rewind_trace::io_records::Encoder::new());
                 self.switches = Some(rewind_trace::switches::Encoder::new());
@@ -3066,10 +3441,33 @@ impl Devices {
     /// the switches an earlier window left pending. Nothing for a guest
     /// kernel that buffers none.
     pub(crate) fn drain_io(&mut self, obs: &mut dyn Observer) -> Result<()> {
-        self.flush_switches(obs);
-        let (Some(shared), Some(encoder)) = (self.shared, self.io.as_mut()) else {
+        let prof = profile_stats::enabled();
+        let t0 = prof.then(std::time::Instant::now);
+        if prof {
+            profile_stats::add(&profile_stats::STATS.drain_io_calls, 1);
+        }
+        let wants_trace = obs.wants_trace_records();
+        if wants_trace {
+            self.flush_switches(obs);
+        }
+        let Some(shared) = self.shared else {
+            if let Some(t) = t0 {
+                profile_stats::add(
+                    &profile_stats::STATS.drain_io_ns,
+                    t.elapsed().as_nanos() as u64,
+                );
+            }
             return Ok(());
         };
+        if wants_trace && self.io.is_none() {
+            if let Some(t) = t0 {
+                profile_stats::add(
+                    &profile_stats::STATS.drain_io_ns,
+                    t.elapsed().as_nanos() as u64,
+                );
+            }
+            return Ok(());
+        }
         let read_u32 = |ram: &Mapping, at: u64| -> Result<u32> {
             let mut bytes = [0u8; 4];
             ram.read_gpa(at, &mut bytes)?;
@@ -3078,8 +3476,31 @@ impl Devices {
         let head = read_u32(&self.ram, shared + pv::SHARED_IO_HEAD)?;
         let lost = read_u32(&self.ram, shared + pv::SHARED_IO_LOST)?;
         if head == 0 && lost == 0 {
+            if let Some(t) = t0 {
+                profile_stats::add(
+                    &profile_stats::STATS.drain_io_ns,
+                    t.elapsed().as_nanos() as u64,
+                );
+            }
             return Ok(());
         }
+        if prof {
+            profile_stats::add(&profile_stats::STATS.drain_io_nonempty, 1);
+        }
+        if !wants_trace {
+            self.ram
+                .write_gpa(shared + pv::SHARED_IO_HEAD, &0u32.to_le_bytes())?;
+            self.ram
+                .write_gpa(shared + pv::SHARED_IO_LOST, &0u32.to_le_bytes())?;
+            if let Some(t) = t0 {
+                profile_stats::add(
+                    &profile_stats::STATS.drain_io_ns,
+                    t.elapsed().as_nanos() as u64,
+                );
+            }
+            return Ok(());
+        }
+        let encoder = self.io.as_mut().expect("checked above");
 
         // The buffer, up to its fill, which the guest never sets past its
         // size.
@@ -3094,20 +3515,34 @@ impl Devices {
         self.ram
             .write_gpa(shared + pv::SHARED_IO_LOST, &0u32.to_le_bytes())?;
 
-        let mut wakes = Vec::new();
-        for record in encoder.encode(self.step, &buffered, lost, &mut wakes) {
+        let mut sched = Vec::new();
+        for record in encoder.encode_with_sched(self.step, &buffered, lost, &mut sched) {
             obs.record(self.step, &record);
         }
 
-        // The wakes join the switches' pending batch, which is written
-        // first when it had no room for one.
+        // The wakes and buffered switches join the switches' pending batch in
+        // chronological order, flushing first when a batch has no room.
         if let Some(switches) = self.switches.as_mut() {
-            for wake in &mut wakes {
-                wake.ns = self.clock.now;
-                if let Some(batch) = switches.add_wake(wake) {
+            for ev in sched {
+                let batch = match ev {
+                    rewind_trace::io_records::SchedEvent::Wake(mut wake) => {
+                        wake.ns = self.clock.now;
+                        switches.add_wake(&wake)
+                    }
+                    rewind_trace::io_records::SchedEvent::Switch(sw) => {
+                        switches.add_buffered_switch(&sw)
+                    }
+                };
+                if let Some(batch) = batch {
                     obs.record(self.step, &batch);
                 }
             }
+        }
+        if let Some(t) = t0 {
+            profile_stats::add(
+                &profile_stats::STATS.drain_io_ns,
+                t.elapsed().as_nanos() as u64,
+            );
         }
         Ok(())
     }
@@ -3118,6 +3553,14 @@ impl Devices {
         let mut version = [0u8; 4];
         self.ram_read(shared + pv::SHARED_INTERFACE, &mut version)?;
         Ok(u32::from_le_bytes(version))
+    }
+
+    /// Reads `rewind_shared.trace_flags` from guest RAM (0 on older kernels or
+    /// when trace exit reduction was not enabled at `PORT_SETUP`).
+    pub(crate) fn guest_trace_flags(&self, shared: u64) -> Result<u32> {
+        let mut flags = [0u8; 4];
+        self.ram_read(shared + pv::SHARED_TRACE_FLAGS, &mut flags)?;
+        Ok(u32::from_le_bytes(flags))
     }
 
     #[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "used by x86 KVM port exits and unit tests"))]
@@ -3374,7 +3817,11 @@ mod tests {
             net_rx_pending: false,
             dirty_log_enabled: false,
             monitor_dirty_pages: std::collections::BTreeSet::new(),
+            keyframe_dirty_pages: checkpoint::PageBitmap::default(),
             virtio_blk_enabled: false,
+            clock_is_exits: false,
+            fast_cluster_exits: false,
+            poisoned: None,
         }
     }
 
@@ -3917,6 +4364,7 @@ mod machine_tests {
             coverage: false,
             virtio_devices: false,
             virtio_devices_v2: false,
+            fast_cluster_exits: false,
         }
     }
 

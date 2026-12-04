@@ -312,6 +312,11 @@ pub struct ClusterNodeManifest {
     /// `virtio-console`, `virtio-rng`). False for legacy and v1-VirtIO recordings.
     #[serde(default, skip_serializing_if = "is_false")]
     pub virtio_devices_v2: bool,
+    /// Whether the monitor negotiates cluster exits-clock fast-path hints
+    /// (`clock_stride` and buffered `REWIND_IO_SWITCH`) during `PORT_SETUP`.
+    /// False for legacy recordings so replay never perturbs reserved shared bytes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fast_cluster_exits: bool,
     pub spec: Spec,
 }
 

@@ -444,6 +444,26 @@ fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Lefto
         found.push(Leftover { path, bytes });
     }
 
+    // Cached warm-root snapshots for `rewind cluster explore` (rebuilt on
+    // demand on the next exploration run; GC holds `home.alone()` so no
+    // explore process is actively reading or writing them).
+    match fs::read_dir(home.warm_roots()) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                let bytes = if entry.file_type()?.is_dir() {
+                    crate::home::bytes_under(&path)
+                } else {
+                    entry.metadata()?.len()
+                };
+                found.push(Leftover { path, bytes });
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("reading {}", home.warm_roots().display())),
+    }
+
     // Stale exported snapshot root markers whose target file was deleted, plus
     // interrupted `.tmp-<pid>-*` marker writes left by dead processes (#1013).
     // Any non-NotFound error (such as EACCES on a live snapshot's parent dir)
@@ -1694,5 +1714,27 @@ mod tests {
             "gc must fail closed on delta-only .ckf chain"
         );
         let _ = fs::remove_dir_all(delta_home.root());
+    }
+
+    #[test]
+    fn gc_reclaims_cached_warm_roots_and_staging_dirs() {
+        let h = home("gc-warm-roots");
+        let cached = h.warm_roots().join("deadbeef");
+        let tmp = h.warm_roots().join(".tmp-deadbeef-1-0");
+        fs::create_dir_all(&cached).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(cached.join("root.kf"), vec![0xaa; 2048]).unwrap();
+        fs::write(tmp.join("partial"), vec![0xbb; 1024]).unwrap();
+
+        let planned = collect(&h, Act::DryRun).unwrap();
+        assert!(planned.leftovers.iter().any(|l| l.path == cached));
+        assert!(planned.leftovers.iter().any(|l| l.path == tmp));
+        assert!(cached.exists());
+
+        let removed = collect(&h, Act::Remove).unwrap();
+        assert!(removed.leftover_bytes() >= 3072);
+        assert!(!cached.exists());
+        assert!(!tmp.exists());
+        let _ = fs::remove_dir_all(h.root());
     }
 }

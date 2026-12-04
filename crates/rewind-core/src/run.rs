@@ -145,6 +145,7 @@ impl SpecExt for Spec {
             coverage: false,
             virtio_devices: self.virtio_devices,
             virtio_devices_v2: self.virtio_devices,
+            fast_cluster_exits: false,
         })
     }
 }

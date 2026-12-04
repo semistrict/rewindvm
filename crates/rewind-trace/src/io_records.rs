@@ -32,7 +32,7 @@
 use std::collections::HashMap;
 
 use crate::event::{HEADER_LEN, RECORD_MAX};
-use crate::switches::{Wake, WakeHow};
+use crate::switches::{BufferedSwitch, Wake, WakeHow};
 use crate::{Divergence, Part};
 
 /// The trace record kind read and write records are stored under. The
@@ -67,6 +67,16 @@ mod kind {
     pub(super) const LOST: u8 = 4;
     /// The guest's alone: a wake, which the trace keeps with the switches.
     pub(super) const WAKE: u8 = 5;
+    /// The guest's alone: a buffered context switch kept with the switches.
+    pub(super) const SWITCH: u8 = 6;
+}
+
+/// A scheduling event drained from the guest's lockless I/O buffer in
+/// chronological order, forwarded into [`crate::switches::Encoder`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SchedEvent {
+    Wake(Wake),
+    Switch(BufferedSwitch),
 }
 
 /// The bits of an encoded record's first byte: its kind, and whether its
@@ -247,6 +257,25 @@ impl Encoder {
         lost: u32,
         wakes: &mut Vec<Wake>,
     ) -> Vec<Vec<u8>> {
+        let mut sched = Vec::new();
+        let records = self.encode_with_sched(step, buffered, lost, &mut sched);
+        for ev in sched {
+            if let SchedEvent::Wake(wake) = ev {
+                wakes.push(wake);
+            }
+        }
+        records
+    }
+
+    /// Same as [`Encoder::encode`], preserving both buffered wakes and
+    /// buffered context switches (`REWIND_IO_SWITCH`) in chronological order.
+    pub fn encode_with_sched(
+        &mut self,
+        step: u64,
+        buffered: &[u8],
+        lost: u32,
+        sched: &mut Vec<SchedEvent>,
+    ) -> Vec<Vec<u8>> {
         let mut payloads: Vec<Vec<u8>> = Vec::new();
         let mut entry = Vec::new();
         let mut lost = lost;
@@ -261,7 +290,14 @@ impl Encoder {
             rest = &rest[guest.len..];
             if guest.kind == kind::WAKE {
                 match guest.wake(step) {
-                    Some(wake) => wakes.push(wake),
+                    Some(wake) => sched.push(SchedEvent::Wake(wake)),
+                    None => lost = lost.saturating_add(1),
+                }
+                continue;
+            }
+            if guest.kind == kind::SWITCH {
+                match guest.buffered_switch(step) {
+                    Some(sw) => sched.push(SchedEvent::Switch(sw)),
                     None => lost = lost.saturating_add(1),
                 }
                 continue;
@@ -318,6 +354,29 @@ struct GuestRecord<'a> {
 }
 
 impl<'a> GuestRecord<'a> {
+    /// A buffered switch record (`REWIND_IO_SWITCH`) drained at `step`:
+    /// `tid` is `next->pid`, `dev` is `next->tgid`, `ino` is virtual time `ns`,
+    /// and `data` holds `u16 flags`, `s32 blocked syscall`, and `comm` bytes.
+    fn buffered_switch(&self, step: u64) -> Option<BufferedSwitch> {
+        const SWITCH_HDR: usize = 6;
+        if self.data.len() < SWITCH_HDR {
+            return None;
+        }
+        let flags = u16::from_le_bytes([self.data[0], self.data[1]]);
+        let syscall = i32::from_le_bytes(self.data[2..6].try_into().expect("four bytes"));
+        let comm = &self.data[SWITCH_HDR..];
+        let end = comm.iter().position(|&b| b == 0).unwrap_or(comm.len());
+        Some(BufferedSwitch {
+            step,
+            ns: self.ino,
+            pid: self.dev,
+            tid: self.tid,
+            flags,
+            syscall,
+            name: String::from_utf8_lossy(&comm[..end]).into_owned(),
+        })
+    }
+
     /// A wake record's wake, taken at `step`: the woken thread, then the
     /// waker and how. None when it does not read.
     fn wake(&self, step: u64) -> Option<Wake> {
@@ -1019,5 +1078,54 @@ mod tests {
         assert_eq!(log.paths, vec!["a", "b"]);
         assert_eq!(log.records[0].io, Io::ReadOpen { tid: 1, path: 0 });
         assert_eq!(log.records[1].io, Io::ReadOpen { tid: 2, path: 1 });
+    }
+
+    #[test]
+    fn buffered_switches_and_wakes_preserve_order() {
+        let mut raw = Vec::new();
+        // Wake tid=7 by waker=3 (Task=0).
+        let wake_len = (GUEST_HEADER_LEN + 5) as u16;
+        raw.extend_from_slice(&wake_len.to_le_bytes());
+        raw.push(kind::WAKE);
+        raw.push(0);
+        raw.extend_from_slice(&7u32.to_le_bytes());
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&3u32.to_le_bytes());
+        raw.push(0);
+
+        // Buffered switch to pid=10, tid=7, ns=5000, runnable, syscall=-1, comm="worker".
+        let comm = b"worker";
+        let sw_len = (GUEST_HEADER_LEN + 6 + comm.len()) as u16;
+        raw.extend_from_slice(&sw_len.to_le_bytes());
+        raw.push(kind::SWITCH);
+        raw.push(0);
+        raw.extend_from_slice(&7u32.to_le_bytes());
+        raw.extend_from_slice(&5000u64.to_le_bytes());
+        raw.extend_from_slice(&10u32.to_le_bytes());
+        raw.extend_from_slice(&(1u16 << 2).to_le_bytes()); // FLAG_PREV_RUNNABLE
+        raw.extend_from_slice(&(-1i32).to_le_bytes());
+        raw.extend_from_slice(comm);
+
+        let mut enc = Encoder::new();
+        let mut sched = Vec::new();
+        let io_recs = enc.encode_with_sched(42, &raw, 0, &mut sched);
+        assert!(io_recs.is_empty());
+        assert_eq!(sched.len(), 2);
+        match &sched[0] {
+            SchedEvent::Wake(w) => {
+                assert_eq!((w.step, w.tid, w.waker, w.how), (42, 7, 3, WakeHow::Task));
+            }
+            other => panic!("expected Wake first, got {other:?}"),
+        }
+        match &sched[1] {
+            SchedEvent::Switch(sw) => {
+                assert_eq!(
+                    (sw.step, sw.ns, sw.pid, sw.tid, sw.syscall, sw.name.as_str()),
+                    (42, 5000, 10, 7, -1, "worker")
+                );
+            }
+            other => panic!("expected Switch second, got {other:?}"),
+        }
     }
 }

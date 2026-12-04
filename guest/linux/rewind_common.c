@@ -98,6 +98,14 @@ void __init rewind_common_init_shared(void)
 	rewind_shared.syscall_cov_buf = __pa_symbol(&rewind_syscall_cov);
 	rewind_shared.syscall_cov_size = sizeof(rewind_syscall_cov);
 	rewind_shared.syscall_cov_arch = arch;
+	/*
+	 * Advertise supported optional trace/exit fast-path capabilities in
+	 * the upper capability bitmask before PORT_SETUP. Older monitors never
+	 * set the lower activation bits, so switch buffering stays disabled
+	 * unless a capable monitor explicitly enables REWIND_TRACE_FLAG_BUFFER_SWITCH
+	 * during PORT_SETUP (#3019).
+	 */
+	rewind_shared.trace_flags = REWIND_TRACE_CAP_BUFFER_SWITCH;
 }
 
 enum rewind_io_kind {
@@ -110,6 +118,13 @@ enum rewind_io_kind {
 	 * one of enum rewind_wake_how. 4 is the monitor's, for records lost.
 	 */
 	REWIND_IO_WAKE = 5,
+	/*
+	 * A context switch buffered without an exit when trace_flags has
+	 * REWIND_TRACE_FLAG_BUFFER_SWITCH set. tid is next->pid, dev is
+	 * next->tgid, ino is rewind_shared.now, and data holds u16 flags,
+	 * s32 blocked syscall (or -1), and next->comm bytes.
+	 */
+	REWIND_IO_SWITCH = 6,
 };
 
 /* What woke a thread, in a wake record. */
@@ -135,11 +150,12 @@ struct rewind_io_record {
 } __packed;
 
 /*
- * Appends one record. Interrupts are off, and io_head moves only once the
- * record is whole, so the monitor never sees a record half written.
+ * Attempts to append one record without touching `io_lost` when full.
+ * Interrupts are off, and io_head moves only once the record is whole, so
+ * the monitor never sees a record half written.
  */
-static void rewind_io_append_raw(u8 kind, u32 tid, u64 ino, u32 dev,
-				 const void *data, size_t len)
+static bool rewind_io_try_append_raw(u8 kind, u32 tid, u64 ino, u32 dev,
+				     const void *data, size_t len)
 {
 	struct rewind_io_record *rec;
 	unsigned long irqflags;
@@ -150,10 +166,8 @@ static void rewind_io_append_raw(u8 kind, u32 tid, u64 ino, u32 dev,
 	local_irq_save(irqflags);
 	head = READ_ONCE(rewind_shared.io_head);
 	if (head + size > REWIND_IO_BUF_SIZE) {
-		WRITE_ONCE(rewind_shared.io_lost,
-			   READ_ONCE(rewind_shared.io_lost) + 1);
 		local_irq_restore(irqflags);
-		return;
+		return false;
 	}
 	rec = (struct rewind_io_record *)(rewind_io_buf + head);
 	rec->len = size;
@@ -164,6 +178,23 @@ static void rewind_io_append_raw(u8 kind, u32 tid, u64 ino, u32 dev,
 	rec->dev = dev;
 	memcpy(rec->data, data, len);
 	WRITE_ONCE(rewind_shared.io_head, head + size);
+	local_irq_restore(irqflags);
+	return true;
+}
+
+/*
+ * Appends one record, counting drops in `io_lost` when full.
+ */
+static void rewind_io_append_raw(u8 kind, u32 tid, u64 ino, u32 dev,
+				 const void *data, size_t len)
+{
+	unsigned long irqflags;
+
+	if (rewind_io_try_append_raw(kind, tid, ino, dev, data, len))
+		return;
+	local_irq_save(irqflags);
+	WRITE_ONCE(rewind_shared.io_lost,
+		   READ_ONCE(rewind_shared.io_lost) + 1);
 	local_irq_restore(irqflags);
 }
 
@@ -239,6 +270,49 @@ noinstr unsigned long rewind_get_entropy(void)
 noinstr u64 rewind_sched_clock(void)
 {
 	return READ_ONCE(rewind_shared.now);
+}
+
+static u64 rewind_last_clock_now;
+static u32 rewind_same_clock_reads;
+
+/*
+ * Virtual clocksource read. When the monitor configures clock_stride > 1
+ * (exits-clock clusters), reads return rewind_shared.now directly without a
+ * VM exit until clock_stride consecutive reads observe the same timestamp,
+ * keeping clock reads monotonic and spin loops bounded while removing most
+ * clock exits deterministically across record, replay, and explore.
+ */
+u64 rewind_common_clock_read(void)
+{
+	u32 stride = READ_ONCE(rewind_shared.clock_stride);
+	u64 now = READ_ONCE(rewind_shared.now);
+	unsigned long irqflags;
+
+	if (stride > 1 && now != 0) {
+		bool do_exit = false;
+
+		local_irq_save(irqflags);
+		if (now != rewind_last_clock_now) {
+			rewind_last_clock_now = now;
+			rewind_same_clock_reads = 1;
+		} else if (++rewind_same_clock_reads >= stride) {
+			rewind_same_clock_reads = 0;
+			do_exit = true;
+		}
+		local_irq_restore(irqflags);
+		if (!do_exit)
+			return now;
+	}
+	rewind_arch_clock_exit();
+	barrier();
+	now = READ_ONCE(rewind_shared.now);
+	if (stride > 1) {
+		local_irq_save(irqflags);
+		rewind_last_clock_now = now;
+		rewind_same_clock_reads = 0;
+		local_irq_restore(irqflags);
+	}
+	return now;
 }
 
 /*
@@ -537,6 +611,31 @@ void rewind_switch(struct task_struct *next, struct task_struct *prev)
 		flags |= REWIND_FLAG_PREV_RUNNABLE;
 	else if (prev->mm)
 		syscall = syscall_get_nr(prev, task_pt_regs(prev));
+	if (READ_ONCE(rewind_shared.trace_flags) &
+	    REWIND_TRACE_FLAG_BUFFER_SWITCH) {
+		u8 data[sizeof(u16) + sizeof(s32) + TASK_COMM_LEN];
+		size_t comm_len = strnlen(next->comm, TASK_COMM_LEN);
+		size_t payload_len = sizeof(flags) + sizeof(syscall) + comm_len;
+
+		memcpy(data, &flags, sizeof(flags));
+		memcpy(data + sizeof(flags), &syscall, sizeof(syscall));
+		memcpy(data + sizeof(flags) + sizeof(syscall),
+		       next->comm, comm_len);
+		if (rewind_io_try_append_raw(REWIND_IO_SWITCH, next->pid,
+					     READ_ONCE(rewind_shared.now),
+					     next->tgid, data, payload_len))
+			return;
+		/*
+		 * I/O ring is full: force a deterministic clock exit so the
+		 * monitor drains all buffered records and resets io_head to 0,
+		 * then re-append without ever losing a context switch.
+		 */
+		rewind_arch_clock_exit();
+		if (rewind_io_try_append_raw(REWIND_IO_SWITCH, next->pid,
+					     READ_ONCE(rewind_shared.now),
+					     next->tgid, data, payload_len))
+			return;
+	}
 	rewind_emit(REWIND_EV_SWITCH, flags, next->tgid, next->pid, prev->pid,
 		    &syscall, sizeof(syscall),
 		    next->comm, strnlen(next->comm, TASK_COMM_LEN));

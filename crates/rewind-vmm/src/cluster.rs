@@ -218,6 +218,13 @@ pub trait ClusterObserver {
     fn node_step_limit(&self, _node: usize) -> Option<u64> {
         None
     }
+    /// Whether this observer consumes full trace batches (`REWIND_EV_IO`,
+    /// `REWIND_EV_SWITCH` batches, and non-mark/non-console events). Returning
+    /// `false` lets the monitor clear `rewind_shared.io_head`/`io_lost` without
+    /// host-side varint encoding while keeping guest RAM bit-for-bit identical.
+    fn wants_trace_records(&self) -> bool {
+        true
+    }
 }
 
 /// Serializable state of one node inside a [`ClusterKeyframe`].
@@ -347,6 +354,7 @@ struct SliceEvents {
 
 struct BufferingObserver {
     step_base: u64,
+    wants_trace_records: bool,
     events: SliceEvents,
 }
 
@@ -359,6 +367,10 @@ impl Observer for BufferingObserver {
 
     fn serial(&mut self, step: u64, byte: u8) {
         self.events.serial.push((self.step_base + step, byte));
+    }
+
+    fn wants_trace_records(&self) -> bool {
+        self.wants_trace_records
     }
 }
 
@@ -892,6 +904,7 @@ enum WorkerReq {
         max_steps: u64,
         step_base: u64,
         allow_idle_skip: bool,
+        wants_trace_records: bool,
     },
     DeliverRx {
         frame: Vec<u8>,
@@ -1344,11 +1357,13 @@ fn worker_loop(
                 max_steps,
                 step_base,
                 allow_idle_skip,
+                wants_trace_records,
             } => {
                 let res = match machine.as_mut() {
                     Some(m) => {
                         let mut obs = BufferingObserver {
                             step_base,
+                            wants_trace_records,
                             events: SliceEvents::default(),
                         };
                         let should_run = shared_intr
@@ -1975,6 +1990,7 @@ mod proc_worker {
             max_steps: u64,
             step_base: u64,
             allow_idle_skip: bool,
+            wants_trace_records: bool,
         },
         DeliverRx {
             frame: Vec<u8>,
@@ -2349,6 +2365,7 @@ mod proc_worker {
                     max_steps,
                     step_base,
                     allow_idle_skip,
+                    wants_trace_records,
                 } => WireReq::RunSlice {
                     slice_id,
                     horizon_local,
@@ -2356,6 +2373,7 @@ mod proc_worker {
                     max_steps,
                     step_base,
                     allow_idle_skip,
+                    wants_trace_records,
                 },
                 WorkerReq::DeliverRx { frame } => WireReq::DeliverRx { frame },
                 WorkerReq::DeliverVsock { conn_id, resp } => {
@@ -2778,11 +2796,13 @@ mod proc_worker {
                     max_steps,
                     step_base,
                     allow_idle_skip,
+                    wants_trace_records,
                 } => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
                         Some(m) => {
                             let mut obs = BufferingObserver {
                                 step_base,
+                                wants_trace_records,
                                 events: SliceEvents::default(),
                             };
                             let should_run = shared_intr
@@ -3519,6 +3539,15 @@ struct ClusterCheckpoint {
 }
 
 /// Live runtime state of one node in the cluster.
+/// Per-node generation metadata passed to [`Cluster::visit_node_coverage_raw`].
+#[derive(Clone, Copy, Debug)]
+pub struct NodeCoverageMeta {
+    pub node_idx: usize,
+    pub vm_gen: u64,
+    pub carry_gen: u64,
+    pub syscall_clear_gen: u64,
+}
+
 struct LiveNode {
     #[cfg(target_os = "macos")]
     node_idx: usize,
@@ -3576,6 +3605,15 @@ struct LiveNode {
     /// coverage region included, so its counts are kept here and added to
     /// what the next boot counts.
     coverage_carry: Option<Box<Coverage>>,
+    /// Monotonic generation incremented whenever `coverage_carry` is replaced
+    /// or mutated (`crash`, `restart` carry seeding, `rewind`, `restore`,
+    /// trace reset), so samplers refold carried coverage even for syscall-only
+    /// VMs without a coverage region (#3026).
+    carry_gen: u64,
+    /// Monotonic generation incremented whenever the live guest syscall
+    /// coverage table is cleared in place, so samplers reset their sampled slot
+    /// bitsets even within the same `vm_gen` (#3025).
+    syscall_clear_gen: u64,
     /// Active schedule currently applied to this node's live VM (initially
     /// `cfg.config.schedule`, updated on `branch_in_place` / `rewind_with_branch`
     /// and reset to `cfg.config.schedule` on reboot).
@@ -3908,6 +3946,7 @@ impl LiveNode {
             }
         };
         self.coverage_carry = next_carry;
+        self.carry_gen = self.carry_gen.wrapping_add(1);
         self.step_base = self.step_base.saturating_add(steps).saturating_add(1);
         self.meta = None;
         self.paused = false;
@@ -3996,7 +4035,7 @@ impl LiveNode {
 
     /// Resets the node's guest kernel syscall coverage table in place.
     fn clear_syscall_coverage(&mut self) -> Result<()> {
-        match &mut self.backend {
+        let res = match &mut self.backend {
             NodeBackend::Local(opt) => match opt.as_deref_mut() {
                 Some(m) => m.clear_syscall_coverage(),
                 None => Ok(()),
@@ -4014,7 +4053,10 @@ impl LiveNode {
                     ),
                 }
             }
-        }
+        };
+        res?;
+        self.syscall_clear_gen = self.syscall_clear_gen.wrapping_add(1);
+        Ok(())
     }
 
     /// The node's coverage for its current live boot only, without absorbing
@@ -4522,6 +4564,7 @@ impl LiveNode {
                     &region[crate::coverage::SITES_OFFSET..sites_end],
                 )?;
                 self.coverage_carry = Some(Box::new(next_carry));
+                self.carry_gen = self.carry_gen.wrapping_add(1);
             }
         }
         Ok(())
@@ -4983,6 +5026,8 @@ impl Cluster {
                     pending_rx: VecDeque::new(),
                     pending_vsock_responses: VecDeque::new(),
                     coverage_carry: None,
+                    carry_gen: 0,
+                    syscall_clear_gen: 0,
                     active_schedule: node_cfg.config.schedule.clone(),
                 });
             }
@@ -5035,6 +5080,8 @@ impl Cluster {
                     pending_rx: VecDeque::new(),
                     pending_vsock_responses: VecDeque::new(),
                     coverage_carry: None,
+                    carry_gen: 0,
+                    syscall_clear_gen: 0,
                     active_schedule: node_cfg.config.schedule.clone(),
                 });
             }
@@ -5197,6 +5244,8 @@ impl Cluster {
                         .cloned()
                         .collect(),
                     coverage_carry: last_nk.coverage_carry.clone(),
+                    carry_gen: u64::from(last_nk.coverage_carry.is_some()),
+                    syscall_clear_gen: 0,
                     active_schedule,
                 };
                 if last_nk.disk.is_some() {
@@ -5343,6 +5392,8 @@ impl Cluster {
                 pending_rx: last_nk.pending_rx.iter().cloned().collect(),
                 pending_vsock_responses: last_nk.pending_vsock_responses.iter().cloned().collect(),
                 coverage_carry: last_nk.coverage_carry.clone(),
+                carry_gen: u64::from(last_nk.coverage_carry.is_some()),
+                syscall_clear_gen: 0,
                 active_schedule,
             };
             if last_nk.disk.is_some() {
@@ -6234,6 +6285,7 @@ impl Cluster {
         // workers into `node.backend` infallibly (parking or shutting down the
         // outgoing worker according to `swap_outgoing_has_cps`).
         let mut any_committed = false;
+        let mut any_rollback_failed = false;
         #[cfg(target_os = "macos")]
         for (idx, target_gen) in swap_target_gen.into_iter().enumerate() {
             if let Some(vg) = target_gen {
@@ -6371,6 +6423,11 @@ impl Cluster {
                     match local_res {
                         Ok(()) => any_committed = true,
                         Err(e) => {
+                            if format!("{e:#}")
+                                .contains(crate::checkpoint::REWIND_ROLLBACK_FAILED_MARKER)
+                            {
+                                any_rollback_failed = true;
+                            }
                             first_err = Some(e);
                             break;
                         }
@@ -6403,6 +6460,11 @@ impl Cluster {
                     worker_metas[idx] = Some(pair);
                 }
                 Err(e) => {
+                    if format!("{e:#}")
+                        .contains(crate::checkpoint::REWIND_ROLLBACK_FAILED_MARKER)
+                    {
+                        any_rollback_failed = true;
+                    }
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
@@ -6410,7 +6472,7 @@ impl Cluster {
             }
         }
         if let Some(err) = first_err {
-            if any_committed {
+            if any_committed || any_rollback_failed {
                 self.poisoned = Some(format!("mid-commit rewind failure: {err:#}"));
             }
             return Err(err);
@@ -6443,6 +6505,8 @@ impl Cluster {
             node.pending_rx = ncp.pending_rx.clone();
             node.pending_vsock_responses = ncp.pending_vsock_responses.clone();
             node.coverage_carry = ncp.coverage_carry.clone();
+            node.carry_gen = node.carry_gen.wrapping_add(1);
+            node.syscall_clear_gen = node.syscall_clear_gen.wrapping_add(1);
             node.cfg.base_seed = node_base_seeds[idx];
             node.active_schedule = node_schedules[idx]
                 .clone()
@@ -7736,6 +7800,8 @@ impl Cluster {
             node.pending_vsock_responses =
                 last_nk.pending_vsock_responses.iter().cloned().collect();
             node.coverage_carry = last_nk.coverage_carry.clone();
+            node.carry_gen = node.carry_gen.wrapping_add(1);
+            node.syscall_clear_gen = node.syscall_clear_gen.wrapping_add(1);
             node.cfg.base_seed = last
                 .node_base_seeds
                 .get(idx)
@@ -8125,6 +8191,46 @@ impl Cluster {
         self.nodes.iter().map(LiveNode::live_coverage).collect()
     }
 
+    /// Returns `true` if any node carries pre-crash coverage from an earlier
+    /// boot (so `coverage()` and `live_coverage()` may differ).
+    pub fn has_crashed_coverage(&self) -> bool {
+        self.nodes.iter().any(|n| n.coverage_carry.is_some())
+    }
+
+    /// Visits every node's live coverage region slice, live syscall coverage
+    /// slice, [`NodeCoverageMeta`], and optional pre-crash carried [`Coverage`]
+    /// without allocating or cloning guest RAM for local-backed nodes.
+    pub fn visit_node_coverage_raw(
+        &self,
+        mut f: impl FnMut(NodeCoverageMeta, Option<&[u8]>, Option<&[u8]>, Option<&Coverage>),
+    ) -> Result<()> {
+        for (idx, node) in self.nodes.iter().enumerate() {
+            let meta = NodeCoverageMeta {
+                node_idx: idx,
+                vm_gen: node.vm_gen,
+                carry_gen: node.carry_gen,
+                syscall_clear_gen: node.syscall_clear_gen,
+            };
+            let carry = node.coverage_carry.as_deref();
+            match &node.backend {
+                NodeBackend::Local(Some(m)) => {
+                    m.with_coverage_slices(|region, syscalls| {
+                        f(meta, region, syscalls, carry);
+                    })?;
+                }
+                NodeBackend::Local(None) => {
+                    f(meta, None, None, carry);
+                }
+                NodeBackend::Worker(_) => {
+                    let region = node.read_coverage_region()?;
+                    let syscalls = node.read_syscall_coverage_raw()?;
+                    f(meta, region.as_deref(), syscalls.as_deref(), carry);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The BUGGIFY sites the nodes drew, by name, with whether each is
     /// active (on any node), including sites drawn via legacy HTTP `/buggify/`.
     pub fn buggify_sites(&self) -> Result<BTreeMap<String, bool>> {
@@ -8250,6 +8356,7 @@ impl Cluster {
                 carry.syscalls.entries.clear();
                 carry.syscalls.l1_dropped = 0;
                 carry.syscalls.l2_dropped = 0;
+                node.carry_gen = node.carry_gen.wrapping_add(1);
             }
         }
         Ok(())
@@ -8589,6 +8696,51 @@ impl Cluster {
         self.ensure_not_poisoned()?;
         let mut net_events = Vec::new();
         let n = self.nodes.len();
+        let wants_trace_records = obs.wants_trace_records();
+
+        // Start a single watchdog thread for the entire `Cluster::run()` call
+        // instead of spawning and joining a new OS thread on every local node
+        // slice (#100k+ thread spawns/branch in `explore`).
+        struct RunWatchdogGuard {
+            watchdog: Option<crate::watchdog::Watchdog>,
+            interrupters: Arc<Mutex<Vec<Interrupter>>>,
+            expired: Arc<std::sync::atomic::AtomicBool>,
+            vm_gens: Vec<u64>,
+        }
+        impl Drop for RunWatchdogGuard {
+            fn drop(&mut self) {
+                drop(self.watchdog.take());
+                if let Ok(list) = self.interrupters.lock() {
+                    for intr in list.iter() {
+                        intr.clear();
+                    }
+                }
+            }
+        }
+        let collect_local_interrupters = |nodes: &[LiveNode]| -> Vec<Interrupter> {
+            nodes
+                .iter()
+                .filter_map(|node| match &node.backend {
+                    NodeBackend::Local(Some(m)) => Some(m.interrupter()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut run_watchdog = deadline.map(|d| {
+            let vm_gens: Vec<u64> = self.nodes.iter().map(|node| node.vm_gen).collect();
+            let interrupters = Arc::new(Mutex::new(collect_local_interrupters(&self.nodes)));
+            let watchdog = crate::watchdog::Watchdog::start_with_interrupters(
+                crate::Deadline::At(d),
+                interrupters.clone(),
+            );
+            let expired = watchdog.expired();
+            RunWatchdogGuard {
+                watchdog: Some(watchdog),
+                interrupters,
+                expired,
+                vm_gens,
+            }
+        });
 
         loop {
             if obs.stop()
@@ -8972,7 +9124,24 @@ impl Cluster {
 
             // 4. Execute all eligible nodes in `batch` (in parallel on their
             //    dedicated worker threads when workers are enabled).
-            let replies = self.execute_batch(&batch, deadline)?;
+            if let Some(wd) = run_watchdog.as_mut() {
+                let changed = self
+                    .nodes
+                    .iter()
+                    .zip(wd.vm_gens.iter())
+                    .any(|(node, &g)| node.vm_gen != g);
+                if changed {
+                    for (node, slot) in self.nodes.iter().zip(wd.vm_gens.iter_mut()) {
+                        *slot = node.vm_gen;
+                    }
+                    if let Ok(mut list) = wd.interrupters.lock() {
+                        *list = collect_local_interrupters(&self.nodes);
+                    }
+                }
+            }
+            let deadline_expired = run_watchdog.as_ref().map(|wd| wd.expired.as_ref());
+            let replies =
+                self.execute_batch(&batch, deadline, deadline_expired, wants_trace_records)?;
 
             // Record whether any node hit a wall-clock deadline or external
             // SIGTERM interrupt. Commit every worker reply first so no drained
@@ -9095,6 +9264,10 @@ impl Cluster {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "local cluster slice execution parameters"
+    )]
     fn run_local_node_slice(
         m: &mut Machine,
         horizon_local: u64,
@@ -9102,27 +9275,21 @@ impl Cluster {
         max_steps: u64,
         step_base: u64,
         allow_idle_skip: bool,
-        deadline: Option<Instant>,
+        deadline_expired: Option<&std::sync::atomic::AtomicBool>,
+        wants_trace_records: bool,
     ) -> Result<SliceReply> {
         let mut buf = BufferingObserver {
             step_base,
+            wants_trace_records,
             events: SliceEvents::default(),
         };
-        let outcome = if deadline.is_some_and(|d| Instant::now() >= d) {
+        let outcome = if deadline_expired
+            .is_some_and(|e| e.load(std::sync::atomic::Ordering::Acquire))
+        {
             SliceOutcome::Interrupted
         } else {
             m.set_coverage_now(horizon_cluster_ns)?;
-            let watchdog = deadline.map(|d| {
-                crate::watchdog::Watchdog::start_with_interrupter(
-                    crate::Deadline::At(d),
-                    Some(m.interrupter()),
-                )
-            });
             let res = m.run_cluster_slice(horizon_local, max_steps, allow_idle_skip, &mut buf);
-            drop(watchdog);
-            if deadline.is_some() {
-                m.interrupter().clear();
-            }
             SliceOutcome::from_outcome(res?)?
         };
         let tx_frames = m.take_tx_frames();
@@ -9143,6 +9310,8 @@ impl Cluster {
         &mut self,
         batch: &[(usize, u64, u64, u64, bool)],
         deadline: Option<Instant>,
+        deadline_expired: Option<&std::sync::atomic::AtomicBool>,
+        wants_trace_records: bool,
     ) -> Result<Vec<(usize, SliceReply)>> {
         let mut results: HashMap<usize, SliceReply> = HashMap::with_capacity(batch.len());
 
@@ -9160,13 +9329,15 @@ impl Cluster {
                         max_steps,
                         step_base,
                         allow_idle_skip,
+                        wants_trace_records,
                     })?;
                     dispatched_workers.push((idx, slice_id));
                 }
             }
 
-            // Run any local-backed nodes inline (sharing the deadline-aware
-            // watchdog path so 1-node Linux clusters respect wall deadlines).
+            // Run any local-backed nodes inline (sharing the run-scoped
+            // watchdog so 1-node Linux clusters respect wall deadlines without
+            // spawning an OS thread per slice).
             for &(idx, horizon_local, horizon_cluster_ns, max_steps, allow_idle_skip) in batch {
                 let step_base = self.nodes[idx].step_base;
                 if let NodeBackend::Local(opt) = &mut self.nodes[idx].backend {
@@ -9178,7 +9349,8 @@ impl Cluster {
                         max_steps,
                         step_base,
                         allow_idle_skip,
-                        deadline,
+                        deadline_expired,
+                        wants_trace_records,
                     )?;
                     results.insert(idx, reply);
                 }
@@ -9284,7 +9456,8 @@ impl Cluster {
                             max_steps,
                             step_base,
                             allow_idle_skip,
-                            deadline,
+                            deadline_expired,
+                            wants_trace_records,
                         )?
                     }
                     NodeBackend::Worker(w) => {
@@ -9296,6 +9469,7 @@ impl Cluster {
                             max_steps,
                             step_base,
                             allow_idle_skip,
+                            wants_trace_records,
                         })?;
                         let resp = if let Some(d) = deadline {
                             let rem = d.saturating_duration_since(Instant::now());
@@ -9937,6 +10111,7 @@ mod tests {
                 coverage: true,
                 virtio_devices: true,
                 virtio_devices_v2: true,
+                fast_cluster_exits: false,
             },
             base_seed: 1,
             clock_skew_ns: 0,
@@ -9989,6 +10164,8 @@ mod tests {
             pending_rx: VecDeque::new(),
             pending_vsock_responses: VecDeque::new(),
             coverage_carry: None,
+            carry_gen: 0,
+            syscall_clear_gen: 0,
             active_schedule: rewind_trace::schedule::Schedule::default(),
         };
         Cluster {
@@ -10412,6 +10589,8 @@ mod tests {
             pending_rx: VecDeque::new(),
             pending_vsock_responses: VecDeque::new(),
             coverage_carry: None,
+            carry_gen: 0,
+            syscall_clear_gen: 0,
             active_schedule: rewind_trace::schedule::Schedule::default(),
         }
     }

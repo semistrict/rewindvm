@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -106,6 +106,19 @@ impl Watchdog {
         deadline: Deadline,
         interrupter: Option<crate::Interrupter>,
     ) -> Watchdog {
+        let list = Arc::new(Mutex::new(interrupter.into_iter().collect()));
+        Self::start_with_interrupters(deadline, list)
+    }
+
+    /// Watches the calling thread until `deadline`, interrupting every
+    /// [`crate::Interrupter`] registered in `interrupters` as well as signaling
+    /// the calling thread once the deadline passes. Lets [`crate::cluster::Cluster::run`]
+    /// keep a single watchdog thread across all slices of a run instead of
+    /// spawning and joining an OS thread per slice.
+    pub(crate) fn start_with_interrupters(
+        deadline: Deadline,
+        interrupters: Arc<Mutex<Vec<crate::Interrupter>>>,
+    ) -> Watchdog {
         install_signal_handler();
         let expired = Arc::new(AtomicBool::new(false));
         // SAFETY: pthread_self has no preconditions.
@@ -130,8 +143,10 @@ impl Watchdog {
             // consumes `interrupter` sees `expired == true` with Acquire.
             mark.store(true, Ordering::Release);
             loop {
-                if let Some(ref intr) = interrupter {
-                    intr.interrupt();
+                if let Ok(list) = interrupters.lock() {
+                    for intr in list.iter() {
+                        intr.interrupt();
+                    }
                 }
                 target.signal();
                 if stopped.recv_timeout(RESIGNAL) != Err(RecvTimeoutError::Timeout) {

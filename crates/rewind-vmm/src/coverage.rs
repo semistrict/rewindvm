@@ -686,6 +686,100 @@ pub struct Coverage {
 }
 
 impl Coverage {
+    /// Zero-allocation scan over the site table of a raw guest coverage region,
+    /// invoking `on_probe(hash, hits)` for every hit probe site and
+    /// `on_buggify(hash, active)` for every BUGGIFY site. Returns `true` when
+    /// the region header is valid.
+    pub fn scan_raw_sites(
+        region: &[u8],
+        mut on_probe: impl FnMut(u64, u64),
+        mut on_buggify: impl FnMut(u64, bool),
+    ) -> bool {
+        if region.len() < CONTROL_LEN
+            || u32_at(region, HDR_MAGIC) != MAGIC
+            || u32_at(region, HDR_VERSION) != VERSION
+        {
+            return false;
+        }
+        for i in 0..SITES {
+            let e = &region[SITES_OFFSET + i * SITE_SIZE..SITES_OFFSET + (i + 1) * SITE_SIZE];
+            let hash = u64_at(e, SITE_HASH);
+            if hash == 0 {
+                continue;
+            }
+            let kind = e[SITE_KIND];
+            if kind & KIND_PROBE != 0 {
+                let hits = u64_at(e, SITE_HITS);
+                if hits > 0 {
+                    on_probe(hash, hits);
+                }
+            }
+            if kind & KIND_BUGGIFY != 0 {
+                on_buggify(hash, e[SITE_STATE] == STATE_ACTIVE);
+            }
+        }
+        true
+    }
+
+    /// Zero-allocation scan over the ready SanCov modules of a validated guest
+    /// coverage region, invoking `on_module(mod_key, counters)` for each.
+    pub fn scan_raw_modules(region: &[u8], mut on_module: impl FnMut(u64, &[u8])) {
+        if region.len() < CONTROL_LEN
+            || u32_at(region, HDR_MAGIC) != MAGIC
+            || u32_at(region, HDR_VERSION) != VERSION
+        {
+            return;
+        }
+        for i in 0..MODULES {
+            let e =
+                &region[MODULES_OFFSET + i * MODULE_SIZE..MODULES_OFFSET + (i + 1) * MODULE_SIZE];
+            let key = u64_at(e, MOD_KEY);
+            if key == 0 || u32_at(e, MOD_STATE) != MODULE_READY {
+                continue;
+            }
+            let off = u32_at(e, MOD_OFFSET) as usize;
+            let len = u32_at(e, MOD_LEN) as usize;
+            if let Some(run) = off
+                .checked_add(len)
+                .filter(|end| *end <= COUNTERS_LEN)
+                .and_then(|end| region.get(COUNTERS_OFFSET + off..COUNTERS_OFFSET + end))
+            {
+                on_module(key, run);
+            }
+        }
+    }
+
+    /// Zero-allocation scan over a raw guest `rewind_syscall_cov` buffer,
+    /// invoking `on_slot(slot_idx, entry)` for every non-empty L1/L2 slot.
+    /// Returns `true` when the header is valid.
+    pub fn scan_raw_syscalls(
+        bytes: &[u8],
+        mut on_slot: impl FnMut(usize, SyscallEntry),
+    ) -> bool {
+        let Some(hdr) = validate_syscall_cov_header(bytes, bytes.len()) else {
+            return false;
+        };
+        let l1_off = SYSCALL_COV_HDR_LEN;
+        for i in 0..hdr.l1_cap {
+            let raw = u64_at(bytes, l1_off + i * 8);
+            if raw != 0
+                && let Some(entry) = SyscallEntry::unpack(raw)
+            {
+                on_slot(i, entry);
+            }
+        }
+        let l2_off = l1_off + hdr.l1_bytes;
+        for i in 0..hdr.l2_cap {
+            let raw = u64_at(bytes, l2_off + i * 8);
+            if raw != 0
+                && let Some(entry) = SyscallEntry::unpack(raw)
+            {
+                on_slot(hdr.l1_cap + i, entry);
+            }
+        }
+        true
+    }
+
     /// Parses a region's bytes, or None when the region holds no valid
     /// header (a guest that never got to boot it). The bytes need only run
     /// through the claimed counter space ([`used_len`]).
@@ -1160,6 +1254,31 @@ impl crate::Machine {
                 .ram_write(addr + SYSCALL_COV_CLEAR_OFFSET as u64, &zeros)?;
         }
         Ok(())
+    }
+
+    /// Borrows the live coverage region and validated syscall coverage buffer
+    /// directly from guest RAM with zero allocation or copying.
+    pub fn with_coverage_slices<R>(
+        &self,
+        f: impl FnOnce(Option<&[u8]>, Option<&[u8]>) -> R,
+    ) -> anyhow::Result<R> {
+        let ram = self.dev.ram.as_slice();
+        let region = self.dev.cov_region.and_then(|info| {
+            let off = info.addr.checked_sub(crate::RAM_BASE)? as usize;
+            let max_len = info.size as usize;
+            let slice = ram.get(off..off.checked_add(max_len)?)?;
+            if slice.len() >= CONTROL_LEN {
+                let used = used_len(slice).min(max_len);
+                Some(&slice[..used])
+            } else {
+                Some(slice)
+            }
+        });
+        let syscalls = self.validated_syscall_cov_range()?.and_then(|(addr, len)| {
+            let off = addr.checked_sub(crate::RAM_BASE)? as usize;
+            ram.get(off..off.checked_add(len)?)
+        });
+        Ok(f(region, syscalls))
     }
 
     /// The machine's coverage, parsed from its coverage region and guest

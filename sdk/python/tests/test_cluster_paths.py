@@ -80,6 +80,7 @@ class ExploreSitesFromPathTest(unittest.TestCase):
         edge_buckets: str = "presence",
         sancov: str = "all",
         sancov_nodes=None,
+        warm_cache: bool = True,
     ):
         captured = {}
 
@@ -108,6 +109,7 @@ class ExploreSitesFromPathTest(unittest.TestCase):
                 edge_buckets=edge_buckets,
                 sancov=sancov,
                 sancov_nodes=sancov_nodes,
+                warm_cache=warm_cache,
             )
         )
         return captured["params"]
@@ -173,6 +175,13 @@ class ExploreSitesFromPathTest(unittest.TestCase):
             self._run_explore_capture(True, None, sancov_nodes=[])
         with self.assertRaises(ClusterError):
             self._run_explore_capture(True, None, sancov_nodes="host-a")
+
+    def test_explore_warm_cache_param(self) -> None:
+        default_params = self._run_explore_capture(True, None)
+        self.assertTrue(default_params["warm_cache"])
+
+        disabled_params = self._run_explore_capture(True, None, warm_cache=False)
+        self.assertFalse(disabled_params["warm_cache"])
 
 
 if __name__ == "__main__":

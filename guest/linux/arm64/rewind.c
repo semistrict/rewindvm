@@ -151,6 +151,11 @@ void rewind_arch_after_emit(void)
 	rewind_sync_irq();
 }
 
+void rewind_arch_clock_exit(void)
+{
+	rewind_hvc_clock();
+}
+
 void rewind_arch_yield(void)
 {
 	rewind_hvc_clock();
@@ -168,9 +173,7 @@ bool rewind_arch_is_compat_syscall(void)
 
 u64 rewind_clock_now(void)
 {
-	rewind_hvc_clock();
-	barrier();
-	return READ_ONCE(rewind_shared.now);
+	return rewind_common_clock_read();
 }
 
 u64 rewind_kvm_counter_read(void)

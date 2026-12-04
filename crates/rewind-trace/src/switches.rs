@@ -117,6 +117,19 @@ impl Switch {
     }
 }
 
+/// A context switch buffered in the guest's lockless I/O ring (`REWIND_IO_SWITCH`)
+/// without taking a `PORT_EMIT` VM exit, drained by the monitor at `step`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BufferedSwitch {
+    pub step: u64,
+    pub ns: u64,
+    pub pid: u32,
+    pub tid: u32,
+    pub flags: u16,
+    pub syscall: i32,
+    pub name: String,
+}
+
 /// A thread made runnable, and what did it, at the step the monitor took
 /// the guest's record of it: the wake happened after the step before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -426,6 +439,21 @@ impl Encoder {
     /// after it, and staged the switch made at `step` itself, which the
     /// run encoded at the step after.
     pub fn resume(records: &[(u64, Vec<u8>)], step: u64) -> Result<Encoder, SwitchError> {
+        Self::resume_mode(records, step, false)
+    }
+
+    /// Resumes the encoder at `step` for a guest running with buffered
+    /// switches (`TRACE_FLAG_BUFFER_SWITCH`), where `staged` is always `None`
+    /// and every switch or wake at `step` is already encoded in `pending`.
+    pub fn resume_through(records: &[(u64, Vec<u8>)], step: u64) -> Result<Encoder, SwitchError> {
+        Self::resume_mode(records, step, true)
+    }
+
+    fn resume_mode(
+        records: &[(u64, Vec<u8>)],
+        step: u64,
+        buffered_switches: bool,
+    ) -> Result<Encoder, SwitchError> {
         let mut decoder = Decoder::default();
         let mut pending = Vec::new();
         let mut first = None;
@@ -436,6 +464,11 @@ impl Encoder {
         let pending_by = step.saturating_add(WINDOW - step % WINDOW);
         let scan_by = pending_by.saturating_add(WINDOW);
         let mut staged_opens_next = false;
+        let until = if buffered_switches {
+            Until::Through(step)
+        } else {
+            Until::StagedAt(step)
+        };
         for (written_at, record) in records
             .iter()
             .take_while(|(at, _)| *at <= scan_by)
@@ -455,10 +488,13 @@ impl Encoder {
             }
 
             // All pending switches belong to the first batch written after the keyframe.
-            let prefix = decoder.read_batch(*written_at, record, Until::StagedAt(step), |at| {
+            let prefix = decoder.read_batch(*written_at, record, until, |at| {
                 first.get_or_insert(at);
             })?;
             pending.extend_from_slice(prefix);
+            if buffered_switches {
+                break;
+            }
             let rest = &record[HEADER_LEN + prefix.len()..];
             if rest.is_empty() {
                 staged_opens_next = true;
@@ -515,6 +551,25 @@ impl Encoder {
             task: self.tables.stage(&guest.task),
         });
         Ok(written)
+    }
+
+    /// Encodes a context switch buffered in `rewind_io_buf` and drained at
+    /// `sw.step` directly into the pending batch using the existing v2 wire
+    /// format; returns a flushed batch when the pending buffer had no room.
+    pub fn add_buffered_switch(&mut self, sw: &BufferedSwitch) -> Option<Vec<u8>> {
+        let task = Task {
+            pid: sw.pid,
+            tid: sw.tid,
+            memory: sw.flags & FLAG_NO_MEMORY == 0,
+            name: Cow::Borrowed(sw.name.as_str()),
+        };
+        let sched = pack_sched(
+            sw.flags & FLAG_PREV_RUNNABLE != 0,
+            u32::try_from(sw.syscall).ok(),
+        );
+        let staged_task = self.tables.stage(&task);
+        let ns = sw.ns.max(self.tables.last_ns);
+        self.add_task(sw.step, ns, sched, &staged_task)
     }
 
     /// Takes a wake the guest buffered, which the monitor drained at
@@ -616,6 +671,7 @@ impl Entry<'_> {
 enum Until {
     Whole,
     StagedAt(u64),
+    Through(u64),
 }
 
 impl Until {
@@ -623,6 +679,7 @@ impl Until {
         match self {
             Until::Whole => false,
             Until::StagedAt(step) => at > step || (at == step && !is_wake),
+            Until::Through(step) => at > step,
         }
     }
 }
@@ -1380,5 +1437,88 @@ pub(crate) mod tests {
             assert_eq!(switches[boot1_count + i].step, STEP_BASE + switches[i].step);
             assert_eq!(switches[boot1_count + i].name, switches[i].name);
         }
+    }
+
+    #[test]
+    fn buffered_switches_and_resume_through_match_continuous_trace() {
+        let mut continuous = Encoder::new();
+        let mut trace: Vec<(u64, Vec<u8>)> = Vec::new();
+        let events: &[(u64, u64, u32, u32, &str, bool)] = &[
+            (10, 1000, 1, 1, "init", false),
+            (10, 1000, 2, 2, "worker", true),
+            (25, 2000, 2, 3, "worker", false),
+            (25, 2000, 1, 1, "init", true),
+            (25, 2000, 0, 0, "swapper", false),
+            (40, 5000, 2, 2, "worker", false),
+        ];
+        for &(step, ns, pid, tid, name, is_wake) in events {
+            for b in continuous.at_step(step, ns) {
+                trace.push((step, b));
+            }
+            if is_wake {
+                let w = Wake {
+                    step,
+                    ns,
+                    tid,
+                    waker: 1,
+                    how: WakeHow::Task,
+                };
+                if let Some(b) = continuous.add_wake(&w) {
+                    trace.push((step, b));
+                }
+            } else {
+                let sw = BufferedSwitch {
+                    step,
+                    ns,
+                    pid,
+                    tid,
+                    flags: if pid == 0 { FLAG_NO_MEMORY } else { 0 },
+                    syscall: -1,
+                    name: name.to_string(),
+                };
+                if let Some(b) = continuous.add_buffered_switch(&sw) {
+                    trace.push((step, b));
+                }
+            }
+        }
+        for b in continuous.finish(5000) {
+            trace.push((40, b));
+        }
+
+        // Resume right after step 25 (which has multiple switches and a wake).
+        let mut resumed = Encoder::resume_through(&trace, 25).unwrap();
+        let mut resumed_tail: Vec<(u64, Vec<u8>)> = trace
+            .iter()
+            .filter(|(s, _)| *s <= 25)
+            .cloned()
+            .collect();
+        for b in resumed.at_step(40, 5000) {
+            resumed_tail.push((40, b));
+        }
+        let last_sw = BufferedSwitch {
+            step: 40,
+            ns: 5000,
+            pid: 2,
+            tid: 2,
+            flags: 0,
+            syscall: -1,
+            name: "worker".to_string(),
+        };
+        if let Some(b) = resumed.add_buffered_switch(&last_sw) {
+            resumed_tail.push((40, b));
+        }
+        for b in resumed.finish(5000) {
+            resumed_tail.push((40, b));
+        }
+
+        assert_eq!(resumed_tail, trace);
+        let mut dec = Decoder::default();
+        let mut out_sw = Vec::new();
+        let mut out_w = Vec::new();
+        for (step, rec) in &resumed_tail {
+            dec.decode(*step, rec, &mut out_sw, &mut out_w).unwrap();
+        }
+        assert_eq!(out_sw.len(), 4);
+        assert_eq!(out_w.len(), 2);
     }
 }
