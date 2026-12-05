@@ -38,7 +38,9 @@ use rewind_vmm::cluster::{
     BranchConfig, Cluster, ClusterCheckpointId, ClusterConfig, ClusterNodeConfig, ClusterOutcome,
     ClusterStop, NodeRole, StopWhen,
 };
-use rewind_vmm::coverage::{Coverage, KIND_BUGGIFY, KIND_MAX, KIND_PROBE, RegionStats, STATE_ACTIVE};
+use rewind_vmm::coverage::{
+    Coverage, KIND_BUGGIFY, KIND_MAX, KIND_PROBE, RegionStats, STATE_ACTIVE,
+};
 use rewind_vmm::disk::DiskFaultConfig;
 use rewind_vmm::net::{ClogMode, FaultKind, LinkOverride, NemesisConfig, NetSwitchConfig};
 use rewind_vmm::{ClockSource, CpuModel, DirtyLog};
@@ -344,10 +346,7 @@ fn extract_cross_node_pairs(
                     ev.time_ns,
                     0,
                     node,
-                    PairTimelineEvent::Probe {
-                        ord,
-                        hash: ev.hash,
-                    },
+                    PairTimelineEvent::Probe { ord, hash: ev.hash },
                 ));
             }
         }
@@ -368,10 +367,7 @@ fn extract_cross_node_pairs(
                     ev.time_ns,
                     phase,
                     node,
-                    PairTimelineEvent::Probe {
-                        ord,
-                        hash: ev.hash,
-                    },
+                    PairTimelineEvent::Probe { ord, hash: ev.hash },
                 ));
             }
         }
@@ -1274,9 +1270,9 @@ impl<C> Default for ForkCache<C> {
 
 impl<C: Copy> ForkCache<C> {
     fn has_exact(&self, prefix: &[(u64, String)], requested_at_ns: u64) -> bool {
-        self.entries
-            .iter()
-            .any(|f| !f.releasing && f.requested_at_ns == requested_at_ns && f.prefix.as_slice() == prefix)
+        self.entries.iter().any(|f| {
+            !f.releasing && f.requested_at_ns == requested_at_ns && f.prefix.as_slice() == prefix
+        })
     }
 
     fn best_fork(&self, raw_steps: &[(u64, String)]) -> Option<(usize, usize)> {
@@ -1293,7 +1289,8 @@ impl<C: Copy> ForkCache<C> {
                 cluster_ns: f.cluster_ns,
             });
         }
-        select_best_fork(&metas, raw_steps).map(|(meta_idx, resume_idx)| (live_indices[meta_idx], resume_idx))
+        select_best_fork(&metas, raw_steps)
+            .map(|(meta_idx, resume_idx)| (live_indices[meta_idx], resume_idx))
     }
 
     /// Rewinds to `entries[idx]` BEFORE moving it to the MRU position so a
@@ -1376,10 +1373,7 @@ struct ForkMeta<'a> {
 /// (exact step boundary) or `fork.cluster_ns <= raw_steps[m].0` (earlier point
 /// along the same prefix). Among reusable forks, prefers the one furthest along
 /// in virtual time, breaking ties by prefix length then exact boundary match.
-fn select_best_fork(
-    forks: &[ForkMeta<'_>],
-    raw_steps: &[(u64, String)],
-) -> Option<(usize, usize)> {
+fn select_best_fork(forks: &[ForkMeta<'_>], raw_steps: &[(u64, String)]) -> Option<(usize, usize)> {
     let mut best: Option<(usize, usize, (u64, usize, bool))> = None;
     for (idx, fork) in forks.iter().enumerate() {
         let m = fork.prefix.len();
@@ -1508,7 +1502,7 @@ impl WarmCluster {
             budget_deadline_mono_ns,
             now_mono,
             started,
-        ) {
+        )? {
             Some(v) => v,
             None => {
                 // Global search `time_budget` already elapsed before this
@@ -1553,8 +1547,7 @@ impl WarmCluster {
             .then(|| self.best_fork(raw_steps))
             .flatten()
             .filter(|&(i, _)| {
-                capture_trace_from_ns
-                    .is_none_or(|t| self.forks.entries[i].cluster_ns <= t)
+                capture_trace_from_ns.is_none_or(|t| self.forks.entries[i].cluster_ns <= t)
             });
 
         let t_rewind = Instant::now();
@@ -1563,7 +1556,8 @@ impl WarmCluster {
                 // Start from the deepest cached prefix checkpoint on this
                 // worker and promote it to most recently used.
                 let cluster = &mut self.cluster;
-                let (stats, observer, sampler) = self.forks.rewind_hit(i, |cp| cluster.rewind(cp))?;
+                let (stats, observer, sampler) =
+                    self.forks.rewind_hit(i, |cp| cluster.rewind(cp))?;
                 (stats, observer, sampler, resume_idx)
             }
             None => (
@@ -1683,7 +1677,8 @@ impl WarmCluster {
             // Deliver committed immediate and zero-delay branch fault events to
             // `observer` so both lifecycle tracking (#1560) and divergence
             // diffing (#1552) observe the exact branching fault.
-            self.cluster.branch_in_place_observed(branch, &mut observer)?;
+            self.cluster
+                .branch_in_place_observed(branch, &mut observer)?;
         }
         let outcome = match outcome {
             Some(o) => o,
@@ -2986,9 +2981,7 @@ impl WorkerHandle {
             .collect::<Result<Vec<_>>>()
             .context("encoding explore branch config")?;
         write_frame(
-            self.stdin
-                .as_mut()
-                .context("explore worker stdin closed")?,
+            self.stdin.as_mut().context("explore worker stdin closed")?,
             &ExploreReq::Run {
                 steps,
                 sample_ns,
@@ -3551,10 +3544,7 @@ impl<'a> Search<'a> {
                 .get(&(node, hash))
                 .and_then(|mf| mf.skyline.iter().find(|p| p.value == value))
                 .map_or(0, |p| p.picks),
-            Target::Secondary(key) => self
-                .secondary_frontier
-                .get(&key)
-                .map_or(0, |p| p.picks),
+            Target::Secondary(key) => self.secondary_frontier.get(&key).map_or(0, |p| p.picks),
         };
         let mut energy = base_burst;
         if picks <= 2 {
@@ -3826,7 +3816,10 @@ impl<'a> Search<'a> {
                         (entry.end_ns.saturating_sub(pt.at_ns) as f64 / span).clamp(0.05, 1.0);
                     let picks = f64::from(pt.picks);
                     let decay = (1.0 + picks) * (1.0 + picks);
-                    (key, kind_boost * rarity * runway * (1.0 + wins) / decay / cost)
+                    (
+                        key,
+                        kind_boost * rarity * runway * (1.0 + wins) / decay / cost,
+                    )
                 })
                 .collect();
             let total: f64 = weights.iter().map(|(_, w)| w).sum();
@@ -3872,12 +3865,7 @@ impl<'a> Search<'a> {
                     };
                     let rarity = (completed as f64 + 1.0) / (mf.runs_at_best as f64 + 0.5);
                     let wins = self.max_wins.get(&key).copied().unwrap_or(0.0);
-                    let min_picks = mf
-                        .skyline
-                        .iter()
-                        .map(|p| p.picks)
-                        .min()
-                        .unwrap_or(0) as f64;
+                    let min_picks = mf.skyline.iter().map(|p| p.picks).min().unwrap_or(0) as f64;
                     let decay = (1.0 + min_picks) * (1.0 + min_picks);
                     (
                         key,
@@ -4194,9 +4182,7 @@ impl<'a> Search<'a> {
         total_nodes: usize,
         victim: usize,
     ) -> Vec<Vec<usize>> {
-        let non_eligible: Vec<usize> = (0..total_nodes)
-            .filter(|n| !eligible.contains(n))
-            .collect();
+        let non_eligible: Vec<usize> = (0..total_nodes).filter(|n| !eligible.contains(n)).collect();
         let (g1, g2) = if !non_eligible.is_empty() && self.chance(2) {
             let mut with_clients = vec![victim];
             with_clients.extend(non_eligible);
@@ -4809,10 +4795,7 @@ impl<'a> Search<'a> {
                         .secondary_frontier
                         .iter()
                         .max_by_key(|(k, p)| {
-                            (
-                                self.secondary_runs.get(*k).copied().unwrap_or(1),
-                                p.picks,
-                            )
+                            (self.secondary_runs.get(*k).copied().unwrap_or(1), p.picks)
                         })
                         .map(|(&k, _)| k);
                     if let Some(v) = victim
@@ -4949,6 +4932,18 @@ impl std::fmt::Debug for ExplorePool {
             .field("workers", &self.workers.len())
             .finish()
     }
+}
+
+fn checked_timeout_ms(timeout: Option<Duration>) -> Result<Option<u64>> {
+    timeout
+        .map(|d| {
+            if Instant::now().checked_add(d).is_none() {
+                bail!("wall timeout is out of representable range");
+            }
+            u64::try_from(d.as_millis())
+                .map_err(|_| anyhow::anyhow!("wall timeout exceeds u64 milliseconds"))
+        })
+        .transpose()
 }
 
 impl ExplorePool {
@@ -5294,11 +5289,11 @@ impl ExplorePool {
         stop_on_passed: Option<bool>,
         mut on_outcome: impl FnMut(&BranchOutcome),
     ) -> Result<Vec<BranchOutcome>> {
+        let timeout_ms = checked_timeout_ms(wall_timeout)?;
         let root_ns = self.root_ns();
         let next_idx = AtomicUsize::new(0);
         let stop_flag = AtomicBool::new(false);
         let (tx, rx) = mpsc::channel::<Result<BranchOutcome>>();
-        let timeout_ms = wall_timeout.map(|d| d.as_millis() as u64);
         let mut outcomes = Vec::with_capacity(branches.len());
         let mut first_err: Option<anyhow::Error> = None;
         std::thread::scope(|s| {
@@ -5367,13 +5362,13 @@ impl ExplorePool {
         cfg: &SearchConfig,
         mut on_outcome: impl FnMut(&BranchOutcome),
     ) -> Result<SearchResult> {
+        let wall_timeout_ms = checked_timeout_ms(cfg.wall_timeout)?.map(|ms| ms.max(1));
         let first_wave = self.workers.len();
         let search_state = Search::new(cfg, self.root_ns(), first_wave, self.node_count);
         let budget_deadline_mono_ns = cfg.time_budget.map(|b| {
             rewind_vmm::monotonic_now_ns()
                 .saturating_add(b.as_nanos().min(u128::from(u64::MAX)) as u64)
         });
-        let wall_timeout_ms = cfg.wall_timeout.map(|d| (d.as_millis() as u64).max(1));
         let search = Mutex::new(search_state);
         let sample_ns = match cfg.mode {
             ExploreMode::Guided => cfg.sample_ns,
@@ -5481,10 +5476,18 @@ impl ExplorePool {
                 transport_error: None,
             };
         }
+        let timeout_ms = match checked_timeout_ms(wall_timeout) {
+            Ok(ms) => ms,
+            Err(err) => {
+                return BatchEval {
+                    outcomes: Vec::new(),
+                    transport_error: Some(err.to_string()),
+                };
+            }
+        };
         let next_idx = AtomicUsize::new(0);
         let stop_flag = AtomicBool::new(false);
         let (tx, rx) = mpsc::channel::<Result<(usize, BranchOutcome)>>();
-        let timeout_ms = wall_timeout.map(|d| d.as_millis() as u64);
         let mut results: Vec<Option<BranchOutcome>> = vec![None; lineages.len()];
         let mut first_err: Option<anyhow::Error> = None;
         std::thread::scope(|s| {
@@ -5501,17 +5504,15 @@ impl ExplorePool {
                             .iter()
                             .map(|st| (st.from_ns, lineage_step_branch(template, st)))
                             .collect();
-                        let res = worker
-                            .run(&steps, None, false, timeout_ms)
-                            .map(|r| {
-                                let mut outcome = match r {
-                                    Ok(r) => r.outcome,
-                                    Err(e) => BranchOutcome::errored(lineage.clone(), e),
-                                };
-                                outcome.lineage = lineage.clone();
-                                outcome.depth = lineage.len().saturating_sub(1);
-                                (idx, outcome)
-                            });
+                        let res = worker.run(&steps, None, false, timeout_ms).map(|r| {
+                            let mut outcome = match r {
+                                Ok(r) => r.outcome,
+                                Err(e) => BranchOutcome::errored(lineage.clone(), e),
+                            };
+                            outcome.lineage = lineage.clone();
+                            outcome.depth = lineage.len().saturating_sub(1);
+                            (idx, outcome)
+                        });
                         if res.is_err() {
                             stop_ref.store(true, Ordering::Release);
                         }
@@ -5552,11 +5553,11 @@ impl ExplorePool {
         template: &BranchConfig,
         wall_timeout: Option<Duration>,
     ) -> Result<std::result::Result<RunResult, String>> {
+        let timeout_ms = checked_timeout_ms(wall_timeout)?;
         let steps: Vec<(u64, BranchConfig)> = lineage
             .iter()
             .map(|st| (st.from_ns, lineage_step_branch(template, st)))
             .collect();
-        let timeout_ms = wall_timeout.map(|d| d.as_millis() as u64);
         let worker = self
             .workers
             .first_mut()
@@ -5908,6 +5909,7 @@ pub fn replay_minimized_reproducer(
     repro.validate()?;
     let effective_timeout =
         wall_timeout.or_else(|| repro.wall_timeout_ms.map(Duration::from_millis));
+    let timeout_ms = checked_timeout_ms(effective_timeout)?;
     let run_opts = ClusterRunOptions {
         seed: repro.seed,
         schedule: 0,
@@ -6014,7 +6016,6 @@ pub fn replay_minimized_reproducer(
             Ok((st.from_ns, serde_json::to_string(&b)?))
         })
         .collect::<Result<_>>()?;
-    let timeout_ms = effective_timeout.map(|d| d.as_millis() as u64);
     let mut run = warm.run(&raw_steps, None, false, timeout_ms, None, None)?;
     run.outcome.lineage = repro.lineage.clone();
     run.outcome.depth = repro.lineage.len().saturating_sub(1);
@@ -6374,7 +6375,10 @@ fn minimize_lineage_with(
             );
         }
 
-        if best == round_start || best.is_empty() || transport_error.is_some() || trials >= max_trials
+        if best == round_start
+            || best.is_empty()
+            || transport_error.is_some()
+            || trials >= max_trials
         {
             break;
         }
@@ -6593,10 +6597,9 @@ fn compute_divergence_diff(
                     },
                     (None, None) => unreachable!(),
                 };
-                if best
-                    .as_ref()
-                    .is_none_or(|(best_ns, best_node, _)| (cand.at_ns, node) < (*best_ns, *best_node))
-                {
+                if best.as_ref().is_none_or(|(best_ns, best_node, _)| {
+                    (cand.at_ns, node) < (*best_ns, *best_node)
+                }) {
                     best = Some((cand.at_ns, node, cand));
                 }
                 break;
@@ -6651,7 +6654,11 @@ fn compute_divergence_diff(
             );
             let fmt = |ev: &TracedNetEvent| {
                 let mut s = match ev.frame_hash {
-                    Some(h) => format!("{} [hash={h:016x}] @ {:.1}ms", ev.summary, ev.ns as f64 / 1e6),
+                    Some(h) => format!(
+                        "{} [hash={h:016x}] @ {:.1}ms",
+                        ev.summary,
+                        ev.ns as f64 / 1e6
+                    ),
                     None => format!("{} @ {:.1}ms", ev.summary, ev.ns as f64 / 1e6),
                 };
                 if same_display {
@@ -6750,10 +6757,9 @@ fn compute_divergence_diff(
                     },
                     (None, None) => unreachable!(),
                 };
-                if best
-                    .as_ref()
-                    .is_none_or(|(best_ns, best_node, _)| (cand.at_ns, node) < (*best_ns, *best_node))
-                {
+                if best.as_ref().is_none_or(|(best_ns, best_node, _)| {
+                    (cand.at_ns, node) < (*best_ns, *best_node)
+                }) {
                     best = Some((cand.at_ns, node, cand));
                 }
                 break;
@@ -6824,7 +6830,8 @@ fn write_reproducer_atomic(path: &Path, repro: &MinimizedReproducer) -> Result<(
     let mut created: Option<(PathBuf, std::fs::File)> = None;
     for _ in 0..64 {
         let seq = REPRODUCER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+        let candidate =
+            path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -7137,7 +7144,14 @@ fn record_failing_lineage(
         }
     }
     let started = Instant::now();
-    let deadline = wall_timeout.map(|d| started + d);
+    let deadline = match wall_timeout {
+        Some(d) => Some(
+            started
+                .checked_add(d)
+                .ok_or_else(|| anyhow::anyhow!("wall timeout is out of representable range"))?,
+        ),
+        None => None,
+    };
     let remaining = |deadline: Option<Instant>| -> Option<Duration> {
         deadline.map(|dl| dl.saturating_duration_since(Instant::now()))
     };
@@ -7176,6 +7190,7 @@ pub fn explore_cluster_spec(
     opts: &ExploreSpecOptions,
     on_outcome: impl FnMut(&BranchOutcome),
 ) -> Result<ExploreReport> {
+    let checked_wall_timeout_ms = checked_timeout_ms(opts.wall_timeout)?;
     let run_opts = ClusterRunOptions {
         seed: opts.seed,
         schedule: 0,
@@ -7340,7 +7355,7 @@ pub fn explore_cluster_spec(
                     mem_mib_override: opts.mem_mib_override,
                     cores_override: opts.cores_override,
                     max_virtual_ms_override: opts.max_virtual_ms_override,
-                    wall_timeout_ms: opts.wall_timeout.map(|d| d.as_millis() as u64),
+                    wall_timeout_ms: checked_wall_timeout_ms,
                     base_cluster_id: template.base_id().as_str().to_string(),
                     node_inputs: ReproducerNodeInput::from_manifest(template.base_manifest()),
                     branch_template: branch_template.clone(),
@@ -7471,19 +7486,27 @@ fn effective_worker_deadline(
     budget_deadline_mono_ns: Option<u64>,
     now_mono_ns: u64,
     started: Instant,
-) -> Option<(Option<Instant>, bool)> {
-    let wall_dur = wall_timeout_ms.map(Duration::from_millis);
+) -> Result<Option<(Option<Instant>, bool)>> {
+    let wall_deadline = wall_timeout_ms
+        .map(|ms| {
+            started
+                .checked_add(Duration::from_millis(ms))
+                .ok_or_else(|| anyhow::anyhow!("wall timeout is out of representable range"))
+        })
+        .transpose()?;
     let Some(dl_mono) = budget_deadline_mono_ns else {
-        return Some((wall_dur.map(|d| started + d), false));
+        return Ok(Some((wall_deadline, false)));
     };
     let rem_ns = dl_mono.saturating_sub(now_mono_ns);
     if rem_ns == 0 {
-        return None;
+        return Ok(None);
     }
-    let rem_dur = Duration::from_nanos(rem_ns);
-    match wall_dur {
-        Some(w) if w <= rem_dur => Some((Some(started + w), false)),
-        _ => Some((Some(started + rem_dur), true)),
+    let budget_deadline = started
+        .checked_add(Duration::from_nanos(rem_ns))
+        .ok_or_else(|| anyhow::anyhow!("time budget is out of representable range"))?;
+    match wall_deadline {
+        Some(w) if w <= budget_deadline => Ok(Some((Some(w), false))),
+        _ => Ok(Some((Some(budget_deadline), true))),
     }
 }
 
@@ -8396,11 +8419,15 @@ mod tests {
                 let mut r = result(&features, t);
                 r.coverage.point_first_ns = point_first.into_iter().collect();
                 if self.use_max_probe {
-                    r.coverage.max_values.push((0, 9001, best_streak, best_streak_at));
+                    r.coverage
+                        .max_values
+                        .push((0, 9001, best_streak, best_streak_at));
                     // Constant saturated max-probe (like ops_completed = 40).
                     r.coverage.max_values.push((0, 9002, ROUNDS, sample(t)));
                     // Random high-entropy noise max-probe.
-                    r.coverage.max_values.push((0, 9003, noisy_max, noisy_max_at));
+                    r.coverage
+                        .max_values
+                        .push((0, 9003, noisy_max, noisy_max_at));
                 }
                 r.outcome.wall_ms = (t - ROOT_NS) / MS;
                 if failed {
@@ -8584,7 +8611,11 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(seen_evict, Some(200));
         assert_eq!(
-            cache.entries.iter().map(|f| f.checkpoint).collect::<Vec<_>>(),
+            cache
+                .entries
+                .iter()
+                .map(|f| f.checkpoint)
+                .collect::<Vec<_>>(),
             vec![200, 100, 300],
             "LRU checkpoint 200 must remain tracked after failed release"
         );
@@ -8602,7 +8633,11 @@ mod tests {
             .expect("retry eviction drains both 200 and 100");
         assert_eq!(released_order, vec![200, 100]);
         assert_eq!(
-            cache.entries.iter().map(|f| f.checkpoint).collect::<Vec<_>>(),
+            cache
+                .entries
+                .iter()
+                .map(|f| f.checkpoint)
+                .collect::<Vec<_>>(),
             vec![300, 400]
         );
     }
@@ -8642,8 +8677,7 @@ mod tests {
         sampler.record_live_buggify(40_000_000, &[2], &[Some(cov_with(&[]))]);
         // Boot 2 draws site_b2 at 50ms and stays live through run end at 60ms.
         sampler.record_live_buggify(50_000_000, &[2], &[Some(cov_with(&[site_b2]))]);
-        let drawn =
-            sampler.finish_live_buggify(60_000_000, &[2], &[Some(cov_with(&[site_b2]))]);
+        let drawn = sampler.finish_live_buggify(60_000_000, &[2], &[Some(cov_with(&[site_b2]))]);
 
         assert_eq!(
             drawn,
@@ -8679,7 +8713,10 @@ mod tests {
                 saw_b1_at_20 = true;
             }
         }
-        assert!(saw_b1_at_20, "expected boot 1 site to be eligible at t=20ms");
+        assert!(
+            saw_b1_at_20,
+            "expected boot 1 site to be eligible at t=20ms"
+        );
 
         // Forking at t=40ms (boot 2, before site_b2) must NEVER force any site.
         for _ in 0..200 {
@@ -8700,7 +8737,10 @@ mod tests {
                 saw_b2_at_55 = true;
             }
         }
-        assert!(saw_b2_at_55, "expected boot 2 site to be eligible at t=55ms");
+        assert!(
+            saw_b2_at_55,
+            "expected boot 2 site to be eligible at t=55ms"
+        );
     }
 
     /// Finding #1362: `--record-failure` skips lineages or branch overrides
@@ -8759,8 +8799,14 @@ mod tests {
         ));
 
         // Passing or unfinished verdicts never match.
-        assert!(!recorded_matches_failure(&ClusterVerdict::Passed, &explored_assert));
-        assert!(!recorded_matches_failure(&ClusterVerdict::Unfinished, &explored_assert));
+        assert!(!recorded_matches_failure(
+            &ClusterVerdict::Passed,
+            &explored_assert
+        ));
+        assert!(!recorded_matches_failure(
+            &ClusterVerdict::Unfinished,
+            &explored_assert
+        ));
 
         // `lineage_step_branch` preserves forced BUGGIFY sites, disk faults,
         // jitter, link overrides, and toggles nemesis/buggify per step.
@@ -8820,7 +8866,12 @@ mod tests {
         );
         assert_eq!(branch.jitter_ns, Some(250_000));
         assert_eq!(branch.link_overrides.len(), 1);
-        assert!(branch.disk_faults.as_ref().is_some_and(DiskFaultConfig::is_active));
+        assert!(
+            branch
+                .disk_faults
+                .as_ref()
+                .is_some_and(DiskFaultConfig::is_active)
+        );
     }
 
     /// Finding #1426: failed worker startup (child exits with EOF or stays
@@ -8887,7 +8938,11 @@ mod tests {
             boot_ms: 0,
             root_ns: 0,
         };
-        assert!(read_frame::<_, ExploreResp>(&mut handle_eof.stdout).unwrap().is_none());
+        assert!(
+            read_frame::<_, ExploreResp>(&mut handle_eof.stdout)
+                .unwrap()
+                .is_none()
+        );
         drop(handle_eof);
         // `process_alive` stays true for unreaped zombies (both `/proc/<pid>` on
         // Linux and `kill(pid, 0)` on macOS) and turns false only once reaped.
@@ -9074,15 +9129,9 @@ mod tests {
             keyframes: Keyframes::Skip,
             ..ClusterRunOptions::default()
         };
-        let mut prep = crate::cluster::prepare_cluster(
-            &home,
-            &guest,
-            &spec,
-            Path::new("."),
-            &src,
-            &opts,
-        )
-        .expect("prepare");
+        let mut prep =
+            crate::cluster::prepare_cluster(&home, &guest, &spec, Path::new("."), &src, &opts)
+                .expect("prepare");
         prep.cluster_config.parallel = false;
 
         // Warm up past the assertion (emitted immediately) while the guest is
@@ -9095,7 +9144,7 @@ mod tests {
             None,
             None,
         )
-            .expect("warm boot");
+        .expect("warm boot");
         assert!(
             !warm.root_observer.failed_assertions[0].is_empty(),
             "root_observer must capture pre-root failed assertion"
@@ -9207,12 +9256,8 @@ mod tests {
             time_ns: 20_000_000,
         });
 
-        let pairs = extract_cross_node_pairs(
-            &[Some(c0.clone()), Some(c1.clone())],
-            &[],
-            &[],
-            50_000_000,
-        );
+        let pairs =
+            extract_cross_node_pairs(&[Some(c0.clone()), Some(c1.clone())], &[], &[], 50_000_000);
         assert_eq!(
             pairs,
             vec![(0, 100, 1, 900, 20_000_000, 1)],
@@ -9301,14 +9346,20 @@ mod tests {
         // First run populates MAX_SECONDARY_FRONTIER_INSTRUMENTED pairs
         // involving node 0 probe hash 10 (which will become common).
         let j0 = s.next_job().expect("j0");
-        let mut r0 = result(&[(feature(1), 10_000_000), (feature(10), 10_000_000)], 100_000_000);
+        let mut r0 = result(
+            &[(feature(1), 10_000_000), (feature(10), 10_000_000)],
+            100_000_000,
+        );
         for i in 0..(MAX_SECONDARY_FRONTIER_INSTRUMENTED as u64) {
             r0.coverage
                 .cross_node_pairs
                 .push((0, 10, 1, 100 + i, 20_000_000, 0));
         }
         s.take(j0, r0);
-        assert_eq!(s.secondary_frontier.len(), MAX_SECONDARY_FRONTIER_INSTRUMENTED);
+        assert_eq!(
+            s.secondary_frontier.len(),
+            MAX_SECONDARY_FRONTIER_INSTRUMENTED
+        );
 
         // Repeat probe 10 on node 0 across enough runs that it becomes common,
         // evicting all (0:10, 1:100+i) pairs, then emit a brand-new rare pair
@@ -9398,13 +9449,18 @@ mod tests {
         while let Some(job) = s.next_job() {
             let depth = job.lineage.len().saturating_sub(1);
             max_depth = max_depth.max(depth);
-            if matches!(job.target, Some(Target::Secondary(SecondaryKey::SwitchSig(_)))) {
+            if matches!(
+                job.target,
+                Some(Target::Secondary(SecondaryKey::SwitchSig(_)))
+            ) {
                 saw_secondary_fork = true;
             }
             let mut r = result(&[], 100_000_000);
             // Every new depth unlocks a distinct switch signature.
             let sig = 0x1000 + (depth as u64) * 100 + (job.lineage.last().unwrap().seed % 3);
-            r.coverage.switch_sigs.push((sig, 20_000_000 + depth as u64 * 10_000_000, 0));
+            r.coverage
+                .switch_sigs
+                .push((sig, 20_000_000 + depth as u64 * 10_000_000, 0));
             s.take(job, r);
         }
         let finished = s.finish();
@@ -9430,7 +9486,10 @@ mod tests {
         // cross-node pairs + switch sigs (switch sigs must stay out of secondary_frontier
         // once primary probes exist).
         let j0 = s.next_job().expect("j0");
-        let mut r0 = result(&[(feature(1), 10_000_000), (feature(2), 15_000_000)], 100_000_000);
+        let mut r0 = result(
+            &[(feature(1), 10_000_000), (feature(2), 15_000_000)],
+            100_000_000,
+        );
         for i in 0..(MAX_SECONDARY_FRONTIER_INSTRUMENTED as u64 + 64) {
             r0.coverage
                 .cross_node_pairs
@@ -9535,7 +9594,11 @@ mod tests {
             wall_ms: 5,
             rewind_us: 100,
             pages_rewritten: 0,
-            failure_reasons: if failed { vec![reason.into()] } else { Vec::new() },
+            failure_reasons: if failed {
+                vec![reason.into()]
+            } else {
+                Vec::new()
+            },
             depth: lineage.len().saturating_sub(1),
             lineage: lineage.to_vec(),
             features: 0,
@@ -9551,9 +9614,7 @@ mod tests {
             outcomes: batch
                 .iter()
                 .map(|lin| {
-                    let has_fault = lin
-                        .iter()
-                        .any(|s| s.faults.contains(&essential_fault));
+                    let has_fault = lin.iter().any(|s| s.faults.contains(&essential_fault));
                     let has_delayed = lin
                         .iter()
                         .any(|s| s.delayed_faults.contains(&essential_delayed));
@@ -9568,9 +9629,16 @@ mod tests {
         assert!(!summary.incomplete);
         assert!(summary.error.is_none());
         let min = summary.outcome;
-        assert_eq!(min.lineage.len(), 1, "redundant prefix steps must be stripped");
+        assert_eq!(
+            min.lineage.len(),
+            1,
+            "redundant prefix steps must be stripped"
+        );
         let step = &min.lineage[0];
-        assert_eq!(step.from_ns, 50_000_000, "unused baseline wait collapses to root_ns");
+        assert_eq!(
+            step.from_ns, 50_000_000,
+            "unused baseline wait collapses to root_ns"
+        );
         assert_eq!(step.faults, vec![essential_fault.clone()]);
         assert_eq!(step.delayed_faults, vec![essential_delayed]);
         assert!(step.force_buggify.is_empty());
@@ -9712,9 +9780,9 @@ mod tests {
             outcomes: batch
                 .iter()
                 .map(|lin| {
-                    let reproduces = lin.first().is_some_and(|s| {
-                        !s.buggify || s.force_buggify.contains(&(0xdead, false))
-                    });
+                    let reproduces = lin
+                        .first()
+                        .is_some_and(|s| !s.buggify || s.force_buggify.contains(&(0xdead, false)));
                     let mut out = fail.clone();
                     out.lineage = lin.clone();
                     out.passed = !reproduces;
@@ -9737,7 +9805,12 @@ mod tests {
         let errored = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| BatchEval {
             outcomes: batch
                 .iter()
-                .map(|lin| Some(BranchOutcome::errored(lin.clone(), "worker timed out".into())))
+                .map(|lin| {
+                    Some(BranchOutcome::errored(
+                        lin.clone(),
+                        "worker timed out".into(),
+                    ))
+                })
                 .collect(),
             transport_error: None,
         });
@@ -9908,13 +9981,8 @@ mod tests {
             log_truncated: false,
         };
 
-        let diff = compute_divergence_diff(
-            100_000_000,
-            &node_names,
-            Vec::new(),
-            &passing,
-            &failing,
-        );
+        let diff =
+            compute_divergence_diff(100_000_000, &node_names, Vec::new(), &passing, &failing);
         assert!(diff.boundary_reached);
         assert!(!diff.trace_truncated);
         assert_eq!(diff.earliest_kind.as_deref(), Some("network"));
@@ -10003,7 +10071,10 @@ mod tests {
             &earlier_log_pass,
             &earlier_log_fail,
         );
-        assert_eq!(diff2.fork_at_ns, 100_000_000, "actual paused fork time must be reported");
+        assert_eq!(
+            diff2.fork_at_ns, 100_000_000,
+            "actual paused fork time must be reported"
+        );
         assert_eq!(diff2.earliest_kind.as_deref(), Some("log"));
         assert_eq!(diff2.earliest_ns, Some(110_000_000));
         assert_eq!(
@@ -10046,13 +10117,8 @@ mod tests {
             net_truncated: false,
             log_truncated: false,
         };
-        let diff3 = compute_divergence_diff(
-            200_000_000,
-            &node_names,
-            Vec::new(),
-            &passing,
-            &unreached,
-        );
+        let diff3 =
+            compute_divergence_diff(200_000_000, &node_names, Vec::new(), &passing, &unreached);
         assert!(!diff3.boundary_reached);
         assert_eq!(diff3.divergent_edges, 0);
         assert!(diff3.earliest_kind.is_none());
@@ -10127,8 +10193,7 @@ mod tests {
         );
         assert_eq!(captured.net_events.len(), 3);
         assert_ne!(
-            captured.net_events[0].fingerprint,
-            captured.net_events[1].fingerprint,
+            captured.net_events[0].fingerprint, captured.net_events[1].fingerprint,
             "jitter_ns and duplicate_ppm changes must yield distinct net fingerprints"
         );
     }
@@ -10211,20 +10276,17 @@ mod tests {
             faults: Vec::new(),
             delayed_faults: Vec::new(),
         };
-        let single_cands =
-            select_passing_sibling_candidates(&[single_quiet], &[], 50_000_000);
+        let single_cands = select_passing_sibling_candidates(&[single_quiet], &[], 50_000_000);
         assert_eq!(single_cands, vec![(Vec::new(), 50_000_000)]);
 
-        let dir = std::env::temp_dir().join(format!(
-            "rewind-repro-atomic-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("rewind-repro-atomic-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let out_path = dir.join("nested/reproducer.json");
         std::fs::create_dir_all(out_path.parent().unwrap()).expect("mkdir");
         // Pre-create a colliding legacy temp path to verify exclusive unique
         // staging never truncates or deletes another file (#1553).
-        let sentinel = out_path.with_file_name(format!(".reproducer.json.{}.tmp", std::process::id()));
+        let sentinel =
+            out_path.with_file_name(format!(".reproducer.json.{}.tmp", std::process::id()));
         std::fs::write(&sentinel, b"do-not-clobber").expect("write sentinel");
 
         let spec = ClusterSpecFile {
@@ -10301,38 +10363,48 @@ mod tests {
         let now_mono = 10_000_000_000u64;
         // Neither wall_timeout nor budget: unbounded.
         assert_eq!(
-            effective_worker_deadline(None, None, now_mono, started),
+            effective_worker_deadline(None, None, now_mono, started).unwrap(),
             Some((None, false))
         );
         // Only wall_timeout: governed by wall_timeout.
         assert_eq!(
-            effective_worker_deadline(Some(500), None, now_mono, started),
+            effective_worker_deadline(Some(500), None, now_mono, started).unwrap(),
             Some((Some(started + Duration::from_millis(500)), false))
         );
         // Only monotonic budget: bounded by remaining budget.
         assert_eq!(
-            effective_worker_deadline(None, Some(now_mono + 1_200_000_000), now_mono, started),
+            effective_worker_deadline(None, Some(now_mono + 1_200_000_000), now_mono, started)
+                .unwrap(),
             Some((Some(started + Duration::from_millis(1200)), true))
         );
         // wall_timeout shorter than remaining budget: wall_timeout wins.
         assert_eq!(
-            effective_worker_deadline(Some(500), Some(now_mono + 1_200_000_000), now_mono, started),
+            effective_worker_deadline(Some(500), Some(now_mono + 1_200_000_000), now_mono, started)
+                .unwrap(),
             Some((Some(started + Duration::from_millis(500)), false))
         );
         // Remaining budget shorter than wall_timeout (e.g. after IPC delay): budget wins.
         assert_eq!(
-            effective_worker_deadline(Some(2000), Some(now_mono + 300_000_000), now_mono, started),
+            effective_worker_deadline(Some(2000), Some(now_mono + 300_000_000), now_mono, started)
+                .unwrap(),
             Some((Some(started + Duration::from_millis(300)), true))
         );
         // Expired monotonic cutoff (e.g. worker descheduled past cutoff) returns None.
         assert_eq!(
-            effective_worker_deadline(Some(2000), Some(now_mono), now_mono, started),
+            effective_worker_deadline(Some(2000), Some(now_mono), now_mono, started).unwrap(),
             None
         );
         assert_eq!(
-            effective_worker_deadline(None, Some(now_mono - 10_000_000), now_mono, started),
+            effective_worker_deadline(None, Some(now_mono - 10_000_000), now_mono, started)
+                .unwrap(),
             None
         );
+        // Large wall_timeout never panics: matches checked_add on this platform.
+        let max_res = effective_worker_deadline(Some(u64::MAX), None, now_mono, started);
+        match started.checked_add(Duration::from_millis(u64::MAX)) {
+            Some(expected) => assert_eq!(max_res.unwrap(), Some((Some(expected), false))),
+            None => assert!(max_res.is_err()),
+        }
     }
 
     #[test]

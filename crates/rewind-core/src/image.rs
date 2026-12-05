@@ -344,22 +344,53 @@ pub fn temp_writer(name: &Path) -> Option<u32> {
 /// so a crash never leaves a short image under its final name, where a
 /// later run would take it as whole.
 pub fn place(tmp: &Path, path: &Path) -> Result<()> {
-    fs::File::open(tmp)
-        .and_then(|f| f.sync_all())
-        .with_context(|| format!("syncing {}", tmp.display()))?;
-    fs::rename(tmp, path).with_context(|| format!("renaming {} into place", tmp.display()))?;
+    place_with_permissions(tmp, path, None)
+}
 
+/// Like [`place`], optionally applying `perms` to the open temporary file
+/// before syncing and renaming it into `path`.
+///
+/// Opens the destination parent directory before `rename` so permission errors
+/// on the parent (such as a `0300` write-only directory) fail before modifying
+/// `path`, and applies `perms` via the already-open descriptor so write-only
+/// modes (such as `0200`) still sync cleanly before rename.
+pub fn place_with_permissions(
+    tmp: &Path,
+    path: &Path,
+    perms: Option<fs::Permissions>,
+) -> Result<()> {
     // The directory the name is in. A path of a file name alone has an
-    // empty parent, which names the current directory.
-    let Some(dir) = path.parent() else {
-        return Ok(());
+    // empty parent, which names the current directory. Open it BEFORE rename
+    // so an unreadable parent fails without mutating `path`.
+    let dir_handle = match path.parent() {
+        Some(dir) => {
+            let dir = if dir.as_os_str().is_empty() {
+                Path::new(CURRENT_DIR)
+            } else {
+                dir
+            };
+            Some(
+                fs::File::open(dir)
+                    .with_context(|| format!("opening parent directory {}", dir.display()))?,
+            )
+        }
+        None => None,
     };
-    let dir = if dir.as_os_str().is_empty() {
-        Path::new(CURRENT_DIR)
-    } else {
-        dir
-    };
-    fs::File::open(dir)?.sync_all()?;
+
+    let file = fs::File::open(tmp).with_context(|| format!("opening {} to sync", tmp.display()))?;
+    if let Some(perms) = perms {
+        file.set_permissions(perms)
+            .with_context(|| format!("setting permissions on {}", tmp.display()))?;
+    }
+    file.sync_all()
+        .with_context(|| format!("syncing {}", tmp.display()))?;
+    drop(file);
+
+    fs::rename(tmp, path).with_context(|| format!("renaming {} into place", tmp.display()))?;
+    if let Some(dir) = dir_handle {
+        dir.sync_all()
+            .with_context(|| format!("syncing parent directory of {}", path.display()))?;
+    }
     Ok(())
 }
 

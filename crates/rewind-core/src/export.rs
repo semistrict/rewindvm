@@ -65,6 +65,20 @@ pub fn export_with_answers(
     export_answering(home, run, contents, Some(answers), out)
 }
 
+/// Writes `run` directly to `writer` as a `.rwd` stream (without creating any
+/// intermediate file on disk).
+pub fn export_to_writer<W: Write>(
+    home: &Home,
+    run: &Run,
+    contents: Contents,
+    answers: Option<&Packed>,
+    writer: W,
+) -> Result<()> {
+    let mut out = write_export_stream(home, run, (contents, answers), writer)?;
+    out.flush()?;
+    Ok(())
+}
+
 /// Writes `run` to `out`, with `answers` when there are some.
 fn export_answering(
     home: &Home,
@@ -102,10 +116,21 @@ fn export_answering(
 fn write_export(
     home: &Home,
     run: &Run,
-    (contents, answers): (Contents, Option<&Packed>),
+    opts: (Contents, Option<&Packed>),
     file: File,
 ) -> Result<()> {
-    let encoder = zstd::Encoder::new(file, COMPRESSION_LEVEL)?;
+    write_export_stream(home, run, opts, file)?.sync_all()?;
+    Ok(())
+}
+
+/// Streams a `.rwd` archive of `run` into `writer`.
+fn write_export_stream<W: Write>(
+    home: &Home,
+    run: &Run,
+    (contents, answers): (Contents, Option<&Packed>),
+    writer: W,
+) -> Result<W> {
+    let encoder = zstd::Encoder::new(writer, COMPRESSION_LEVEL)?;
     let mut tar = tar::Builder::new(encoder);
     tar.mode(tar::HeaderMode::Deterministic);
 
@@ -191,8 +216,7 @@ fn write_export(
         }
     }
 
-    tar.into_inner()?.finish()?.sync_all()?;
-    Ok(())
+    Ok(tar.into_inner()?.finish()?)
 }
 
 /// Adds a file with these contents, its metadata fixed so the same run

@@ -133,6 +133,7 @@ pub(crate) fn gdb(
     step: u64,
     start: Start,
     listen: Option<&str>,
+    ready_json: bool,
     extra: &[String],
 ) -> Result<ExitCode> {
     // The thread and its symbols first, then the fork to debug: `Symbols::load`
@@ -189,13 +190,27 @@ pub(crate) fn gdb(
     // Only serving: say how to connect, then wait for gdb. The debuginfod
     // server runs for as long as this does.
     if listen.is_some() {
+        let bound = listener.local_addr()?;
         let shown: Vec<String> = args.iter().map(|a| crate::show::quote(a)).collect();
-        eprintln!(
-            "{} gdb at step {step} of {}; connect with: gdb {}",
-            crate::color::stderr().prefix(),
-            run.manifest.id,
-            shown.join(" ")
-        );
+        let connect = format!("gdb {}", shown.join(" "));
+        if ready_json {
+            use std::io::Write as _;
+            let line = serde_json::json!({
+                "listen": bound.to_string(),
+                "run": run.manifest.id.to_string(),
+                "step": step,
+                "gdb_args": args,
+                "connect": connect,
+            });
+            println!("{line}");
+            std::io::stdout().flush()?;
+        } else {
+            eprintln!(
+                "{} gdb at step {step} of {}; connect with: {connect}",
+                crate::color::stderr().prefix(),
+                run.manifest.id,
+            );
+        }
         let (conn, _) = listener.accept()?;
         debuggee.serve(conn)?;
         return Ok(ExitCode::SUCCESS);

@@ -177,10 +177,7 @@ fn cpu_finding(default: &DefaultModel) -> Finding {
         let _ = default;
         Finding::new(Level::Ok, "cpu", "ARM64 host CPU via KVM")
     }
-    #[cfg(not(any(
-        target_os = "macos",
-        all(target_os = "linux", target_arch = "aarch64")
-    )))]
+    #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_arch = "aarch64"))))]
     match default {
         DefaultModel::V3 => Finding::new(
             Level::Ok,

@@ -7,6 +7,7 @@ pub(crate) mod bugreport;
 pub(crate) mod build;
 pub(crate) mod cluster;
 pub(crate) mod inspect;
+pub(crate) mod mcp;
 pub(crate) mod record;
 pub(crate) mod remove;
 pub(crate) mod setup;

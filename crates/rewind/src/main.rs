@@ -333,6 +333,9 @@ enum Command {
     /// local with a stack slot. --reads lists every read and write since
     /// the process began.
     Blame(cmd::blame::BlameArgs),
+    /// Run a local Model Context Protocol (MCP) server over stdio exposing the
+    /// rewind CLI as tools.
+    Mcp(cmd::mcp::McpArgs),
 }
 
 /// Whether standard error is a terminal, where a status line can be drawn
@@ -423,7 +426,8 @@ impl Command {
             | Command::Ps(_)
             | Command::Events(_)
             | Command::Diff(_)
-            | Command::Generate(_) => progress::Says::Nothing,
+            | Command::Generate(_)
+            | Command::Mcp(_) => progress::Says::Nothing,
         }
     }
 
@@ -465,7 +469,8 @@ impl Command {
             | Command::Ps(_)
             | Command::Events(_)
             | Command::Diff(_)
-            | Command::Generate(_) => HomeHold::Unheld,
+            | Command::Generate(_)
+            | Command::Mcp(_) => HomeHold::Unheld,
         }
     }
 }
@@ -482,13 +487,6 @@ fn main() -> ExitCode {
     // SAFETY: restoring a default signal disposition.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
 
-    // SIGTERM, as the desktop app's Cancel sends it, stops a machine
-    // between two instructions, where a guest computing without exits
-    // would otherwise run on, and the command ends as interrupted.
-    if let Err(e) = rewind_vmm::interrupt::stop_on_signal(libc::SIGTERM, TERM_GRACE, TERM_EXIT) {
-        eprintln!("rewind: installing the SIGTERM handler: {e}");
-    }
-
     // A check running many VMs at once opens more files than the usual
     // soft limit of 1024 allows.
     open_files::raise_limit();
@@ -496,6 +494,16 @@ fn main() -> ExitCode {
     let asked = color::asked(std::env::args_os());
     let matches = Cli::command().color(asked.clap()).get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    // SIGTERM, as the desktop app's Cancel sends it, stops a machine
+    // between two instructions, where a guest computing without exits
+    // would otherwise run on, and the command ends as interrupted.
+    // `rewind mcp` installs its own SIGPIPE/SIGTERM/SIGINT handlers so
+    // shutdown always cancels active workers and reaps managed sessions.
+    if !matches!(cli.command, Command::Mcp(_))
+        && let Err(e) = rewind_vmm::interrupt::stop_on_signal(libc::SIGTERM, TERM_GRACE, TERM_EXIT)
+    {
+        eprintln!("rewind: installing the SIGTERM handler: {e}");
+    }
     color::init(cli.color);
     let errors = cli.errors;
     let result = run(cli);
@@ -525,6 +533,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
         // A build for Nix runs as a build user or in a sandbox, with no
         // home of its own, and keeps its run where its description says.
         Command::Build(args) => return cmd::build::build(args),
+        // The MCP server spawns each tool call as its own child process, so it
+        // holds no home lock itself and starts even before a home exists.
+        Command::Mcp(args) => return cmd::mcp::serve(args),
         command => command,
     };
     let home = Home::open()?;
@@ -573,6 +584,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Generate(args) => cmd::setup::generate(args),
         Command::Diff(args) => cmd::view::diff(&home, args),
         Command::Blame(args) => cmd::blame::blame(&home, args, progress),
+        Command::Mcp(args) => cmd::mcp::serve(args),
     }
 }
 
@@ -671,6 +683,7 @@ mod tests {
             "rewind replay abc",
             "rewind export abc",
             "rewind ls",
+            "rewind mcp",
         ] {
             assert_eq!(
                 cli(line).command.replays(),
@@ -717,6 +730,7 @@ mod tests {
             "rewind gc",
             "rewind pmu status",
             "rewind doctor",
+            "rewind mcp",
         ] {
             assert_eq!(hold(line), HomeHold::Unheld, "{line}");
         }

@@ -45,12 +45,28 @@ pub(crate) fn export(home: &Home, args: ExportArgs) -> Result<ExitCode> {
         with_answers,
     } = args;
     let run = Run::find(home, &run)?;
-    let out = output.unwrap_or_else(|| PathBuf::from(format!("{}.rwd", run.manifest.id)));
     let contents = if replayable {
         export::Contents::Replayable
     } else {
         export::Contents::View
     };
+    if output.as_deref() == Some(std::path::Path::new("-")) {
+        let packed = if with_answers {
+            Some(crate::answers::gather(home, &run)?)
+        } else {
+            None
+        };
+        export::export_to_writer(
+            home,
+            &run,
+            contents,
+            packed.as_ref(),
+            std::io::stdout().lock(),
+        )?;
+        eprintln!("export_id={}", run.manifest.id);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let out = output.unwrap_or_else(|| PathBuf::from(format!("{}.rwd", run.manifest.id)));
     if with_answers {
         let packed = crate::answers::gather(home, &run)?;
         export::export_with_answers(home, &run, contents, &packed, &out)?;
