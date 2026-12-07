@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>open-mt7601u-fw / QUALIFICATION.md (Reference)</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body class="ref-mode">
+  <div id="doc-stage">
+    <div class="repo-banner">
+      <h1>open-mt7601u-fw / QUALIFICATION.md</h1>
+      <p>Deterministic GitHub Markdown fixture with a delayed-engage sticky sidebar, sticky file bar, and horizontally overflowing tables.</p>
+      <div class="meta-row">
+        <span class="badge">main</span>
+        <span class="badge">142 lines</span>
+        <span class="badge">7.4 KB</span>
+      </div>
+    </div>
+    <div class="layout">
+      <aside class="sidebar">
+        <div class="sidebar-title">Files</div>
+        <ul>
+          <li>include/</li>
+          <li>linux/</li>
+          <li>src/</li>
+          <li>toolchain/</li>
+          <li>LOGGING.md</li>
+          <li class="active">QUALIFICATION.md</li>
+          <li>README.md</li>
+          <li>CHANGELOG.md</li>
+        </ul>
+      </aside>
+      <main class="main">
+        <div class="sticky-bar">Preview &nbsp;|&nbsp; Code &nbsp;|&nbsp; Blame &nbsp;&nbsp;-&nbsp;&nbsp; 142 lines, 7.4 KB</div>
+        <h2>Qualification Status</h2>
+        <p>The standalone source and offline checks are available. Both candidate images carried live 2.4 GHz WPA2-PSK/CCMP traffic on the same test access point.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Image</th><th>SHA-256 Digest</th><th>Build Flags</th><th>Size</th><th>Status</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Quiet</td><td><code>f151450eec3ce751d381ec3d333aa38e520944e4bce38855e2eb9d56ba494e08</code></td><td><code>-Os -flto</code></td><td>35,824 B</td><td>Passed</td></tr>
+              <tr><td>Verbose</td><td><code>e1fc97a63a06392d1a3d17b604e5e6778c5ad98f8bacaa5a8c841b4ca7676cf6</code></td><td><code>-O2 -DVERBOSE</code></td><td>39,104 B</td><td>Passed</td></tr>
+              <tr><td>Diag</td><td><code>75c8c29951ca674daacc38a9a13b3b91a173a5fc181a5a4d94b791a451fe1b01</code></td><td><code>-O2 -DRINGLOG</code></td><td>40,448 B</td><td>Passed</td></tr>
+              <tr><td>Minimal</td><td><code>a3047a2f1d7c4c9031bb66d5e0fc4123aa9912bc7d0011223344556677889900</code></td><td><code>-Os -DNDEBUG</code></td><td>34,304 B</td><td>Passed</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout">
+          Wide tables overflow horizontally into nested scroll containers while vertical wheel input must chain smoothly to the outer document.
+        </div>
+        <h2>Live Linux Results</h2>
+        <p>Each candidate completes three cold starts with scan, association, DHCP, and 35 seconds each of bidirectional TCP and UDP traffic.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Profile</th><th>TCP Upload / Download</th><th>UDP Upload / Download</th><th>Hardware Verification Notes</th><th>Kernel</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Quiet</td><td>4.43 / 4.89 Mbps</td><td>4.99 / 4.98 Mbps</td><td>Passed traffic flows, supplicant reconnect, interface cycling, and 20 recovery pings.</td><td>6.8.0-45</td></tr>
+              <tr><td>Verbose</td><td>4.53 / 4.90 Mbps</td><td>4.75 / 4.97 Mbps</td><td>Passed traffic flows, USB reset re-enumeration, and 20 recovery pings with clean ring log.</td><td>6.8.0-45</td></tr>
+              <tr><td>Diag</td><td>4.40 / 4.85 Mbps</td><td>4.91 / 4.94 Mbps</td><td>Captured 100% ring-buffer telemetry with zero DMA descriptor underruns across 3 cycles.</td><td>6.8.0-45</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <h2>EEPROM and Calibration Matrix</h2>
+        <p>Both dump modes read 32 blocks. The 256-byte save matched the mapped physical blocks and all 16 logical blocks in the firmware boot snapshot.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Register</th><th>Offset</th><th>Reset Value</th><th>Calibrated Value</th><th>Field Description</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>SYS_CTRL</code></td><td><code>0x0400</code></td><td><code>0x00000000</code></td><td><code>0x00000003</code></td><td>System clock gate and MCU soft-reset control register</td></tr>
+              <tr><td><code>MAC_CSR0</code></td><td><code>0x1000</code></td><td><code>0x76010500</code></td><td><code>0x76010500</code></td><td>ASIC revision and chip ID identification word</td></tr>
+              <tr><td><code>BBP_CSR</code></td><td><code>0x101C</code></td><td><code>0x00000000</code></td><td><code>0x000100A4</code></td><td>Baseband processor indirect read/write command register</td></tr>
+              <tr><td><code>RF_CSR</code></td><td><code>0x0508</code></td><td><code>0x00000000</code></td><td><code>0x00000042</code></td><td>RF synthesizer SPI control and channel bank selector</td></tr>
+              <tr><td><code>TX_PIN_CFG</code></td><td><code>0x1328</code></td><td><code>0x000F0F00</code></td><td><code>0x000F0F03</code></td><td>RF power amplifier and LNA external pin polarity configuration</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="trailing-section">
+          <h2>Trailing Evidence Section</h2>
+          <p>Extra vertical scroll travel ensures nested tables and sticky bars pass completely through the viewport during scroll tests.</p>
+          <p>Every scroll frame is compared against the server-side reference Chromium raster at the exact same scroll coordinates.</p>
+        </div>
+      </main>
+    </div>
+  </div>
+</body>
+</html>
