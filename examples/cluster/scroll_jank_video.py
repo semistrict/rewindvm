@@ -274,6 +274,11 @@ def print_summary(
     print(f"  JSON report   : {Path(artifacts['worst_frames_png']).with_name('report.json')}", flush=True)
 
 
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise RuntimeError(message)
+
+
 async def run_branch(
     server: Any,
     client: Any,
@@ -300,19 +305,25 @@ async def run_branch(
             "max_scroll_y": max_scroll_y,
         },
     )
-    assert rel_dispatch["released"] == 1, f"{mode}: dispatch release missed client: {rel_dispatch}"
+    _require(
+        rel_dispatch["released"] == 1,
+        f"{mode}: dispatch release missed client: {rel_dispatch}",
+    )
 
     client_done = await client.wait_signal("client_done", barrier=True, timeout_ms=240_000)
-    assert client_done is not None, f"{mode}: timed out waiting for client_done barrier"
+    _require(client_done is not None, f"{mode}: timed out waiting for client_done barrier")
     client_info = client_done.json()
 
     await client.cat_to_file(str(client_info["tar"]), branch_dir / "client_frames.tar")
 
     rel_refs = await server.release("render_refs", {"offsets": client_info["offsets"]})
-    assert rel_refs["released"] == 1, f"{mode}: render_refs release missed server: {rel_refs}"
+    _require(
+        rel_refs["released"] == 1,
+        f"{mode}: render_refs release missed server: {rel_refs}",
+    )
 
     refs_done = await server.wait_signal("refs_done", barrier=True, timeout_ms=240_000)
-    assert refs_done is not None, f"{mode}: timed out waiting for refs_done barrier"
+    _require(refs_done is not None, f"{mode}: timed out waiting for refs_done barrier")
     server_info = refs_done.json()
 
     await server.cat_to_file(str(server_info["tar"]), branch_dir / "server_frames.tar")
@@ -344,58 +355,73 @@ def verify_gates(
     for mode, (_, report) in results.items():
         sync = report["meta"]["sync"]
         srv_sync = report["meta"]["server_sync"]
-        assert sync["final_expected_y"] > 0, (
-            f"{mode}: scenario did not produce any visible scroll travel: {sync}"
+        _require(
+            sync["final_expected_y"] > 0,
+            f"{mode}: scenario did not produce any visible scroll travel: {sync}",
         )
-        assert sync["failed_syncs"] == 0, f"{mode}: scroll sync failures observed: {sync}"
-        assert sync["req_seq"] > 0, f"{mode}: client sent zero /api/scroll requests: {sync}"
-        assert sync["acked_seq"] == sync["req_seq"], (
-            f"{mode}: not all scroll requests were acknowledged: {sync}"
+        _require(sync["failed_syncs"] == 0, f"{mode}: scroll sync failures observed: {sync}")
+        _require(sync["req_seq"] > 0, f"{mode}: client sent zero /api/scroll requests: {sync}")
+        _require(
+            sync["acked_seq"] == sync["req_seq"],
+            f"{mode}: not all scroll requests were acknowledged: {sync}",
         )
-        assert abs(sync["final_srv_y"] - sync["final_expected_y"]) <= 1, (
-            f"{mode}: client-reported server scroll did not converge: {sync}"
+        _require(
+            abs(sync["final_srv_y"] - sync["final_expected_y"]) <= 1,
+            f"{mode}: client-reported server scroll did not converge: {sync}",
         )
-        assert srv_sync["server_seq"] == sync["acked_seq"], (
-            f"{mode}: authoritative server sequence mismatch: {srv_sync} vs {sync}"
+        _require(
+            srv_sync["server_seq"] == sync["acked_seq"],
+            f"{mode}: authoritative server sequence mismatch: {srv_sync} vs {sync}",
         )
-        assert abs(float(srv_sync["server_scroll_y"]) - sync["final_expected_y"]) <= 1.0, (
-            f"{mode}: authoritative server_scroll_y did not converge: {srv_sync} vs {sync}"
+        _require(
+            abs(float(srv_sync["server_scroll_y"]) - sync["final_expected_y"]) <= 1.0,
+            f"{mode}: authoritative server_scroll_y did not converge: {srv_sync} vs {sync}",
         )
-        assert sync["missed_deadlines"] == 0, (
+        _require(
+            sync["missed_deadlines"] == 0,
             f"{mode}: capture overran wheel schedule ({sync['missed_deadlines']} missed ticks, "
-            f"max overrun {sync['max_tick_overrun_ms']}ms); lower --fps or widen tick budget"
+            f"max overrun {sync['max_tick_overrun_ms']}ms); lower --fps or widen tick budget",
         )
-        assert sync["max_wheel_interval_err_ms"] <= cadence_tol_ms, (
+        _require(
+            sync["max_wheel_interval_err_ms"] <= cadence_tol_ms,
             f"{mode}: wheel dispatch interval drifted by {sync['max_wheel_interval_err_ms']}ms "
-            f"(limit {cadence_tol_ms:.1f}ms at {nominal_fps}fps)"
+            f"(limit {cadence_tol_ms:.1f}ms at {nominal_fps}fps)",
         )
 
     if "buggy" in results and "fixed" in results:
         b_wheels = results["buggy"][1]["meta"]["sync"]["wheel_dispatch_ms"]
         f_wheels = results["fixed"][1]["meta"]["sync"]["wheel_dispatch_ms"]
-        assert len(b_wheels) == len(f_wheels), (
-            f"wheel dispatch count mismatch between buggy ({len(b_wheels)}) and fixed ({len(f_wheels)})"
+        _require(
+            len(b_wheels) == len(f_wheels),
+            f"wheel dispatch count mismatch between buggy ({len(b_wheels)}) and fixed ({len(f_wheels)})",
         )
         max_cross_diff = max(
             (abs(a - b) for a, b in zip(b_wheels, f_wheels)),
             default=0.0,
         )
-        assert max_cross_diff <= cadence_tol_ms, (
+        _require(
+            max_cross_diff <= cadence_tol_ms,
             f"cross-branch wheel dispatch times diverged by {max_cross_diff:.2f}ms "
-            f"(limit {cadence_tol_ms:.1f}ms)"
+            f"(limit {cadence_tol_ms:.1f}ms)",
         )
 
     if "buggy" in results:
         b = results["buggy"][0]
-        assert b.artifact_frames > 0, f"buggy mode should flag scroll jank artifacts: {b}"
-        assert b.max_tile_diff32_pct >= 20.0, f"buggy mode should show localized tile error: {b}"
-        assert b.max_stale_ghost_pct >= 0.5, f"buggy mode should show stale-scroll ghosting: {b}"
+        _require(b.artifact_frames > 0, f"buggy mode should flag scroll jank artifacts: {b}")
+        _require(
+            b.max_tile_diff32_pct >= 20.0,
+            f"buggy mode should show localized tile error: {b}",
+        )
+        _require(
+            b.max_stale_ghost_pct >= 0.5,
+            f"buggy mode should show stale-scroll ghosting: {b}",
+        )
     if "fixed" in results:
         f = results["fixed"][0]
-        assert f.min_ssim >= 0.985, f"fixed mode min SSIM regressed: {f}"
-        assert f.max_tile_diff32_pct < 5.0, f"fixed mode tile diff regressed: {f}"
-        assert f.stutter_frames == 0, f"fixed mode had stutter frames: {f}"
-        assert f.artifact_frames == 0, f"fixed mode flagged artifact frames: {f}"
+        _require(f.min_ssim >= 0.985, f"fixed mode min SSIM regressed: {f}")
+        _require(f.max_tile_diff32_pct < 5.0, f"fixed mode tile diff regressed: {f}")
+        _require(f.stutter_frames == 0, f"fixed mode had stutter frames: {f}")
+        _require(f.artifact_frames == 0, f"fixed mode flagged artifact frames: {f}")
 
 
 def parse_args() -> argparse.Namespace:
@@ -561,7 +587,7 @@ async def main() -> None:
         await c.start()
         try:
             srv_ready = await server.wait_signal("server_ready", timeout_ms=180_000)
-            assert srv_ready is not None, "timed out waiting for server_ready"
+            _require(srv_ready is not None, "timed out waiting for server_ready")
             max_scroll_y = int(srv_ready.json()["max_scroll_y"])
             await server.wait_signal("render_refs", barrier=True, timeout_ms=60_000)
             await client.wait_signal("dispatch", barrier=True, timeout_ms=180_000)
@@ -606,13 +632,13 @@ async def main() -> None:
             # Both nodes are already parked on their completion barriers.
             rel_srv = await server.release("refs_done")
             rel_cli = await client.release("client_done")
-            assert rel_srv["released"] == 1, f"expected server parked at refs_done: {rel_srv}"
-            assert rel_cli["released"] == 1, f"expected client parked at client_done: {rel_cli}"
+            _require(rel_srv["released"] == 1, f"expected server parked at refs_done: {rel_srv}")
+            _require(rel_cli["released"] == 1, f"expected client parked at client_done: {rel_cli}")
 
             client_exit = await client.wait_exit(timeout_ms=30_000)
             server_exit = await server.wait_exit(timeout_ms=30_000)
-            assert client_exit["exit_code"] == 0, f"client exited with {client_exit}"
-            assert server_exit["exit_code"] == 0, f"server exited with {server_exit}"
+            _require(client_exit["exit_code"] == 0, f"client exited with {client_exit}")
+            _require(server_exit["exit_code"] == 0, f"server exited with {server_exit}")
 
             # Validate all fidelity, sync, and cadence gates BEFORE recording verdict="passed".
             if not args.skip_assertions:

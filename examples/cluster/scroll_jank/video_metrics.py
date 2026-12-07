@@ -672,7 +672,8 @@ def encode_mp4(path: Path, frames: Sequence[np.ndarray], fps: float) -> bool:
         str(path),
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    assert proc.stdin is not None
+    if proc.stdin is None:
+        raise RuntimeError(f"ffmpeg did not open stdin pipe for {path}")
     for frame in frames:
         proc.stdin.write(frame.tobytes())
     proc.stdin.close()
