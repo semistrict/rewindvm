@@ -161,6 +161,34 @@ class VideoMetricsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 vm.emit_comparison_outputs(Path(td), [], [], [])
 
+    def test_identical_repeating_pattern_not_flagged_as_stutter(self) -> None:
+        # Height 120 with a 100-row repeating pattern scrolled by +60px aliases to -40px
+        # in both reference and candidate; pixel-identical videos must never flag stutter.
+        h, w = 120, 160
+        ys0 = np.arange(h, dtype=np.int32)
+        ys1 = ys0 + 60
+
+        def stripe(rows: np.ndarray) -> np.ndarray:
+            img = np.full((h, w, 3), 255, dtype=np.uint8)
+            for idx, r in enumerate(rows):
+                if (int(r) % 100) < 25:
+                    img[idx, 16:144] = (30, 60, 120)
+            return img
+
+        prev_img = stripe(ys0)
+        curr_img = stripe(ys1)
+        t = vm.analyze_temporal(prev_img, curr_img, prev_img.copy(), curr_img.copy(), 0, 60)
+        self.assertEqual(t.measured_ref_dy, t.measured_cand_dy)
+        self.assertFalse(t.stutter)
+
+    def test_slowmo_fps_strictly_slower_at_low_rates(self) -> None:
+        for rate in (0.5, 1.0, 2.0, 10.0, 30.0):
+            slow = vm.slowmo_fps(rate)
+            self.assertGreater(slow, 0.0)
+            self.assertLess(slow, rate)
+        with self.assertRaises(ValueError):
+            vm.slowmo_fps(0.0)
+
     def test_emit_outputs_writes_contact_sheet_and_report(self) -> None:
         ref0 = make_scrolling_page(0)
         ref1 = make_scrolling_page(48)

@@ -49,6 +49,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import shutil
 import sys
@@ -124,6 +125,7 @@ def analyze_branch_capture(
     branch_dir: Path,
     *,
     mode: str,
+    expected_frames: int,
     fps: int,
     latency_ms: int,
     jitter_us: int,
@@ -138,8 +140,15 @@ def analyze_branch_capture(
     extract_tar(branch_dir / "server_frames.tar", ref_dir)
 
     trace = json.loads((cand_dir / "trace.json").read_text(encoding="utf-8"))
-    if not trace:
-        raise ValueError(f"{mode}: client produced an empty trace")
+    if len(trace) != expected_frames:
+        raise ValueError(
+            f"{mode}: expected {expected_frames} frames in trace, got {len(trace)}"
+        )
+    for idx, item in enumerate(trace):
+        if int(item["index"]) != idx:
+            raise ValueError(
+                f"{mode}: non-contiguous trace index at position {idx}: {item['index']!r}"
+            )
 
     ref_cache: dict[tuple[int, int], Any] = {}
 
@@ -311,6 +320,7 @@ async def run_branch(
     summary, report = analyze_branch_capture(
         branch_dir,
         mode=mode,
+        expected_frames=args.frames,
         fps=args.fps,
         latency_ms=args.latency_ms,
         jitter_us=args.jitter_us,
@@ -323,24 +333,56 @@ async def run_branch(
     return summary, report
 
 
-def verify_gates(results: dict[str, tuple[VideoSummary, dict[str, Any]]]) -> None:
+def verify_gates(
+    results: dict[str, tuple[VideoSummary, dict[str, Any]]],
+    *,
+    nominal_fps: int,
+) -> None:
+    tick_ms = 1000.0 / float(nominal_fps)
+    cadence_tol_ms = tick_ms * 0.1
+
     for mode, (_, report) in results.items():
         sync = report["meta"]["sync"]
         srv_sync = report["meta"]["server_sync"]
+        assert sync["final_expected_y"] > 0, (
+            f"{mode}: scenario did not produce any visible scroll travel: {sync}"
+        )
         assert sync["failed_syncs"] == 0, f"{mode}: scroll sync failures observed: {sync}"
         assert sync["req_seq"] > 0, f"{mode}: client sent zero /api/scroll requests: {sync}"
         assert sync["acked_seq"] == sync["req_seq"], (
             f"{mode}: not all scroll requests were acknowledged: {sync}"
         )
         assert abs(sync["final_srv_y"] - sync["final_expected_y"]) <= 1, (
-            f"{mode}: server scroll did not converge to expected offset: {sync}"
+            f"{mode}: client-reported server scroll did not converge: {sync}"
         )
-        assert srv_sync["server_seq"] >= sync["acked_seq"], (
-            f"{mode}: server sequence behind client ack: {srv_sync} vs {sync}"
+        assert srv_sync["server_seq"] == sync["acked_seq"], (
+            f"{mode}: authoritative server sequence mismatch: {srv_sync} vs {sync}"
+        )
+        assert abs(float(srv_sync["server_scroll_y"]) - sync["final_expected_y"]) <= 1.0, (
+            f"{mode}: authoritative server_scroll_y did not converge: {srv_sync} vs {sync}"
         )
         assert sync["missed_deadlines"] == 0, (
             f"{mode}: capture overran wheel schedule ({sync['missed_deadlines']} missed ticks, "
             f"max overrun {sync['max_tick_overrun_ms']}ms); lower --fps or widen tick budget"
+        )
+        assert sync["max_wheel_interval_err_ms"] <= cadence_tol_ms, (
+            f"{mode}: wheel dispatch interval drifted by {sync['max_wheel_interval_err_ms']}ms "
+            f"(limit {cadence_tol_ms:.1f}ms at {nominal_fps}fps)"
+        )
+
+    if "buggy" in results and "fixed" in results:
+        b_wheels = results["buggy"][1]["meta"]["sync"]["wheel_dispatch_ms"]
+        f_wheels = results["fixed"][1]["meta"]["sync"]["wheel_dispatch_ms"]
+        assert len(b_wheels) == len(f_wheels), (
+            f"wheel dispatch count mismatch between buggy ({len(b_wheels)}) and fixed ({len(f_wheels)})"
+        )
+        max_cross_diff = max(
+            (abs(a - b) for a, b in zip(b_wheels, f_wheels)),
+            default=0.0,
+        )
+        assert max_cross_diff <= cadence_tol_ms, (
+            f"cross-branch wheel dispatch times diverged by {max_cross_diff:.2f}ms "
+            f"(limit {cadence_tol_ms:.1f}ms)"
         )
 
     if "buggy" in results:
@@ -424,8 +466,8 @@ def parse_args() -> argparse.Namespace:
         p.error("--pre-frames + --post-frames must be less than --frames")
     if args.panel_scale < 1:
         p.error("--panel-scale must be at least 1")
-    if args.delta_y == 0.0:
-        p.error("--delta-y must be non-zero")
+    if not math.isfinite(args.delta_y) or args.delta_y <= 0.0:
+        p.error("--delta-y must be a positive finite number")
     return args
 
 
@@ -574,7 +616,7 @@ async def main() -> None:
 
             # Validate all fidelity, sync, and cadence gates BEFORE recording verdict="passed".
             if not args.skip_assertions:
-                verify_gates(results)
+                verify_gates(results, nominal_fps=args.fps)
 
             run = await c.finish(verdict="passed")
             cluster_ms = max(client_exit["cluster_ns"], server_exit["cluster_ns"]) / 1e6

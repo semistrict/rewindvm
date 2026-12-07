@@ -323,10 +323,15 @@ def analyze_temporal(
     stutter = False
     if measured_cand_dy is not None and measured_ref_dy is not None:
         diff_dy = abs(measured_cand_dy - measured_ref_dy)
-        reversed_dir = (
+        ref_matches_dir = (
             abs(expected_dy) >= 4
+            and measured_ref_dy != 0
+            and ((measured_ref_dy > 0) == (expected_dy > 0))
+        )
+        reversed_dir = (
+            ref_matches_dir
             and measured_cand_dy != 0
-            and ((measured_cand_dy > 0) != (expected_dy > 0))
+            and ((measured_cand_dy > 0) != (measured_ref_dy > 0))
         )
         stutter = diff_dy >= 8 or reversed_dir
 
@@ -623,12 +628,22 @@ def write_contact_sheet(path: Path, frames: Sequence[np.ndarray]) -> None:
     Image.fromarray(sheet, mode="RGB").save(path, format="PNG")
 
 
+def slowmo_fps(fps: float) -> float:
+    """Derives a strictly slower positive slow-motion frame rate from `fps`."""
+    fps_val = float(fps)
+    if not math.isfinite(fps_val) or fps_val <= 0.0:
+        raise ValueError(f"fps must be a positive finite number, got {fps!r}")
+    return fps_val / 4.0
+
+
 def encode_mp4(path: Path, frames: Sequence[np.ndarray], fps: float) -> bool:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg or not frames:
         return False
     h, w = frames[0].shape[0], frames[0].shape[1]
-    fps_val = max(1.0, float(fps))
+    fps_val = float(fps)
+    if not math.isfinite(fps_val) or fps_val <= 0.0:
+        raise ValueError(f"fps must be a positive finite number, got {fps!r}")
     cmd = [
         ffmpeg,
         "-y",
@@ -718,7 +733,7 @@ def emit_comparison_outputs(
         if encode_mp4(p_rt, triptychs, fps=fps):
             mp4_path = str(p_rt)
         p_slow = out_dir / "comparison_slowmo.mp4"
-        if encode_mp4(p_slow, triptychs, fps=max(3.0, fps / 4.0)):
+        if encode_mp4(p_slow, triptychs, fps=slowmo_fps(fps)):
             slowmo_path = str(p_slow)
 
     report = {

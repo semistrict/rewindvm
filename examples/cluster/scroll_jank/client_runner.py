@@ -19,6 +19,7 @@ Runs inside the `client` VM (10.0.0.2):
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import sys
@@ -39,8 +40,9 @@ bootstrap_playwright_env()
 from playwright.sync_api import sync_playwright
 
 
-def clamp_int(val: float, lo: int, hi: int) -> int:
-    return max(lo, min(hi, int(round(val))))
+def js_round_nonneg(val: float) -> int:
+    """Matches JavaScript Math.round() for non-negative scroll offsets (half-up)."""
+    return int(math.floor(val + 0.5))
 
 
 def main() -> None:
@@ -99,12 +101,14 @@ def main() -> None:
         out_dir.mkdir(parents=True, exist_ok=True)
 
         tick_s = 1.0 / max(1, fps)
+        tick_ms = tick_s * 1000.0
         t0 = time.monotonic()
         trace: list[dict[str, object]] = []
         active_end = max(pre_frames, frames - post_frames)
-        expected_y = 0
+        expected_y_f = 0.0
         missed_deadlines = 0
         max_tick_overrun_ms = 0.0
+        wheel_dispatch_ms: list[float] = []
 
         for i in range(frames):
             target_t = t0 + i * tick_s
@@ -115,13 +119,15 @@ def main() -> None:
             overrun_ms = max(0.0, (now - target_t) * 1000.0)
             if overrun_ms > max_tick_overrun_ms:
                 max_tick_overrun_ms = overrun_ms
-            if i > 0 and overrun_ms > (tick_s * 1000.0 * 0.25):
+            if i > 0 and overrun_ms > (tick_ms * 0.1):
                 missed_deadlines += 1
 
             dy = delta_y if pre_frames <= i < active_end else 0.0
             if dy != 0.0:
-                expected_y = clamp_int(expected_y + dy, 0, doc_max_scroll_y)
+                expected_y_f = max(0.0, min(float(doc_max_scroll_y), expected_y_f + dy))
+                wheel_dispatch_ms.append(round((time.monotonic() - t0) * 1000.0, 2))
                 page.mouse.wheel(0, dy)
+            expected_y = js_round_nonneg(expected_y_f)
 
             # Freeze composed state across the PNG capture so pixels and telemetry
             # always describe the exact same rendered frame.
@@ -152,7 +158,14 @@ def main() -> None:
                 }
             )
 
+        max_wheel_interval_err_ms = 0.0
+        for prev_ms, curr_ms in zip(wheel_dispatch_ms, wheel_dispatch_ms[1:]):
+            err = abs((curr_ms - prev_ms) - tick_ms)
+            if err > max_wheel_interval_err_ms:
+                max_wheel_interval_err_ms = err
+
         settled = page.evaluate("() => window.__scrollClient.waitSyncSettled(5000)")
+        final_expected_y = js_round_nonneg(expected_y_f)
         sync_summary = {
             "req_seq": int(settled["reqSeq"]),
             "acked_seq": int(settled["ackedSeq"]),
@@ -160,9 +173,11 @@ def main() -> None:
             "last_sync_error": settled["lastSyncError"],
             "final_pred_y": int(settled["predY"]),
             "final_srv_y": int(settled["srvY"]),
-            "final_expected_y": expected_y,
+            "final_expected_y": final_expected_y,
             "missed_deadlines": missed_deadlines,
             "max_tick_overrun_ms": round(max_tick_overrun_ms, 2),
+            "max_wheel_interval_err_ms": round(max_wheel_interval_err_ms, 2),
+            "wheel_dispatch_ms": wheel_dispatch_ms,
         }
         (out_dir / "trace.json").write_text(json.dumps(trace, indent=2), encoding="utf-8")
         (out_dir / "sync.json").write_text(json.dumps(sync_summary, indent=2), encoding="utf-8")
