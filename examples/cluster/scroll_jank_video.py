@@ -29,14 +29,16 @@ Workflow:
      classic scroll-jank bugs under network RTT (lagging wide tables with stale
      clips, sticky bars evaluating stale server scroll, and scroll-chaining stall
      over horizontal table scrollers). Records lossless client PNGs and server
-     ground-truth reference PNGs for every `(pred_y, srv_y)` offset, then runs
-     pixel + tile + motion-compensated temporal + stale-scroll ghost analysis.
+     ground-truth reference PNGs for the independent intended wheel trajectory
+     and server scroll offsets, then runs pixel + tile + motion-compensated
+     temporal + stale-scroll ghost analysis.
   3. Restores the warm cluster snapshot (`c.restore("ready")`) in place with zero
      reboot or Chromium restart.
   4. Branch B (`fixed`): runs the fixed client compositor (ancestor-decomposed
      lockstep table scroll, client-side piecewise-linear sticky clamping, and
      vertical scroll chaining) under the exact same virtual network and wheel
-     inputs, proving the artifacts are eliminated.
+     inputs, verifying scroll-sync convergence and artifact elimination before
+     recording a passing cluster verdict.
 
 Run on Linux KVM (with Nix) or macOS Apple Silicon HVF (with `REWIND_PLAYWRIGHT_EROFS`):
     uv run examples/cluster/scroll_jank_video.py
@@ -73,6 +75,7 @@ from video_metrics import (
 GUEST_ASSETS = [
     "styles.css",
     "markdown_page.html",
+    "reference_helper.js",
     "client_viewer.html",
     "client_viewer.js",
     "labwc-rc.xml",
@@ -83,10 +86,13 @@ GUEST_ASSETS = [
 
 
 def read_guest_files() -> dict[str, str]:
-    return {
+    files = {
         f"/build/{name}": (GUEST_DIR / name).read_text(encoding="utf-8")
         for name in GUEST_ASSETS
     }
+    for py in sorted((SDK_DIR / "rewind").glob("*.py")):
+        files[f"/build/rewind__{py.name}"] = py.read_text(encoding="utf-8")
+    return files
 
 
 def extract_tar(tar_path: Path, dst_dir: Path) -> None:
@@ -105,6 +111,15 @@ def extract_tar(tar_path: Path, dst_dir: Path) -> None:
                 target.write_bytes(src.read())
 
 
+def effective_fps(trace: list[dict[str, Any]], nominal_fps: int) -> float:
+    if len(trace) < 2:
+        return float(max(1, nominal_fps))
+    dt_ms = float(trace[-1]["t_ms"]) - float(trace[0]["t_ms"])
+    if dt_ms <= 0.0:
+        return float(max(1, nominal_fps))
+    return (len(trace) - 1) * 1000.0 / dt_ms
+
+
 def analyze_branch_capture(
     branch_dir: Path,
     *,
@@ -114,6 +129,8 @@ def analyze_branch_capture(
     jitter_us: int,
     panel_scale: int,
     write_video: bool,
+    sync_info: dict[str, Any],
+    server_info: dict[str, Any],
 ) -> tuple[VideoSummary, dict[str, Any]]:
     cand_dir = branch_dir / "cand"
     ref_dir = branch_dir / "ref"
@@ -121,6 +138,9 @@ def analyze_branch_capture(
     extract_tar(branch_dir / "server_frames.tar", ref_dir)
 
     trace = json.loads((cand_dir / "trace.json").read_text(encoding="utf-8"))
+    if not trace:
+        raise ValueError(f"{mode}: client produced an empty trace")
+
     ref_cache: dict[tuple[int, int], Any] = {}
 
     def get_ref(ox: int, oy: int) -> Any:
@@ -133,11 +153,13 @@ def analyze_branch_capture(
     cand_frames = []
     analyses = []
     for i, item in enumerate(trace):
+        expected_x = int(item["expected_x"])
+        expected_y = int(item["expected_y"])
         pred_x = int(item["pred_x"])
         pred_y = int(item["pred_y"])
         srv_x = int(item["srv_x"])
         srv_y = int(item["srv_y"])
-        ref_img = get_ref(pred_x, pred_y)
+        ref_img = get_ref(expected_x, expected_y)
         srv_img = get_ref(srv_x, srv_y)
         cand_img = load_rgb(cand_dir / str(item["file"]))
 
@@ -146,13 +168,15 @@ def analyze_branch_capture(
             prev = (
                 ref_frames[i - 1],
                 cand_frames[i - 1],
-                float(trace[i - 1]["pred_x"]),
-                float(trace[i - 1]["pred_y"]),
+                float(trace[i - 1]["expected_x"]),
+                float(trace[i - 1]["expected_y"]),
             )
 
         analysis = analyze_frame(
             index=int(item["index"]),
             t_ms=float(item["t_ms"]),
+            expected_x=float(expected_x),
+            expected_y=float(expected_y),
             pred_x=float(pred_x),
             pred_y=float(pred_y),
             srv_x=float(srv_x),
@@ -168,28 +192,45 @@ def analyze_branch_capture(
         cand_frames.append(cand_img)
         analyses.append(analysis)
 
+    actual_fps = effective_fps(trace, fps)
     extra_meta = {
         "mode": mode,
-        "fps": fps,
+        "nominal_fps": fps,
+        "actual_fps": round(actual_fps, 2),
         "latency_ms": latency_ms,
         "rtt_ms": latency_ms * 2,
         "jitter_us": jitter_us,
         "frames": len(trace),
+        "sync": sync_info,
+        "server_sync": {
+            "server_seq": server_info.get("server_seq"),
+            "server_scroll_y": server_info.get("server_scroll_y"),
+        },
     }
     return emit_comparison_outputs(
         branch_dir,
         ref_frames,
         cand_frames,
         analyses,
-        fps=fps,
+        fps=actual_fps,
         panel_scale=panel_scale,
         write_video=write_video,
         extra_meta=extra_meta,
     )
 
 
-def print_summary(mode: str, summary: VideoSummary, report: dict[str, Any], wall_s: float) -> None:
-    print(f"\n=== [{mode.upper()}] Video Fidelity Summary ({summary.frame_count} frames, {wall_s:.2f}s wall) ===")
+def print_summary(
+    mode: str,
+    summary: VideoSummary,
+    report: dict[str, Any],
+    wall_s: float,
+) -> None:
+    meta = report["meta"]
+    sync = meta["sync"]
+    print(
+        f"\n=== [{mode.upper()}] Video Fidelity Summary "
+        f"({summary.frame_count} frames @ {meta['actual_fps']}fps, {wall_s:.2f}s wall) ==="
+    )
     print(
         f"  Spatial  : mean SSIM={summary.mean_ssim:.4f}  p05 SSIM={summary.p05_ssim:.4f}  "
         f"min SSIM={summary.min_ssim:.4f}  max MAE={summary.max_mae:.2f}  max >32px={summary.max_diff32_pct:.2f}%"
@@ -203,6 +244,13 @@ def print_summary(mode: str, summary: VideoSummary, report: dict[str, Any], wall
         f"max tile churn={summary.max_tile_temporal_pct:.2f}%  "
         f"max stale-scroll ghost={summary.max_stale_ghost_pct:.2f}%  "
         f"stutter frames={summary.stutter_frames}"
+    )
+    print(
+        f"  Sync     : acked={sync['acked_seq']}/{sync['req_seq']}  "
+        f"failed={sync['failed_syncs']}  final_srv_y={sync['final_srv_y']}  "
+        f"final_expected_y={sync['final_expected_y']}  "
+        f"missed_deadlines={sync['missed_deadlines']} "
+        f"(max_overrun={sync['max_tick_overrun_ms']}ms)"
     )
     print(
         f"  Artifacts: {summary.artifact_frames}/{summary.frame_count} flagged frames  "
@@ -222,13 +270,14 @@ async def run_branch(
     client: Any,
     *,
     mode: str,
+    max_scroll_y: int,
     branch_dir: Path,
     args: argparse.Namespace,
 ) -> tuple[VideoSummary, dict[str, Any]]:
     t0 = time.perf_counter()
     branch_dir.mkdir(parents=True, exist_ok=True)
 
-    await client.release(
+    rel_dispatch = await client.release(
         "dispatch",
         {
             "mode": mode,
@@ -239,18 +288,22 @@ async def run_branch(
             "cursor_y": args.cursor_y,
             "pre_frames": args.pre_frames,
             "post_frames": args.post_frames,
+            "max_scroll_y": max_scroll_y,
         },
     )
+    assert rel_dispatch["released"] == 1, f"{mode}: dispatch release missed client: {rel_dispatch}"
 
-    client_done = await client.wait_signal("client_done", timeout_ms=240_000)
-    assert client_done is not None, f"{mode}: timed out waiting for client_done"
+    client_done = await client.wait_signal("client_done", barrier=True, timeout_ms=240_000)
+    assert client_done is not None, f"{mode}: timed out waiting for client_done barrier"
     client_info = client_done.json()
 
     await client.cat_to_file(str(client_info["tar"]), branch_dir / "client_frames.tar")
 
-    await server.release("render_refs", {"offsets": client_info["offsets"]})
-    refs_done = await server.wait_signal("refs_done", timeout_ms=240_000)
-    assert refs_done is not None, f"{mode}: timed out waiting for refs_done"
+    rel_refs = await server.release("render_refs", {"offsets": client_info["offsets"]})
+    assert rel_refs["released"] == 1, f"{mode}: render_refs release missed server: {rel_refs}"
+
+    refs_done = await server.wait_signal("refs_done", barrier=True, timeout_ms=240_000)
+    assert refs_done is not None, f"{mode}: timed out waiting for refs_done barrier"
     server_info = refs_done.json()
 
     await server.cat_to_file(str(server_info["tar"]), branch_dir / "server_frames.tar")
@@ -263,9 +316,44 @@ async def run_branch(
         jitter_us=args.jitter_us,
         panel_scale=args.panel_scale,
         write_video=not args.no_video,
+        sync_info=client_info["sync"],
+        server_info=server_info,
     )
     print_summary(mode, summary, report, time.perf_counter() - t0)
     return summary, report
+
+
+def verify_gates(results: dict[str, tuple[VideoSummary, dict[str, Any]]]) -> None:
+    for mode, (_, report) in results.items():
+        sync = report["meta"]["sync"]
+        srv_sync = report["meta"]["server_sync"]
+        assert sync["failed_syncs"] == 0, f"{mode}: scroll sync failures observed: {sync}"
+        assert sync["req_seq"] > 0, f"{mode}: client sent zero /api/scroll requests: {sync}"
+        assert sync["acked_seq"] == sync["req_seq"], (
+            f"{mode}: not all scroll requests were acknowledged: {sync}"
+        )
+        assert abs(sync["final_srv_y"] - sync["final_expected_y"]) <= 1, (
+            f"{mode}: server scroll did not converge to expected offset: {sync}"
+        )
+        assert srv_sync["server_seq"] >= sync["acked_seq"], (
+            f"{mode}: server sequence behind client ack: {srv_sync} vs {sync}"
+        )
+        assert sync["missed_deadlines"] == 0, (
+            f"{mode}: capture overran wheel schedule ({sync['missed_deadlines']} missed ticks, "
+            f"max overrun {sync['max_tick_overrun_ms']}ms); lower --fps or widen tick budget"
+        )
+
+    if "buggy" in results:
+        b = results["buggy"][0]
+        assert b.artifact_frames > 0, f"buggy mode should flag scroll jank artifacts: {b}"
+        assert b.max_tile_diff32_pct >= 20.0, f"buggy mode should show localized tile error: {b}"
+        assert b.max_stale_ghost_pct >= 0.5, f"buggy mode should show stale-scroll ghosting: {b}"
+    if "fixed" in results:
+        f = results["fixed"][0]
+        assert f.min_ssim >= 0.985, f"fixed mode min SSIM regressed: {f}"
+        assert f.max_tile_diff32_pct < 5.0, f"fixed mode tile diff regressed: {f}"
+        assert f.stutter_frames == 0, f"fixed mode had stutter frames: {f}"
+        assert f.artifact_frames == 0, f"fixed mode flagged artifact frames: {f}"
 
 
 def parse_args() -> argparse.Namespace:
@@ -286,18 +374,18 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--width", type=int, default=960)
     p.add_argument("--height", type=int, default=720)
-    p.add_argument("--frames", type=int, default=45)
-    p.add_argument("--fps", type=int, default=30)
-    p.add_argument("--delta-y", type=float, default=32.0)
+    p.add_argument("--frames", type=int, default=36)
+    p.add_argument("--fps", type=int, default=10)
+    p.add_argument("--delta-y", type=float, default=36.0)
     p.add_argument("--cursor-x", type=float, default=560.0)
     p.add_argument("--cursor-y", type=float, default=420.0)
     p.add_argument("--pre-frames", type=int, default=3)
-    p.add_argument("--post-frames", type=int, default=10)
+    p.add_argument("--post-frames", type=int, default=8)
     p.add_argument(
         "--latency-ms",
         type=int,
-        default=45,
-        help="One-way virtual Ethernet latency in ms (RTT = 2x, default: 45).",
+        default=120,
+        help="One-way virtual Ethernet latency in ms (RTT = 2x, default: 120).",
     )
     p.add_argument("--jitter-us", type=int, default=500)
     p.add_argument(
@@ -321,9 +409,24 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--skip-assertions",
         action="store_true",
-        help="Do not fail if buggy/fixed fidelity gate checks fail.",
+        help="Do not fail if buggy/fixed fidelity, sync, or cadence gate checks fail.",
     )
-    return p.parse_args()
+    args = p.parse_args()
+    if args.frames < 2:
+        p.error("--frames must be at least 2")
+    if args.fps < 1:
+        p.error("--fps must be at least 1")
+    if args.width < 64 or args.height < 120:
+        p.error("--width must be >= 64 and --height must be >= 120")
+    if args.pre_frames < 0 or args.post_frames < 0:
+        p.error("--pre-frames and --post-frames must be non-negative")
+    if args.pre_frames + args.post_frames >= args.frames:
+        p.error("--pre-frames + --post-frames must be less than --frames")
+    if args.panel_scale < 1:
+        p.error("--panel-scale must be at least 1")
+    if args.delta_y == 0.0:
+        p.error("--delta-y must be non-zero")
+    return args
 
 
 async def main() -> None:
@@ -378,7 +481,7 @@ async def main() -> None:
         latency_ms=args.latency_ms,
         jitter_us=args.jitter_us,
         mem_mib=1024,
-        stop_when="driver",
+        stop_when="all",
         max_virtual_ms=300_000,
         slice_us=250,
     ) as c:
@@ -415,7 +518,9 @@ async def main() -> None:
 
         await c.start()
         try:
-            await server.wait_signal("server_ready", timeout_ms=180_000)
+            srv_ready = await server.wait_signal("server_ready", timeout_ms=180_000)
+            assert srv_ready is not None, "timed out waiting for server_ready"
+            max_scroll_y = int(srv_ready.json()["max_scroll_y"])
             await server.wait_signal("render_refs", barrier=True, timeout_ms=60_000)
             await client.wait_signal("dispatch", barrier=True, timeout_ms=180_000)
             t_boot = time.perf_counter()
@@ -425,18 +530,19 @@ async def main() -> None:
                 t_snap0 = time.perf_counter()
                 snap = await c.snapshot("ready")
                 print(
-                    f"[setup] booted server + client Chromium in {t_boot - t0:.2f}s; "
-                    f"snapshot={time.perf_counter() - t_snap0:.2f}s",
+                    f"[setup] booted server + client Chromium in {t_boot - t0:.2f}s "
+                    f"(max_scroll_y={max_scroll_y}px); snapshot={time.perf_counter() - t_snap0:.2f}s",
                     flush=True,
                 )
             else:
                 print(
-                    f"[setup] booted server + client Chromium in {t_boot - t0:.2f}s",
+                    f"[setup] booted server + client Chromium in {t_boot - t0:.2f}s "
+                    f"(max_scroll_y={max_scroll_y}px)",
                     flush=True,
                 )
 
             modes = ["buggy", "fixed"] if args.mode == "both" else [args.mode]
-            results: dict[str, VideoSummary] = {}
+            results: dict[str, tuple[VideoSummary, dict[str, Any]]] = {}
 
             for idx, mode in enumerate(modes):
                 if idx > 0 and snap is not None:
@@ -446,54 +552,52 @@ async def main() -> None:
                         f"\n[restore] rolled back both VMs to 'ready' in {(time.perf_counter() - t_r0) * 1000:.1f}ms",
                         flush=True,
                     )
-                summary, _ = await run_branch(
+                results[mode] = await run_branch(
                     server,
                     client,
                     mode=mode,
+                    max_scroll_y=max_scroll_y,
                     branch_dir=out_dir / mode,
                     args=args,
                 )
-                results[mode] = summary
 
-            await server.release("done")
-            await client.release("done")
-            exit_res = await client.wait_exit(timeout_ms=30_000)
-            assert exit_res["exit_code"] == 0, f"client exited with {exit_res}"
+            # Both nodes are already parked on their completion barriers.
+            rel_srv = await server.release("refs_done")
+            rel_cli = await client.release("client_done")
+            assert rel_srv["released"] == 1, f"expected server parked at refs_done: {rel_srv}"
+            assert rel_cli["released"] == 1, f"expected client parked at client_done: {rel_cli}"
+
+            client_exit = await client.wait_exit(timeout_ms=30_000)
+            server_exit = await server.wait_exit(timeout_ms=30_000)
+            assert client_exit["exit_code"] == 0, f"client exited with {client_exit}"
+            assert server_exit["exit_code"] == 0, f"server exited with {server_exit}"
+
+            # Validate all fidelity, sync, and cadence gates BEFORE recording verdict="passed".
+            if not args.skip_assertions:
+                verify_gates(results)
 
             run = await c.finish(verdict="passed")
+            cluster_ms = max(client_exit["cluster_ns"], server_exit["cluster_ns"]) / 1e6
             print(
                 f"\nRecorded deterministic Rewind VM cluster {run['id']} ({run['verdict']}) "
-                f"at {exit_res['cluster_ns'] / 1e6:.1f}ms VT ({time.perf_counter() - t0:.2f}s wall)",
+                f"at {cluster_ms:.1f}ms VT ({time.perf_counter() - t0:.2f}s wall)",
                 flush=True,
             )
             print(f"  Replay: rewind cluster replay {run['id']}")
             print(f"  Inspect: rewind open {run['id']}", flush=True)
 
-            if not args.skip_assertions:
-                if "buggy" in results:
-                    b = results["buggy"]
-                    assert b.artifact_frames > 0, f"buggy mode should flag scroll jank artifacts: {b}"
-                    assert b.max_tile_diff32_pct >= 20.0, f"buggy mode should show localized tile error: {b}"
-                    assert b.max_stale_ghost_pct >= 0.5, f"buggy mode should show stale-scroll ghosting: {b}"
-                if "fixed" in results:
-                    f = results["fixed"]
-                    assert f.min_ssim >= 0.985, f"fixed mode min SSIM regressed: {f}"
-                    assert f.max_tile_diff32_pct < 5.0, f"fixed mode tile diff regressed: {f}"
-                    assert f.stutter_frames == 0, f"fixed mode had stutter frames: {f}"
-                    assert f.artifact_frames == 0, f"fixed mode flagged artifact frames: {f}"
-                if "buggy" in results and "fixed" in results:
-                    print(
-                        f"\n[PASS] Scroll jank caught in buggy mode "
-                        f"(min SSIM {results['buggy'].min_ssim:.4f}, "
-                        f"tile >32px {results['buggy'].max_tile_diff32_pct:.1f}%, "
-                        f"ghost {results['buggy'].max_stale_ghost_pct:.2f}%, "
-                        f"artifacts {results['buggy'].artifact_frames}/{results['buggy'].frame_count}) "
-                        f"and eliminated in fixed mode "
-                        f"(min SSIM {results['fixed'].min_ssim:.4f}, "
-                        f"tile >32px {results['fixed'].max_tile_diff32_pct:.1f}%, "
-                        f"artifacts {results['fixed'].artifact_frames}/{results['fixed'].frame_count}).",
-                        flush=True,
-                    )
+            if not args.skip_assertions and "buggy" in results and "fixed" in results:
+                b = results["buggy"][0]
+                f = results["fixed"][0]
+                print(
+                    f"\n[PASS] Scroll jank caught in buggy mode "
+                    f"(min SSIM {b.min_ssim:.4f}, tile >32px {b.max_tile_diff32_pct:.1f}%, "
+                    f"ghost {b.max_stale_ghost_pct:.2f}%, artifacts {b.artifact_frames}/{b.frame_count}) "
+                    f"and eliminated in fixed mode "
+                    f"(min SSIM {f.min_ssim:.4f}, tile >32px {f.max_tile_diff32_pct:.1f}%, "
+                    f"artifacts {f.artifact_frames}/{f.frame_count}).",
+                    flush=True,
+                )
         except Exception:
             if c._started:
                 for name, handle in [("server", server), ("client", client)]:

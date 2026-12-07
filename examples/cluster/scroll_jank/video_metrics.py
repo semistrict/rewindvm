@@ -63,6 +63,8 @@ class TemporalMetrics:
 class FrameAnalysis:
     index: int
     t_ms: float
+    expected_x: float
+    expected_y: float
     pred_x: float
     pred_y: float
     srv_x: float
@@ -102,10 +104,15 @@ def load_rgb(path: Path) -> np.ndarray:
         return np.asarray(img.convert("RGB"), dtype=np.uint8)
 
 
-def _crop_common(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    h = min(a.shape[0], b.shape[0])
-    w = min(a.shape[1], b.shape[1])
-    return a[:h, :w, :3], b[:h, :w, :3]
+def _require_same_shape(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    if a.ndim != 3 or b.ndim != 3 or a.shape[2] < 3 or b.shape[2] < 3:
+        raise ValueError(f"expected HxWx3 RGB images, got {a.shape} and {b.shape}")
+    if a.shape[:2] != b.shape[:2]:
+        raise ValueError(
+            f"image dimension mismatch: reference {a.shape[1]}x{a.shape[0]} "
+            f"!= candidate {b.shape[1]}x{b.shape[0]}"
+        )
+    return a[:, :, :3], b[:, :, :3]
 
 
 def _luma(rgb: np.ndarray) -> np.ndarray:
@@ -117,7 +124,7 @@ def _luma(rgb: np.ndarray) -> np.ndarray:
 
 def compare_spatial(ref: np.ndarray, cand: np.ndarray) -> SpatialMetrics:
     """Computes full-frame 8x8 block luminance SSIM, MAE, PSNR, and diff%."""
-    r, c = _crop_common(ref, cand)
+    r, c = _require_same_shape(ref, cand)
     diff = np.abs(r.astype(np.int16) - c.astype(np.int16))
     mae = float(diff.mean())
     mse = float((diff.astype(np.float64) ** 2).mean())
@@ -161,7 +168,7 @@ def compare_spatial(ref: np.ndarray, cand: np.ndarray) -> SpatialMetrics:
 
 def analyze_tiles(ref: np.ndarray, cand: np.ndarray, tile_size: int = 32) -> TileErrorSummary:
     """Computes per-tile spatial error metrics and localizes bad tiles."""
-    r, c = _crop_common(ref, cand)
+    r, c = _require_same_shape(ref, cand)
     h, w = r.shape[0], r.shape[1]
     ts = max(8, tile_size)
     diff = np.abs(r.astype(np.int16) - c.astype(np.int16))
@@ -214,7 +221,7 @@ def estimate_vertical_shift(
     prev: np.ndarray, curr: np.ndarray, expected_dy: int
 ) -> Optional[int]:
     """Estimates vertical pixel scroll dy via 1D row-profile L1 cross-correlation."""
-    p, c = _crop_common(prev, curr)
+    p, c = _require_same_shape(prev, curr)
     h, w = p.shape[0], p.shape[1]
     if w < 32 or h < 120:
         return None
@@ -233,8 +240,10 @@ def estimate_vertical_shift(
     radius = max(48, min(220, abs(expected_dy) + 48))
     min_dy = max(-(h // 3), expected_dy - radius)
     max_dy = min(h // 3, expected_dy + radius)
+    if min_dy > max_dy:
+        return None
 
-    best_dy = expected_dy
+    best_dy: Optional[int] = None
     best_err = float("inf")
     ys = np.arange(band_y0, band_y1, dtype=np.int32)
     for dy in range(min_dy, max_dy + 1):
@@ -244,7 +253,7 @@ def estimate_vertical_shift(
         if count < 40:
             continue
         avg = float(np.abs(p_curr[ys[valid]] - p_prev[py[valid]]).mean())
-        if avg < best_err - 1e-6 or (
+        if best_dy is None or avg < best_err - 1e-6 or (
             abs(avg - best_err) <= 1e-6
             and abs(dy - expected_dy) < abs(best_dy - expected_dy)
         ):
@@ -262,10 +271,10 @@ def analyze_temporal(
     expected_dy: int,
 ) -> TemporalMetrics:
     """Computes motion-compensated temporal churn and stutter between consecutive frames."""
-    cr, cc = _crop_common(curr_ref, curr_cand)
-    pr, pc = _crop_common(prev_ref, prev_cand)
-    h = min(cr.shape[0], pr.shape[0])
-    w = min(cr.shape[1], pr.shape[1])
+    cr, cc = _require_same_shape(curr_ref, curr_cand)
+    pr, pc = _require_same_shape(prev_ref, prev_cand)
+    _require_same_shape(pr, cr)
+    h, w = cr.shape[0], cr.shape[1]
 
     x0 = max(0, -expected_dx)
     x1 = min(w, w - expected_dx)
@@ -278,9 +287,13 @@ def analyze_temporal(
 
     if x1 > x0 and y1 > y0:
         ref_curr_win = cr[y0:y1, x0:x1].astype(np.int16)
-        ref_prev_win = pr[y0 + expected_dy : y1 + expected_dy, x0 + expected_dx : x1 + expected_dx].astype(np.int16)
+        ref_prev_win = pr[
+            y0 + expected_dy : y1 + expected_dy, x0 + expected_dx : x1 + expected_dx
+        ].astype(np.int16)
         cand_curr_win = cc[y0:y1, x0:x1].astype(np.int16)
-        cand_prev_win = pc[y0 + expected_dy : y1 + expected_dy, x0 + expected_dx : x1 + expected_dx].astype(np.int16)
+        cand_prev_win = pc[
+            y0 + expected_dy : y1 + expected_dy, x0 + expected_dx : x1 + expected_dx
+        ].astype(np.int16)
 
         ref_d = np.abs(ref_curr_win - ref_prev_win).max(axis=2)
         cand_d = np.abs(cand_curr_win - cand_prev_win).max(axis=2)
@@ -330,26 +343,28 @@ def analyze_temporal(
 
 
 def compute_stale_scroll_ghost_pct(
-    ref_pred: np.ndarray, ref_srv: np.ndarray, cand: np.ndarray
+    ref_expected: np.ndarray, ref_srv: np.ndarray, cand: np.ndarray
 ) -> float:
     """Percentage of spatial-error pixels matching the server's stale scroll reference."""
-    h = min(ref_pred.shape[0], ref_srv.shape[0], cand.shape[0])
-    w = min(ref_pred.shape[1], ref_srv.shape[1], cand.shape[1])
-    if h == 0 or w == 0:
+    rp_u8, ca_u8 = _require_same_shape(ref_expected, cand)
+    rs_u8, _ = _require_same_shape(ref_srv, cand)
+    if rp_u8.shape[0] == 0 or rp_u8.shape[1] == 0:
         return 0.0
-    rp = ref_pred[:h, :w, :3].astype(np.int16)
-    rs = ref_srv[:h, :w, :3].astype(np.int16)
-    ca = cand[:h, :w, :3].astype(np.int16)
-    d_pred = np.abs(rp - ca).max(axis=2)
+    rp = rp_u8.astype(np.int16)
+    rs = rs_u8.astype(np.int16)
+    ca = ca_u8.astype(np.int16)
+    d_expected = np.abs(rp - ca).max(axis=2)
     d_srv = np.abs(rs - ca).max(axis=2)
     d_ref_changed = np.abs(rp - rs).max(axis=2)
-    ghost = (d_pred > 24) & (d_srv <= 14) & (d_ref_changed > 24)
+    ghost = (d_expected > 24) & (d_srv <= 14) & (d_ref_changed > 24)
     return float(ghost.mean() * 100.0)
 
 
 def analyze_frame(
     index: int,
     t_ms: float,
+    expected_x: float,
+    expected_y: float,
     pred_x: float,
     pred_y: float,
     srv_x: float,
@@ -364,15 +379,15 @@ def analyze_frame(
     spatial = compare_spatial(reference, candidate)
     tiles = analyze_tiles(reference, candidate, tile_size=32)
     if prev is not None:
-        prev_ref, prev_cand, prev_x, prev_y = prev
-        dx = int(round(pred_x - prev_x))
-        dy = int(round(pred_y - prev_y))
+        prev_ref, prev_cand, prev_exp_x, prev_exp_y = prev
+        dx = int(round(expected_x - prev_exp_x))
+        dy = int(round(expected_y - prev_exp_y))
         temporal = analyze_temporal(prev_ref, reference, prev_cand, candidate, dx, dy)
     else:
         temporal = TemporalMetrics()
 
     if stale_srv_ref is not None and (
-        abs(pred_x - srv_x) > 1.0 or abs(pred_y - srv_y) > 1.0
+        abs(expected_x - srv_x) > 1.0 or abs(expected_y - srv_y) > 1.0
     ):
         stale_ghost = compute_stale_scroll_ghost_pct(reference, stale_srv_ref, candidate)
     else:
@@ -391,6 +406,8 @@ def analyze_frame(
     return FrameAnalysis(
         index=index,
         t_ms=t_ms,
+        expected_x=expected_x,
+        expected_y=expected_y,
         pred_x=pred_x,
         pred_y=pred_y,
         srv_x=srv_x,
@@ -407,24 +424,7 @@ def analyze_frame(
 
 def summarize_video(frames: Sequence[FrameAnalysis]) -> VideoSummary:
     if not frames:
-        return VideoSummary(
-            frame_count=0,
-            mean_ssim=1.0,
-            min_ssim=1.0,
-            p05_ssim=1.0,
-            mean_mae=0.0,
-            max_mae=0.0,
-            max_diff32_pct=0.0,
-            max_tile_mae=0.0,
-            max_tile_diff32_pct=0.0,
-            max_temporal_pct=0.0,
-            max_tile_temporal_pct=0.0,
-            max_stale_ghost_pct=0.0,
-            artifact_frames=0,
-            stutter_frames=0,
-            worst_frame_index=0,
-            worst_temporal_frame_index=0,
-        )
+        raise ValueError("cannot summarize an empty frame sequence")
 
     ssims = sorted(f.spatial.ssim for f in frames)
     p05_idx = min(len(ssims) - 1, int(math.floor(len(ssims) * 0.05)))
@@ -472,9 +472,10 @@ def frame_analysis_to_dict(f: FrameAnalysis) -> dict[str, Any]:
     return {
         "index": f.index,
         "t_ms": round(f.t_ms, 1),
+        "expected_scroll": [f.expected_x, f.expected_y],
         "pred_scroll": [f.pred_x, f.pred_y],
         "srv_scroll": [f.srv_x, f.srv_y],
-        "scroll_lag_px": round(math.hypot(f.pred_y - f.srv_y, f.pred_x - f.srv_x), 1),
+        "scroll_lag_px": round(math.hypot(f.expected_y - f.srv_y, f.expected_x - f.srv_x), 1),
         "frame_seq": f.frame_seq,
         "layer_count": f.layer_count,
         "ssim": round(f.spatial.ssim, 4),
@@ -530,7 +531,7 @@ def render_triptych_frame(
 ) -> np.ndarray:
     """Renders `[Server Ref | Client | Amplified Diff + BBox]` with a HUD bar."""
     scale = max(1, panel_scale)
-    r, c = _crop_common(ref, cand)
+    r, c = _require_same_shape(ref, cand)
     r_sub = r[::scale, ::scale]
     c_sub = c[::scale, ::scale]
     ph, pw = r_sub.shape[0], r_sub.shape[1]
@@ -546,17 +547,20 @@ def render_triptych_frame(
     canvas[:hud_h, :, 1] = hud_bg[1]
     canvas[:hud_h, :, 2] = hud_bg[2]
 
-    # Panel 1: Server reference; Panel 2: Client candidate.
     canvas[hud_h : hud_h + ph, 0:pw] = r_sub
     p2_x = pw + divider
     canvas[hud_h : hud_h + ph, p2_x : p2_x + pw] = c_sub
 
-    # Panel 3: Amplified error heatmap over dimmed reference grayscale.
     p3_x = pw * 2 + divider * 2
     diff = np.abs(r_sub.astype(np.int16) - c_sub.astype(np.int16)).max(axis=2)
-    gray = ((r_sub[:, :, 0].astype(np.uint16) * 30
-             + r_sub[:, :, 1].astype(np.uint16) * 59
-             + r_sub[:, :, 2].astype(np.uint16) * 11) // 300).astype(np.uint8)
+    gray = (
+        (
+            r_sub[:, :, 0].astype(np.uint16) * 30
+            + r_sub[:, :, 1].astype(np.uint16) * 59
+            + r_sub[:, :, 2].astype(np.uint16) * 11
+        )
+        // 300
+    ).astype(np.uint8)
     heat = np.stack([gray, gray, gray], axis=2)
 
     mid = (diff > 4) & (diff <= 24)
@@ -575,19 +579,18 @@ def render_triptych_frame(
 
     canvas[hud_h : hud_h + ph, p3_x : p3_x + pw] = heat
 
-    # Cyan vertical dividers.
     canvas[hud_h : hud_h + ph, pw : pw + divider] = (56, 189, 248)
     canvas[hud_h : hud_h + ph, pw * 2 + divider : p3_x] = (56, 189, 248)
 
     img = Image.fromarray(canvas, mode="RGB")
     draw = ImageDraw.Draw(img)
     font = ImageFont.load_default()
-    lag_y = int(round(analysis.pred_y - analysis.srv_y))
+    lag_y = int(round(analysis.expected_y - analysis.srv_y))
     tag = "  [ARTIFACT]" if analysis.is_artifact else ""
     hud_text = (
         f"F{analysis.index:04d}  T={analysis.t_ms:5.0f}ms  "
-        f"PY={analysis.pred_y:<4.0f} SY={analysis.srv_y:<4.0f} LAG={lag_y:+4d}  "
-        f"SSIM={analysis.spatial.ssim:.4f}  D32={analysis.spatial.diff32_pct:4.1f}%  "
+        f"EY={analysis.expected_y:<4.0f} PY={analysis.pred_y:<4.0f} SY={analysis.srv_y:<4.0f} "
+        f"LAG={lag_y:+4d}  SSIM={analysis.spatial.ssim:.4f}  "
         f"TILE={analysis.tiles.max_tile_diff32_pct:4.1f}%  "
         f"TEMP={analysis.temporal.excess_temporal_pct:4.1f}%  "
         f"GHOST={analysis.stale_scroll_ghost_pct:4.1f}%{tag}"
@@ -607,7 +610,7 @@ def render_triptych_frame(
 
 def write_contact_sheet(path: Path, frames: Sequence[np.ndarray]) -> None:
     if not frames:
-        return
+        raise ValueError("cannot write contact sheet from an empty frame list")
     w = frames[0].shape[1]
     gap = 4
     total_h = sum(f.shape[0] for f in frames) + gap * max(0, len(frames) - 1)
@@ -620,11 +623,12 @@ def write_contact_sheet(path: Path, frames: Sequence[np.ndarray]) -> None:
     Image.fromarray(sheet, mode="RGB").save(path, format="PNG")
 
 
-def encode_mp4(path: Path, frames: Sequence[np.ndarray], fps: int) -> bool:
+def encode_mp4(path: Path, frames: Sequence[np.ndarray], fps: float) -> bool:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg or not frames:
         return False
     h, w = frames[0].shape[0], frames[0].shape[1]
+    fps_val = max(1.0, float(fps))
     cmd = [
         ffmpeg,
         "-y",
@@ -637,7 +641,7 @@ def encode_mp4(path: Path, frames: Sequence[np.ndarray], fps: int) -> bool:
         "-s",
         f"{w}x{h}",
         "-r",
-        str(max(1, fps)),
+        f"{fps_val:.3f}",
         "-i",
         "-",
         "-c:v",
@@ -669,11 +673,15 @@ def emit_comparison_outputs(
     cand_frames: Sequence[np.ndarray],
     analyses: Sequence[FrameAnalysis],
     *,
-    fps: int = 30,
+    fps: float = 10.0,
     panel_scale: int = 2,
     write_video: bool = True,
     extra_meta: Optional[dict[str, Any]] = None,
 ) -> tuple[VideoSummary, dict[str, Any]]:
+    if not analyses or len(ref_frames) != len(analyses) or len(cand_frames) != len(analyses):
+        raise ValueError(
+            f"invalid frame counts: ref={len(ref_frames)} cand={len(cand_frames)} analyses={len(analyses)}"
+        )
     out_dir.mkdir(parents=True, exist_ok=True)
     summary = summarize_video(analyses)
 
@@ -697,7 +705,7 @@ def emit_comparison_outputs(
             selected.append(idx)
             if len(selected) >= 5:
                 break
-    if not selected and analyses:
+    if not selected:
         selected.append(0)
 
     worst_png = out_dir / "worst_frames.png"
@@ -705,12 +713,12 @@ def emit_comparison_outputs(
 
     mp4_path: Optional[str] = None
     slowmo_path: Optional[str] = None
-    if write_video and triptychs:
+    if write_video:
         p_rt = out_dir / "comparison.mp4"
         if encode_mp4(p_rt, triptychs, fps=fps):
             mp4_path = str(p_rt)
         p_slow = out_dir / "comparison_slowmo.mp4"
-        if encode_mp4(p_slow, triptychs, fps=max(6, fps // 5)):
+        if encode_mp4(p_slow, triptychs, fps=max(3.0, fps / 4.0)):
             slowmo_path = str(p_slow)
 
     report = {

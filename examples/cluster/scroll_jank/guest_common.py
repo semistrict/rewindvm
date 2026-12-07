@@ -2,17 +2,58 @@
 
 from __future__ import annotations
 
+import asyncio
 import glob
-import json
 import os
 import shutil
 import site
 import subprocess
+import sys
 import tarfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+_BUILD_DIR = Path(__file__).resolve().parent
+
+
+def _ensure_rewind_guest_sdk() -> Any:
+    """Unpacks staged `/build/rewind__*.py` SDK modules and imports `rewind.guest`."""
+    pkg_dir = _BUILD_DIR / "rewind"
+    if not pkg_dir.exists():
+        pkg_dir.mkdir(exist_ok=True)
+        for src in sorted(_BUILD_DIR.glob("rewind__*.py")):
+            (pkg_dir / src.name.removeprefix("rewind__")).write_bytes(src.read_bytes())
+    if str(_BUILD_DIR) not in sys.path:
+        sys.path.insert(0, str(_BUILD_DIR))
+    from rewind import guest  # type: ignore[import-not-found]
+
+    return guest
+
+
+def _run_coro_sync(coro: Any) -> Any:
+    """Runs an async SDK coroutine safely even inside Playwright's greenlet loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    outcome: dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            outcome["value"] = asyncio.run(coro)
+        except BaseException as exc:
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    thread.join()
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("value")
 
 
 def bootstrap_playwright_env() -> None:
@@ -40,27 +81,14 @@ def bootstrap_playwright_env() -> None:
                 break
 
 
-
-def rewind_signal(name: str, payload: Any = "") -> None:
-    if isinstance(payload, (dict, list)):
-        data = json.dumps(payload).encode("utf-8")
-        content_type = "application/json"
-    else:
-        data = str(payload).encode("utf-8")
-        content_type = "text/plain"
-    req = urllib.request.Request(
-        f"http://rewind/signal/{name}",
-        data=data,
-        method="POST",
-        headers={"Content-Type": content_type},
-    )
-    with urllib.request.urlopen(req, timeout=30.0):
-        pass
+def rewind_signal(name: str, payload: Any = None, *, timeout: float = 30.0) -> Any:
+    guest = _ensure_rewind_guest_sdk()
+    return _run_coro_sync(guest.signal(name, payload, timeout=timeout))
 
 
-def rewind_barrier(name: str) -> str:
-    with urllib.request.urlopen(f"http://rewind/barrier/{name}", timeout=300.0) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+def rewind_barrier(name: str, payload: Any = None, *, timeout: float | None = 300.0) -> Any:
+    guest = _ensure_rewind_guest_sdk()
+    return _run_coro_sync(guest.barrier(name, payload, timeout=timeout))
 
 
 def wait_for_http(url: str, timeout_s: float = 120.0) -> None:

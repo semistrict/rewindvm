@@ -18,7 +18,6 @@ def make_scrolling_page(scroll_y: int, *, width: int = 320, height: int = 240) -
     """Synthetic page with a sticky top bar, alternating bands, and a wide table block."""
     img = np.full((height, width, 3), 255, dtype=np.uint8)
 
-    # Repeating horizontal headings/text bands in document space.
     for y in range(height):
         doc_y = y + scroll_y
         band = (doc_y // 24) % 4
@@ -27,7 +26,6 @@ def make_scrolling_page(scroll_y: int, *, width: int = 320, height: int = 240) -
         elif band == 2:
             img[y, 40:200] = (45, 55, 72)
 
-    # High-contrast table block at doc_y in [140, 220).
     ty0 = max(0, 140 - scroll_y)
     ty1 = min(height, 220 - scroll_y)
     if ty1 > ty0:
@@ -35,7 +33,6 @@ def make_scrolling_page(scroll_y: int, *, width: int = 320, height: int = 240) -
         for row in range(ty0, ty1, 16):
             img[row : min(row + 4, ty1), 60:260] = (240, 246, 252)
 
-    # Sticky header bar pinned to y in [0, 28).
     img[0:28, :] = (240, 242, 245)
     img[27:28, :] = (180, 190, 200)
     return img
@@ -46,7 +43,6 @@ def make_lagging_table_frame(
 ) -> np.ndarray:
     """Renders document at pred_y while leaving the table stuck at stale srv_y."""
     img = make_scrolling_page(pred_y, width=width, height=height)
-    # Erase table at pred_y (repaint neutral background) and draw it at srv_y.
     ty0_pred = max(28, 140 - pred_y)
     ty1_pred = min(height, 220 - pred_y)
     if ty1_pred > ty0_pred:
@@ -67,7 +63,9 @@ class VideoMetricsTests(unittest.TestCase):
         curr_ref = make_scrolling_page(72)
         a = vm.analyze_frame(
             index=1,
-            t_ms=33.3,
+            t_ms=100.0,
+            expected_x=0.0,
+            expected_y=72.0,
             pred_x=0.0,
             pred_y=72.0,
             srv_x=0.0,
@@ -95,7 +93,9 @@ class VideoMetricsTests(unittest.TestCase):
 
         a = vm.analyze_frame(
             index=2,
-            t_ms=66.7,
+            t_ms=200.0,
+            expected_x=0.0,
+            expected_y=68.0,
             pred_x=0.0,
             pred_y=68.0,
             srv_x=0.0,
@@ -113,26 +113,65 @@ class VideoMetricsTests(unittest.TestCase):
         self.assertGreater(a.temporal.excess_temporal_pct, 5.0)
         self.assertGreater(a.stale_scroll_ghost_pct, 5.0)
 
-    def test_stutter_detected_when_candidate_stalls(self) -> None:
-        ref_prev = make_scrolling_page(10)
-        ref_curr = make_scrolling_page(42)
-        cand_prev = make_scrolling_page(10)
-        cand_curr = make_scrolling_page(10)  # completely stalled!
+    def test_stalled_client_ignoring_wheels_is_caught_by_independent_expected_y(self) -> None:
+        ref0 = make_scrolling_page(0)
+        ref1 = make_scrolling_page(36)
+        # Client ignored the wheel completely: stays at scroll_y = 0 and reports pred_y = 0.
+        a = vm.analyze_frame(
+            index=1,
+            t_ms=100.0,
+            expected_x=0.0,
+            expected_y=36.0,
+            pred_x=0.0,
+            pred_y=0.0,
+            srv_x=0.0,
+            srv_y=0.0,
+            frame_seq=1,
+            layer_count=4,
+            reference=ref1,
+            candidate=ref0.copy(),
+            prev=(ref0, ref0.copy(), 0.0, 0.0),
+            stale_srv_ref=ref0,
+        )
+        self.assertTrue(a.is_artifact)
+        self.assertTrue(a.temporal.stutter)
+        self.assertEqual(a.temporal.measured_ref_dy, 36)
+        self.assertEqual(a.temporal.measured_cand_dy, 0)
 
-        t = vm.analyze_temporal(ref_prev, ref_curr, cand_prev, cand_curr, 0, 32)
-        self.assertEqual(t.measured_ref_dy, 32)
-        self.assertEqual(t.measured_cand_dy, 0)
-        self.assertTrue(t.stutter)
+    def test_unequal_dimensions_fail_loudly(self) -> None:
+        ref = make_scrolling_page(0, width=320, height=240)
+        truncated = ref[:200, :, :].copy()
+        with self.assertRaises(ValueError):
+            vm.compare_spatial(ref, truncated)
+        with self.assertRaises(ValueError):
+            vm.analyze_tiles(ref, truncated)
+        with self.assertRaises(ValueError):
+            vm.compute_stale_scroll_ghost_pct(ref, ref, truncated)
+
+    def test_empty_displacement_search_returns_none(self) -> None:
+        prev = make_scrolling_page(0, width=320, height=240)
+        curr = make_scrolling_page(0, width=320, height=240)
+        # For h=240, h//3=80 while radius=220; expected_dy=500 yields min_dy=280 > max_dy=80.
+        self.assertIsNone(vm.estimate_vertical_shift(prev, curr, expected_dy=500))
+
+    def test_empty_capture_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            vm.summarize_video([])
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError):
+                vm.emit_comparison_outputs(Path(td), [], [], [])
 
     def test_emit_outputs_writes_contact_sheet_and_report(self) -> None:
         ref0 = make_scrolling_page(0)
         ref1 = make_scrolling_page(48)
         cand1 = make_lagging_table_frame(pred_y=48, srv_y=0)
 
-        a0 = vm.analyze_frame(0, 0.0, 0.0, 0.0, 0.0, 0.0, 1, 4, ref0, ref0)
+        a0 = vm.analyze_frame(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1, 4, ref0, ref0)
         a1 = vm.analyze_frame(
             1,
-            33.3,
+            100.0,
+            0.0,
+            48.0,
             0.0,
             48.0,
             0.0,
@@ -151,7 +190,7 @@ class VideoMetricsTests(unittest.TestCase):
                 [ref0, ref1],
                 [ref0, cand1],
                 [a0, a1],
-                fps=30,
+                fps=10.0,
                 panel_scale=1,
                 write_video=False,
                 extra_meta={"mode": "buggy"},

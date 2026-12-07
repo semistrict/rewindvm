@@ -3,14 +3,17 @@
 
 Runs inside the `server` VM (10.0.0.1):
   1. Starts an HTTP server hosting `/reference`, `/client`, `/styles.css`,
-     `/client_viewer.js`, `/api/health`, and `POST /api/scroll`.
+     `/reference_helper.js`, `/client_viewer.js`, `/api/health`, and
+     `POST /api/scroll`.
   2. Launches a stock Chromium instance via Playwright on `/reference` to act as
      the authoritative server-side rasterizer.
-  3. Signals `server_ready` and parks at `render_refs` so the host can snapshot
-     the warm 2-VM cluster once and replay both `buggy` and `fixed` branches.
-  4. When released with the list of unique `(x, y)` scroll offsets visited by
-     the client, scrolls `/reference` to each offset, captures lossless PNGs,
-     packs `/tmp/server_frames.tar`, and signals `refs_done`.
+  3. Signals `server_ready` (with the reference page's `max_scroll_y`) and parks
+     at `render_refs` so the host can snapshot the warm 2-VM cluster once and
+     replay both `buggy` and `fixed` branches.
+  4. When released with the list of unique `(x, y)` scroll offsets, scrolls
+     `/reference` to each offset, captures lossless PNGs, packs
+     `/tmp/server_frames.tar`, and parks at `refs_done` carrying the archive
+     metadata until the host extracts it and releases shutdown.
 """
 
 from __future__ import annotations
@@ -42,6 +45,7 @@ STATIC_FILES: dict[str, tuple[str, str]] = {
     "/reference": ("/build/markdown_page.html", "text/html; charset=utf-8"),
     "/client": ("/build/client_viewer.html", "text/html; charset=utf-8"),
     "/styles.css": ("/build/styles.css", "text/css; charset=utf-8"),
+    "/reference_helper.js": ("/build/reference_helper.js", "application/javascript; charset=utf-8"),
     "/client_viewer.js": ("/build/client_viewer.js", "application/javascript; charset=utf-8"),
 }
 
@@ -122,39 +126,50 @@ def main() -> None:
         )
         page = context.new_page()
         page.goto(f"http://127.0.0.1:{port}/reference", wait_until="networkidle", timeout=30_000)
-        page.evaluate(
-            "() => document.fonts.ready.then(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))"
+        page.evaluate("() => window.__scrollRef.waitReady()")
+        max_scroll_y = int(page.evaluate("() => window.__scrollRef.maxScrollY()"))
+        print(f"SERVER_CHROMIUM_READY:max_scroll_y={max_scroll_y}", flush=True)
+        rewind_signal(
+            "server_ready",
+            {
+                "port": port,
+                "width": width,
+                "height": height,
+                "max_scroll_y": max_scroll_y,
+            },
         )
-        print("SERVER_CHROMIUM_READY", flush=True)
-        rewind_signal("server_ready", {"port": port, "width": width, "height": height})
 
-        req_raw = rewind_barrier("render_refs")
-        req = json.loads(req_raw) if req_raw.strip() else {"offsets": []}
-        offsets = req.get("offsets", [])
+        req = rewind_barrier("render_refs")
+        if isinstance(req, str):
+            req = json.loads(req) if req.strip() else {}
+        offsets = (req or {}).get("offsets", [])
 
         out_dir = Path("/tmp/server_out")
         if out_dir.exists():
             shutil.rmtree(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        scroll_fn = (
-            "([ox, oy]) => new Promise(resolve => {"
-            "  window.scrollTo({ left: ox, top: oy, behavior: 'instant' });"
-            "  requestAnimationFrame(() => requestAnimationFrame(() => resolve([window.scrollX, window.scrollY])));"
-            "})"
-        )
         for ox, oy in offsets:
             ox_i = int(round(ox))
             oy_i = int(round(oy))
-            page.evaluate(scroll_fn, [ox_i, oy_i])
+            page.evaluate("([x, y]) => window.__scrollRef.scrollToOffset(x, y)", [ox_i, oy_i])
             page.screenshot(path=str(out_dir / f"ref_{ox_i}_{oy_i}.png"), type="png")
 
         tar_path = Path("/tmp/server_frames.tar")
         pack_dir_to_tar(out_dir, tar_path)
         print(f"SERVER_REFS_CAPTURED:{len(offsets)}", flush=True)
-        rewind_signal("refs_done", {"count": len(offsets), "tar": str(tar_path)})
-
-        rewind_barrier("done")
+        with SCROLL_LOCK:
+            last_seq = SCROLL_STATE["seq"]
+            last_scroll_y = SCROLL_STATE["scrollY"]
+        rewind_barrier(
+            "refs_done",
+            {
+                "count": len(offsets),
+                "tar": str(tar_path),
+                "server_seq": last_seq,
+                "server_scroll_y": last_scroll_y,
+            },
+        )
         browser.close()
 
     httpd.shutdown()

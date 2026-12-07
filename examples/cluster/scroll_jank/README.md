@@ -14,9 +14,9 @@ video pixel-comparison and motion-compensated temporal analysis.
 - `client` (`10.0.0.2`): runs a normal Chromium instance via Playwright (headed
   on Wayland `seatd` + `labwc` when display is enabled, or headless with
   `--no-display`), opens `http://10.0.0.1:8000/client` across Rewind VM's
-  deterministic virtual L2 switch (`--latency-ms 45`, 90 ms RTT), drives real
-  wheel scrolling, and records lossless client frames plus `(pred_y, srv_y)`
-  telemetry.
+  deterministic virtual L2 switch (`--latency-ms 120`, 240 ms RTT), drives real
+  wheel scrolling on a fixed virtual tick cadence, freezes composed state across
+  each lossless capture, and records `(expected_y, pred_y, srv_y)` telemetry.
 
 ## Workflow
 
@@ -53,8 +53,8 @@ REWIND_PLAYWRIGHT_EROFS=/path/to/playwright.erofs \
 Useful flags:
 
 - `--mode buggy|fixed|both` (default: `both`)
-- `--latency-ms 45` (one-way switch latency; RTT is `2x`)
-- `--frames 45 --fps 30 --delta-y 32`
+- `--latency-ms 120` (one-way switch latency; RTT is `2x`)
+- `--frames 36 --fps 10 --delta-y 36`
 - `--no-display` (run client Chromium headless instead of Wayland `/dev/fb0`)
 - `--no-video` (skip `comparison.mp4` / `comparison_slowmo.mp4` encoding)
 

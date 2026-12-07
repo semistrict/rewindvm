@@ -45,8 +45,12 @@
   let frameSeq = 0;
   let reqSeq = 0;
   let ackedSeq = 0;
+  let failedSyncs = 0;
+  let lastSyncError = null;
   let inFlight = false;
   let dirtySync = false;
+  let capturePaused = false;
+  let pendingAck = null;
 
   function applyCompositor() {
     const maxY = maxScrollY();
@@ -97,7 +101,6 @@
           el.style.position = "relative";
           el.style.zIndex = "5";
           el.style.transform = `translate3d(0, ${lagY}px, 0)`;
-          // Stale viewport clip: anything below (srvY + vh) was off-screen on the server.
           const staleOverflowBottom = Math.max(0, Math.round(rect0.bottom - (srvY + vh)));
           if (staleOverflowBottom > 0 && staleOverflowBottom < rect0.height) {
             el.style.clipPath = `inset(0px 0px ${staleOverflowBottom}px 0px)`;
@@ -116,6 +119,19 @@
     frameSeq += 1;
   }
 
+  function applyServerAck(data) {
+    if (data.seq >= ackedSeq) {
+      ackedSeq = data.seq;
+      srvY = clamp(Number(data.serverScrollY) || 0, 0, maxScrollY());
+      if (mode === "buggy" && srvY > predY) {
+        // Bug 3 follow-up: after a scroll-chaining stall froze predY over a
+        // horizontal table, the server ack snaps predY forward abruptly.
+        predY = srvY;
+      }
+      applyCompositor();
+    }
+  }
+
   async function flushScrollSync() {
     if (inFlight || !dirtySync) {
       return;
@@ -131,21 +147,22 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ seq, scrollY: desiredY }),
       });
-      if (resp.ok) {
+      if (!resp.ok) {
+        failedSyncs += 1;
+        lastSyncError = `HTTP ${resp.status}`;
+      } else {
         const data = await resp.json();
-        if (data.seq >= ackedSeq) {
-          ackedSeq = data.seq;
-          srvY = clamp(Number(data.serverScrollY) || 0, 0, maxScrollY());
-          if (mode === "buggy" && srvY > predY) {
-            // Bug 3 follow-up: after a scroll-chaining stall froze predY over a
-            // horizontal table, the server ack snaps predY forward abruptly.
-            predY = srvY;
+        if (capturePaused) {
+          if (!pendingAck || data.seq >= pendingAck.seq) {
+            pendingAck = data;
           }
-          applyCompositor();
+        } else {
+          applyServerAck(data);
         }
       }
-    } catch (_err) {
-      // Ignore transient network abort on reset.
+    } catch (err) {
+      failedSyncs += 1;
+      lastSyncError = String(err);
     } finally {
       inFlight = false;
       if (dirtySync) {
@@ -187,7 +204,30 @@
     { passive: false }
   );
 
+  function snapshotState() {
+    return {
+      mode,
+      predX: 0,
+      predY: Math.round(predY),
+      srvX: 0,
+      srvY: Math.round(srvY),
+      targetSrvY: Math.round(targetSrvY),
+      maxScrollY: Math.round(maxScrollY()),
+      frameSeq,
+      reqSeq,
+      ackedSeq,
+      failedSyncs,
+      lastSyncError,
+      layerCount: 3 + tables.length,
+      inFlight,
+      dirtySync,
+    };
+  }
+
   window.__scrollClient = {
+    waitReady() {
+      return document.fonts.ready.then(() => this.waitPaint());
+    },
     setMode(nextMode) {
       mode = nextMode;
       predY = 0;
@@ -196,24 +236,51 @@
       frameSeq = 0;
       reqSeq = 0;
       ackedSeq = 0;
+      failedSyncs = 0;
+      lastSyncError = null;
       dirtySync = false;
+      capturePaused = false;
+      pendingAck = null;
       applyCompositor();
     },
     getState() {
-      return {
-        mode,
-        predX: 0,
-        predY: Math.round(predY),
-        srvX: 0,
-        srvY: Math.round(srvY),
-        frameSeq,
-        layerCount: 3 + tables.length,
-        inFlight,
-      };
+      return snapshotState();
+    },
+    beginCapture() {
+      capturePaused = true;
+      return new Promise((resolve) => {
+        requestAnimationFrame(() => resolve(snapshotState()));
+      });
+    },
+    endCapture() {
+      capturePaused = false;
+      if (pendingAck !== null) {
+        const ack = pendingAck;
+        pendingAck = null;
+        applyServerAck(ack);
+      }
+      return snapshotState();
     },
     waitPaint() {
       return new Promise((resolve) => {
         requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)));
+      });
+    },
+    waitSyncSettled(timeoutMs) {
+      const deadline = performance.now() + (timeoutMs || 5000);
+      return new Promise((resolve) => {
+        function check() {
+          if (!inFlight && !dirtySync) {
+            resolve(snapshotState());
+            return;
+          }
+          if (performance.now() >= deadline) {
+            resolve(snapshotState());
+            return;
+          }
+          setTimeout(check, 20);
+        }
+        check();
       });
     },
   };
