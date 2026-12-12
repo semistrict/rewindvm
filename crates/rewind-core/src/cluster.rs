@@ -131,6 +131,32 @@ pub(crate) fn check_cluster_manifest_version(version: u32) -> Result<()> {
     Ok(())
 }
 
+/// Peeks the `version` field of a JSON cluster manifest before full typed
+/// deserialization so a newer-format manifest with incompatible schema changes
+/// surfaces [`NewerFormatVersionError`] rather than a serde parse error.
+fn peek_cluster_manifest_version(bytes: &[u8]) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct VersionOnly {
+        #[serde(default)]
+        version: Option<u32>,
+    }
+    if let Ok(peek) = serde_json::from_slice::<VersionOnly>(bytes)
+        && let Some(version) = peek.version
+    {
+        check_cluster_manifest_version(version)?;
+    }
+    Ok(())
+}
+
+/// Single authoritative decoder for persisted `cluster.json` manifests (and
+/// embedded saved-snapshot manifests).
+pub(crate) fn parse_cluster_manifest(bytes: &[u8]) -> Result<ClusterManifest> {
+    peek_cluster_manifest_version(bytes)?;
+    let manifest: ClusterManifest = serde_json::from_slice(bytes)?;
+    check_cluster_manifest_version(manifest.version)?;
+    Ok(manifest)
+}
+
 /// Historical `.ckf` v9 / saved snapshot v9 extension carrying the 6-device
 /// [`rewind_vmm::virtio_mmio::VirtioDevicesSnapshotV1`] layout.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -962,6 +988,7 @@ pub(crate) fn validate_manifest_disk_image_pair<'a>(
 /// or embedded inside an exported snapshot). Fails closed if `nodes` is missing
 /// or the JSON is malformed.
 pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBuf>> {
+    peek_cluster_manifest_version(bytes)?;
     #[derive(serde::Deserialize)]
     struct MinNode {
         #[serde(default)]
@@ -974,14 +1001,9 @@ pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBu
     }
     #[derive(serde::Deserialize)]
     struct MinManifest {
-        #[serde(default)]
-        version: Option<u32>,
         nodes: Vec<MinNode>,
     }
     let manifest: MinManifest = serde_json::from_slice(bytes)?;
-    if let Some(version) = manifest.version {
-        check_cluster_manifest_version(version)?;
-    }
     let mut images = Vec::new();
     for (idx, node) in manifest.nodes.into_iter().enumerate() {
         let label = node
@@ -1228,7 +1250,7 @@ pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<(Vec<[u8; 32]>, V
             manifest_path.display()
         )
     })?;
-    let manifest: ClusterManifest = serde_json::from_slice(&manifest_bytes).with_context(|| {
+    let manifest: ClusterManifest = parse_cluster_manifest(&manifest_bytes).with_context(|| {
         format!(
             "decoding {} to validate recorded cluster keyframes (repair or remove the cluster before running gc)",
             manifest_path.display()
@@ -2587,9 +2609,8 @@ impl ClusterRun {
     pub fn open(dir: &Path) -> Result<ClusterRun> {
         let bytes = fs::read(dir.join(CLUSTER_MANIFEST))
             .with_context(|| format!("reading {}", dir.join(CLUSTER_MANIFEST).display()))?;
-        let manifest: ClusterManifest = serde_json::from_slice(&bytes)
+        let manifest: ClusterManifest = parse_cluster_manifest(&bytes)
             .with_context(|| format!("parsing {}", dir.join(CLUSTER_MANIFEST).display()))?;
-        check_cluster_manifest_version(manifest.version)?;
         Ok(ClusterRun {
             dir: dir.to_path_buf(),
             manifest,
@@ -3199,6 +3220,8 @@ impl ClusterRun {
         wall_timeout: Option<Duration>,
     ) -> Result<ClusterRun> {
         let _in_use = home.in_use()?;
+        let _cluster_lock =
+            crate::cluster_session::lock_cluster_exclusive(home, prepared.id.as_str())?;
         let dir = home.clusters().join(prepared.id.as_str());
         fs::create_dir_all(&dir)?;
 
@@ -3693,9 +3716,7 @@ impl ClusterRun {
         ClusterRun::remove_by_name(home, id.as_str())
     }
 
-    /// Removes a cluster directory named `dir_name` under `home.clusters()`.
-    /// Rejects `.staging` and any path-traversal component.
-    pub fn remove_by_name(home: &Home, dir_name: &str) -> Result<()> {
+    fn validate_dir_name(dir_name: &str) -> Result<()> {
         let mut comps = Path::new(dir_name).components();
         let valid_single = matches!(comps.next(), Some(std::path::Component::Normal(_)))
             && comps.next().is_none()
@@ -3703,11 +3724,65 @@ impl ClusterRun {
         if !valid_single {
             bail!("invalid cluster directory name {dir_name:?}");
         }
+        Ok(())
+    }
+
+    /// Removes a cluster directory named `dir_name` under `home.clusters()`.
+    /// Rejects `.staging`, path-traversal components, and clusters currently
+    /// locked by an active recorder, publisher, or reader (`lock_cluster_read`).
+    pub fn remove_by_name(home: &Home, dir_name: &str) -> Result<()> {
+        ClusterRun::validate_dir_name(dir_name)?;
         let dir = home.clusters().join(dir_name);
         if !dir.is_dir() {
             bail!("cluster run {dir_name} does not exist");
         }
+        let Some(_lock) = crate::cluster_session::try_lock_cluster_exclusive(home, dir_name)?
+        else {
+            bail!(
+                "cluster {dir_name} is currently in use (recording or being read); try again once it finishes"
+            );
+        };
+        if !dir.is_dir() {
+            bail!("cluster run {dir_name} does not exist");
+        }
         fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))
+    }
+
+    /// Transactionally resolves and locks every cluster selector in `queries`
+    /// before removing any directory. Refuses if any selector cannot be
+    /// resolved or is currently in use (recording, publishing, or being read).
+    pub fn remove_many(home: &Home, queries: &[String]) -> Result<Vec<String>> {
+        let _in_use = home.in_use()?;
+        let mut ids = Vec::with_capacity(queries.len());
+        for q in queries {
+            let id = ClusterRun::resolve_for_removal(home, q)?;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let mut locked = Vec::with_capacity(ids.len());
+        for id in &ids {
+            ClusterRun::validate_dir_name(id)?;
+            let dir = home.clusters().join(id);
+            if !dir.is_dir() {
+                bail!("cluster run {id} does not exist");
+            }
+            let Some(lock) = crate::cluster_session::try_lock_cluster_exclusive(home, id)? else {
+                bail!(
+                    "cluster {id} is currently in use (recording or being read); try again once it finishes"
+                );
+            };
+            if !dir.is_dir() {
+                bail!("cluster run {id} does not exist");
+            }
+            locked.push((id.clone(), dir, lock));
+        }
+        let mut removed = Vec::with_capacity(locked.len());
+        for (id, dir, _lock) in locked {
+            fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
+            removed.push(id);
+        }
+        Ok(removed)
     }
 }
 
@@ -3907,7 +3982,7 @@ pub fn prune_clusters(
     }
     dirs.sort();
 
-    let mut removed = Vec::new();
+    let mut planned = Vec::new();
     let mut skipped_newer = Vec::new();
 
     if filter.invalid {
@@ -3916,6 +3991,12 @@ pub fn prune_clusters(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            // Skip clusters actively held by a recorder, publisher, or reader
+            // so in-progress recordings (which write cluster.json at the end)
+            // are never mistaken for invalid directories.
+            let Some(_lock) = crate::cluster_session::try_lock_cluster_exclusive(home, &id)? else {
+                continue;
+            };
             match validate_cluster_dir(&dir) {
                 Ok(_) => {}
                 Err(err) if is_newer_format_error(&err) => {
@@ -3945,7 +4026,7 @@ pub fn prune_clusters(
                         }
                     }
                     let bytes = crate::home::bytes_under(&dir);
-                    removed.push(PrunedCluster {
+                    planned.push(PrunedCluster {
                         id,
                         name: manifest.map(|m| m.name),
                         bytes,
@@ -3961,6 +4042,11 @@ pub fn prune_clusters(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            // Skip clusters currently locked by an active recorder, publisher,
+            // or reader (`lock_cluster_read`).
+            let Some(_lock) = crate::cluster_session::try_lock_cluster_exclusive(home, &id)? else {
+                continue;
+            };
             match ClusterRun::open(&dir) {
                 Ok(run) => {
                     if let Some(ref want_name) = filter.name
@@ -4010,7 +4096,7 @@ pub fn prune_clusters(
                 (None, None) => "matched filter".to_string(),
             };
             let bytes = crate::home::bytes_under(&run.dir);
-            removed.push(PrunedCluster {
+            planned.push(PrunedCluster {
                 id: run.manifest.id.as_str().to_string(),
                 name: Some(run.manifest.name),
                 bytes,
@@ -4019,12 +4105,43 @@ pub fn prune_clusters(
         }
     }
 
-    let bytes: u64 = removed.iter().map(|r| r.bytes).sum();
-    if !dry_run {
-        for item in &removed {
-            ClusterRun::remove_by_name(home, &item.id)?;
+    let removed = if dry_run {
+        planned
+    } else {
+        let mut actually_removed = Vec::with_capacity(planned.len());
+        for item in planned {
+            ClusterRun::validate_dir_name(&item.id)?;
+            let dir = home.clusters().join(&item.id);
+            let Some(_lock) = crate::cluster_session::try_lock_cluster_exclusive(home, &item.id)?
+            else {
+                // Another process started recording or reading this cluster
+                // since planning; leave it untouched.
+                continue;
+            };
+            if !dir.is_dir() {
+                continue;
+            }
+            if filter.invalid {
+                // Re-verify invalid status under the exclusive lock so a
+                // concurrently published recording is never deleted.
+                match validate_cluster_dir(&dir) {
+                    Ok(_) => continue,
+                    Err(err) if is_newer_format_error(&err) => {
+                        skipped_newer.push(SkippedNewerCluster {
+                            id: item.id,
+                            reason: format!("{err:#}"),
+                        });
+                        continue;
+                    }
+                    Err(_) => {}
+                }
+            }
+            fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
+            actually_removed.push(item);
         }
-    }
+        actually_removed
+    };
+    let bytes: u64 = removed.iter().map(|r| r.bytes).sum();
     Ok(ClusterPruneReport {
         dry_run,
         removed,
@@ -7233,6 +7350,161 @@ mod keyframe_file_tests {
 
         // After pruning invalid clusters, GC succeeds cleanly.
         crate::gc::collect(&home, crate::gc::Act::Remove).unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn newer_schema_manifest_surfaces_newer_version_and_survives_prune_invalid() {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind-newer-schema-manifest-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let home = Home::at(dir.clone()).unwrap();
+
+        // Future v4 manifest whose schema is completely incompatible with v1
+        // (unknown verdict variant, renamed `nodes` -> `vms`, missing fields).
+        let future_dir = home.clusters().join("4000000000000001");
+        fs::create_dir_all(&future_dir).unwrap();
+        let future_json = br#"{"version":4,"verdict":{"state":"timed_out"},"vms":[]}"#;
+        fs::write(future_dir.join(CLUSTER_MANIFEST), future_json).unwrap();
+
+        let open_err = ClusterRun::open(&future_dir).unwrap_err();
+        assert!(
+            is_newer_format_error(&open_err),
+            "expected NewerFormatVersionError from ClusterRun::open, got: {open_err:#}"
+        );
+        let extract_err = extract_cluster_manifest_images(future_json).unwrap_err();
+        assert!(
+            is_newer_format_error(&extract_err),
+            "expected NewerFormatVersionError from extract_cluster_manifest_images, got: {extract_err:#}"
+        );
+
+        let gc_err = crate::gc::collect(&home, crate::gc::Act::DryRun).unwrap_err();
+        let gc_msg = format!("{gc_err:#}");
+        assert!(
+            gc_msg.contains("upgrade rewind"),
+            "gc must recommend upgrading rewind on newer-schema manifest, got: {gc_msg}"
+        );
+        assert!(
+            !gc_msg.contains("prune --invalid"),
+            "gc must not suggest pruning newer-schema manifest, got: {gc_msg}"
+        );
+
+        let report = prune_clusters(
+            &home,
+            &ClusterPruneFilter {
+                invalid: true,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(report.removed.is_empty());
+        assert_eq!(report.skipped_newer.len(), 1);
+        assert_eq!(report.skipped_newer[0].id, "4000000000000001");
+        assert!(future_dir.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_and_remove_protect_in_progress_recordings_and_active_readers() {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind-cluster-lock-protect-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let home = Home::at(dir.clone()).unwrap();
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        // 1. Simulate an in-progress `ClusterRun::record`: directory exists
+        //    without `cluster.json`, protected by `lock_cluster_exclusive`.
+        let recording_id = "5000000000000001";
+        let recording_dir = home.clusters().join(recording_id);
+        fs::create_dir_all(&recording_dir).unwrap();
+        let rec_lock = crate::cluster_session::lock_cluster_exclusive(&home, recording_id).unwrap();
+
+        let inv_report = prune_clusters(
+            &home,
+            &ClusterPruneFilter {
+                invalid: true,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(
+            inv_report.removed.is_empty(),
+            "prune --invalid must skip locked in-progress recording"
+        );
+        assert!(recording_dir.exists());
+        assert!(
+            ClusterRun::remove_by_name(&home, recording_id).is_err(),
+            "remove_by_name must refuse while recording lock is held"
+        );
+        assert!(recording_dir.exists());
+        drop(rec_lock);
+
+        // 2. Two valid old clusters; hold `lock_cluster_read` on one of them.
+        let write_old = |id: &str| {
+            let cdir = home.clusters().join(id);
+            fs::create_dir_all(&cdir).unwrap();
+            let mut m = crate::cluster_session::test_cluster_manifest(&["n0"]);
+            m.id = RunId::parse(id).unwrap();
+            m.created = now - 10 * 86_400;
+            fs::write(cdir.join(CLUSTER_MANIFEST), serde_json::to_string(&m).unwrap()).unwrap();
+            cdir
+        };
+        let idle_id = "5000000000000002";
+        let read_id = "5000000000000003";
+        let idle_dir = write_old(idle_id);
+        let read_dir = write_old(read_id);
+
+        let read_lease = crate::cluster_session::lock_cluster_read(&home, read_id)
+            .unwrap()
+            .expect("read lease");
+
+        // Transactional `remove_many`: refuses and removes NEITHER when any
+        // target is actively being read.
+        assert!(
+            ClusterRun::remove_many(&home, &[idle_id.to_string(), read_id.to_string()]).is_err()
+        );
+        assert!(idle_dir.exists(), "remove_many must not partially delete");
+        assert!(read_dir.exists());
+
+        // `prune_clusters --older-than 1d` prunes the idle cluster and skips
+        // the actively-read cluster.
+        let age_report = prune_clusters(
+            &home,
+            &ClusterPruneFilter {
+                older_than: Some(Duration::from_secs(86_400)),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            age_report
+                .removed
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![idle_id]
+        );
+        assert!(!idle_dir.exists());
+        assert!(read_dir.exists());
+
+        // Once the read lease drops, removal succeeds cleanly.
+        drop(read_lease);
+        let removed = ClusterRun::remove_many(&home, &[read_id.to_string()]).unwrap();
+        assert_eq!(removed, vec![read_id]);
+        assert!(!read_dir.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

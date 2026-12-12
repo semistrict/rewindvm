@@ -1929,22 +1929,13 @@ fn handle_worker_op(
             if p.clusters.is_empty() {
                 bail!("RemoveClusters requires at least one cluster id");
             }
-            let _in_use = defaults.home.in_use()?;
-            let mut ids = Vec::with_capacity(p.clusters.len());
-            for q in &p.clusters {
-                let id = ClusterRun::resolve_for_removal(&defaults.home, q)?;
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-            let mut removed = Vec::with_capacity(ids.len());
-            for id in ids {
-                let dir = defaults.home.clusters().join(&id);
-                if last_finished_dir.as_deref() == Some(dir.as_path()) {
-                    *last_finished_dir = None;
-                }
-                ClusterRun::remove_by_name(&defaults.home, &id)?;
-                removed.push(id);
+            let removed = ClusterRun::remove_many(&defaults.home, &p.clusters)?;
+            if let Some(last_dir) = last_finished_dir.as_deref()
+                && removed
+                    .iter()
+                    .any(|id| defaults.home.clusters().join(id) == last_dir)
+            {
+                *last_finished_dir = None;
             }
             Ok(WorkerResp::RemoveClusters(RemoveClustersResponse {
                 removed,

@@ -1725,19 +1725,11 @@ fn cmd_inspect(home: &Home, args: ClusterInspectArgs) -> Result<ExitCode> {
 }
 
 fn cmd_remove(home: &Home, args: ClusterRemoveArgs) -> Result<ExitCode> {
-    let _in_use = home.in_use()?;
-    let mut resolved = Vec::with_capacity(args.clusters.len());
-    for q in &args.clusters {
-        let id = ClusterRun::resolve_for_removal(home, q)?;
-        if !resolved.contains(&id) {
-            resolved.push(id);
-        }
-    }
-    for id in &resolved {
-        ClusterRun::remove_by_name(home, id)?;
+    let removed = ClusterRun::remove_many(home, &args.clusters)?;
+    for id in &removed {
         println!("removed cluster {id}");
     }
-    if !resolved.is_empty() {
+    if !removed.is_empty() {
         eprintln!(
             "{} `rewind gc` removes the pages and images no run uses any more",
             color::stderr().prefix()
