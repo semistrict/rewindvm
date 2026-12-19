@@ -187,6 +187,9 @@ fn run() -> Result<()> {
     let root = match job.root {
         Root::Store => {
             store_root(&job)?;
+            if libvoidstar_disabled(&job.env) {
+                let _ = fs::remove_file("/usr/lib/libvoidstar.so");
+            }
             "/"
         }
         Root::Image => {
@@ -196,7 +199,12 @@ fn run() -> Result<()> {
             }
             IMAGE_ROOT
         }
-        Root::Initramfs => "/",
+        Root::Initramfs => {
+            if libvoidstar_disabled(&job.env) {
+                let _ = fs::remove_file("/usr/lib/libvoidstar.so");
+            }
+            "/"
+        }
     };
 
     let (uid, gid) = job.host_ids();
@@ -489,7 +497,7 @@ fn image_root(job: &Job) -> Result<()> {
         &format!("lowerdir={lower},upperdir=/rw/upper,workdir=/rw/work"),
     )?;
     default_hosts(Path::new(IMAGE_LOWER), Path::new(IMAGE_ROOT))?;
-    default_libvoidstar(Path::new(IMAGE_ROOT))?;
+    default_libvoidstar(Path::new(IMAGE_ROOT), &job.env)?;
     for dir in ["/dev", "/proc", "/sys"] {
         let target = format!("{IMAGE_ROOT}{dir}");
         mkdir(&target)?;
@@ -583,12 +591,36 @@ fn resolve_dir_in_root(root: &Path, components: &[&str]) -> Result<Option<PathBu
     Ok(Some(out))
 }
 
+/// Returns `true` when the job explicitly opts out of Rewind's injected
+/// `/usr/lib/libvoidstar.so` shim: either via `REWIND_NO_LIBVOIDSTAR=1`, or
+/// by setting `ANTITHESIS_SDK_LOCAL_OUTPUT` to a file path other than
+/// `/dev/rewind` (since Antithesis SDKs prefer `libvoidstar.so` over
+/// `ANTITHESIS_SDK_LOCAL_OUTPUT`).
+fn libvoidstar_disabled(env: &[(String, String)]) -> bool {
+    let mut disabled = false;
+    for (k, v) in env {
+        if k == "REWIND_NO_LIBVOIDSTAR" {
+            disabled = matches!(v.as_str(), "1" | "true" | "yes");
+        } else if k == "ANTITHESIS_SDK_LOCAL_OUTPUT" {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && trimmed != MARK_DEVICE {
+                disabled = true;
+            }
+        }
+    }
+    disabled
+}
+
 /// Exposes Rewind's zero-dependency `libvoidstar.so` shim at
 /// `/usr/lib/libvoidstar.so` inside an image root when the image does not
-/// already ship one, so unmodified Antithesis-instrumented binaries in any
-/// language (Rust, C, C++, Go CGO, Python, Java, JS/TS, .NET) automatically
-/// wire into `/dev/rewind` and `/dev/rewind-cov`.
-fn default_libvoidstar(root: &Path) -> Result<()> {
+/// already ship one (and the job has not opted out), so unmodified
+/// Antithesis-instrumented binaries in any language (Rust, C, C++, Go CGO,
+/// Python, Java, JS/TS, .NET) automatically wire into `/dev/rewind` and
+/// `/dev/rewind-cov`.
+fn default_libvoidstar(root: &Path, env: &[(String, String)]) -> Result<()> {
+    if libvoidstar_disabled(env) {
+        return Ok(());
+    }
     let src = Path::new(LIBVOIDSTAR_SRC);
     if !src.exists() {
         return Ok(());

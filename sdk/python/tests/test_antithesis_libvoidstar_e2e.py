@@ -243,26 +243,71 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
                 f"replay stderr:\n{replay.stderr}\nstdout:\n{replay.stdout}",
             )
 
-    def test_python_ctypes_voidstar_and_fallback_jsonl_via_sdk(self) -> None:
+            # 3. Oversized (>6 KiB) failing assertion with nested decoy `id` in
+            #    `details`: compacted into valid JSON and still caught as a failure.
+            oversized_spec = tmp / "oversized.json"
+            oversized_spec.write_text(
+                json.dumps(
+                    {
+                        "name": "antithesis-c-oversized",
+                        "max_virtual_ms": 5000,
+                        "nodes": [
+                            {
+                                "name": "n0",
+                                "root": str(erofs),
+                                "command": ["/bin/antithesis_c_guest"],
+                                "env": ["LD_LIBRARY_PATH=/lib", "FAIL_MODE=oversized"],
+                                "role": "driver",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ov_res = subprocess.run(
+                [
+                    rewind_bin,
+                    "cluster",
+                    "explore",
+                    str(oversized_spec),
+                    "--mode",
+                    "flat",
+                    "--branches",
+                    "1",
+                    "-j",
+                    "1",
+                    "--warm-until-signal",
+                    "setup_complete",
+                    "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(ov_res.returncode, 0, "expected oversized failing assertion")
+            self.assertTrue(ov_res.stdout.strip(), f"stderr:\n{ov_res.stderr}")
+            ov_report = json.loads(ov_res.stdout)
+            self.assertEqual(ov_report["failed"], 1, ov_report)
+            ov_summary = json.dumps(ov_report["first_failure"])
+            self.assertIn("c_oversized_invariant", ov_summary)
+            self.assertIn("_truncated", ov_summary)
+
+    def test_fallback_jsonl_via_sdk(self) -> None:
         rewind_bin = _e2e_prereqs()
         if rewind_bin is None:
-            self.skipTest("requires /dev/kvm, REWIND_BIN, REWIND_KERNEL, REWIND_INITRD")
+            self.skipTest("requires /dev/kvm or Apple Silicon HVF, REWIND_BIN, REWIND_KERNEL, REWIND_INITRD")
         try:
             from rewind import Cluster
         except Exception as exc:
             self.skipTest(f"Python rewind SDK dependencies unavailable: {exc}")
 
-        with tempfile.TemporaryDirectory(prefix="rewind-antithesis-sdk-") as td:
-            tmp = Path(td)
-            home = tmp / "home"
+        with tempfile.TemporaryDirectory(prefix="rewind-antithesis-fallback-") as td:
+            home = Path(td) / "home"
             home.mkdir()
-
-            # Test A: Fallback JSONL API (also used by Go CGO_ENABLED=0 via
-            # ANTITHESIS_SDK_LOCAL_OUTPUT=/dev/rewind) with wait_signal.
             fallback_script = (FIXTURES / "antithesis_fallback_guest.sh").read_text(
                 encoding="utf-8"
             )
-
             prev_home = os.environ.get("REWIND_HOME")
             os.environ["REWIND_HOME"] = str(home)
             try:
@@ -295,16 +340,32 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
                         self.assertEqual(res["verdict"], "passed")
 
                 asyncio.run(_run_fallback())
+            finally:
+                if prev_home is None:
+                    os.environ.pop("REWIND_HOME", None)
+                else:
+                    os.environ["REWIND_HOME"] = prev_home
 
-                # Test B: Unmodified Python loading /usr/lib/libvoidstar.so via ctypes
-                # (exact antithesis-sdk-python VoidstarHandler ABI) inside a Nix-store
-                # guest root (using initrd's /usr/lib/libvoidstar.so).
-                py_real = os.path.realpath(sys.executable)
-                if sys.platform != "linux" or not py_real.startswith("/nix/store/"):
-                    return
-                py_pkg = "/".join(py_real.split("/")[:4])
-                py_script = (FIXTURES / "antithesis_py_guest.py").read_text(encoding="utf-8")
+    def test_python_ctypes_voidstar_via_sdk(self) -> None:
+        rewind_bin = _e2e_prereqs()
+        if rewind_bin is None:
+            self.skipTest("requires /dev/kvm, REWIND_BIN, REWIND_KERNEL, REWIND_INITRD")
+        py_real = os.path.realpath(sys.executable)
+        if sys.platform != "linux" or not py_real.startswith("/nix/store/"):
+            self.skipTest(f"requires Linux nix-store python interpreter, got {sys.platform}:{py_real}")
+        try:
+            from rewind import Cluster
+        except Exception as exc:
+            self.skipTest(f"Python rewind SDK dependencies unavailable: {exc}")
 
+        with tempfile.TemporaryDirectory(prefix="rewind-antithesis-py-") as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            py_pkg = "/".join(py_real.split("/")[:4])
+            py_script = (FIXTURES / "antithesis_py_guest.py").read_text(encoding="utf-8")
+            prev_home = os.environ.get("REWIND_HOME")
+            os.environ["REWIND_HOME"] = str(home)
+            try:
                 async def _run_python(fail_unreachable: bool) -> str:
                     env_map = {"FAIL_UNREACHABLE": "1"} if fail_unreachable else {}
                     async with Cluster(

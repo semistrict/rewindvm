@@ -135,6 +135,8 @@ Fallback API:
   `getrandom()`, and edge coverage directly into `/dev/rewind-cov` with zero
   VM exits. Because it uses direct Linux syscalls and links with `-nostdlib`,
   the same `.so` loads inside glibc, musl, distroless, and NixOS containers.
+  Set `REWIND_NO_LIBVOIDSTAR=1` (or point `ANTITHESIS_SDK_LOCAL_OUTPUT` at a
+  file path other than `/dev/rewind`) to skip injecting `/usr/lib/libvoidstar.so`.
 - **Native JSONL parsing in `/dev/rewind`**: Rewind decodes Antithesis JSONL
   marks directly:
   - `antithesis_assert` (`hit: true`) maps `always`, `sometimes`, `reachable`,

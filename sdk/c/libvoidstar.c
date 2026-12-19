@@ -40,7 +40,6 @@
 #define VS_URANDOM_DEV "/dev/urandom"
 
 #define VS_LINE_MAX 4096u
-#define VS_UNOPENED (-2)
 
 #define VS_COV_SIZE (4u << 20)
 #define VS_COV_CONTROL_LEN 0x28000u
@@ -80,6 +79,7 @@
 #define VS_F_WRLCK 1
 #define VS_F_UNLCK 2
 #define VS_EINTR 4
+#define VS_ENOENT 2
 #define VS_ENOSYS 38
 
 struct vs_flock {
@@ -99,6 +99,7 @@ struct vs_flock {
 #define VS_SYS_mmap 9L
 #define VS_SYS_munmap 11L
 #define VS_SYS_sched_yield 24L
+#define VS_SYS_getpid 39L
 #define VS_SYS_fcntl 72L
 #define VS_SYS_openat 257L
 #define VS_SYS_readlinkat 267L
@@ -177,6 +178,7 @@ VS_NO_COV static inline long vs_syscall6(long nr, long a1, long a2, long a3, lon
 #define VS_SYS_write 64L
 #define VS_SYS_readlinkat 78L
 #define VS_SYS_sched_yield 124L
+#define VS_SYS_getpid 172L
 #define VS_SYS_munmap 215L
 #define VS_SYS_mmap 222L
 #define VS_SYS_getrandom 278L
@@ -296,6 +298,13 @@ VS_NO_COV static inline void vs_yield(void)
 	(void)vs_syscall0(VS_SYS_sched_yield);
 }
 
+VS_NO_COV static inline int32_t vs_getpid(void)
+{
+	long pid = vs_syscall0(VS_SYS_getpid);
+
+	return pid > 0 ? (int32_t)pid : 1;
+}
+
 VS_NO_COV static inline long vs_readlink(const char *path, char *buf, size_t cap)
 {
 	return vs_syscall4(VS_SYS_readlinkat, VS_AT_FDCWD, (long)path, (long)buf, (long)cap);
@@ -383,6 +392,13 @@ VS_NO_COV static inline void vs_yield(void)
 	(void)sched_yield();
 }
 
+VS_NO_COV static inline int32_t vs_getpid(void)
+{
+	pid_t pid = getpid();
+
+	return pid > 0 ? (int32_t)pid : 1;
+}
+
 VS_NO_COV static inline long vs_readlink(const char *path, char *buf, size_t cap)
 {
 	ssize_t r = readlink(path, buf, cap);
@@ -443,58 +459,38 @@ VS_NO_COV static inline uint64_t *vs_u64(unsigned char *base, size_t off)
 	return (uint64_t *)(void *)(base + off);
 }
 
-/* Lazy cached file descriptors and coverage region mapping. */
+/* Fork-safe coverage region mapping (MAP_SHARED stays valid across fork). */
 
-VS_NO_COV static int vs_cached_open(int *slot, const char *path, int flags)
-{
-	int seen = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-
-	if (seen != VS_UNOPENED)
-		return seen;
-	long fd_or_err = vs_open(path, flags);
-	int opened = fd_or_err >= 0 ? (int)fd_or_err : -1;
-	int expected = VS_UNOPENED;
-
-	if (!__atomic_compare_exchange_n(slot, &expected, opened, 0, __ATOMIC_ACQ_REL,
-					 __ATOMIC_ACQUIRE)) {
-		if (opened >= 0)
-			vs_close(opened);
-		return expected;
-	}
-	return opened;
-}
-
-VS_NO_COV static int vs_rewind_fd(void)
-{
-	static int fd = VS_UNOPENED;
-
-	return vs_cached_open(&fd, VS_REWIND_DEV, VS_O_WRONLY | VS_O_CLOEXEC);
-}
-
-VS_NO_COV static int vs_urandom_fd(void)
-{
-	static int fd = VS_UNOPENED;
-
-	return vs_cached_open(&fd, VS_URANDOM_DEV, VS_O_RDONLY | VS_O_CLOEXEC);
-}
-
-/* Maps the full 4 MiB /dev/rewind-cov region once per process; NULL outside Rewind. */
+/*
+ * Maps the full 4 MiB /dev/rewind-cov region once per process; NULL outside
+ * Rewind. `state` encodes 0 = unmapped, >0 = PID currently mapping, -1 = done.
+ * If a multithreaded parent forks while mapping, the child observes a foreign
+ * PID and recovers via CAS instead of spinning forever.
+ */
 VS_NO_COV static unsigned char *vs_cov_region(void)
 {
 	static unsigned char *region;
-	static int state; /* 0 = not tried, 1 = mapping, 2 = done */
-	int seen = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+	static int32_t state;
+	int32_t seen = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
 
-	if (seen == 2)
+	if (seen < 0)
 		return region;
-	int expected = 0;
 
-	if (!__atomic_compare_exchange_n(&state, &expected, 1, 0, __ATOMIC_ACQ_REL,
-					 __ATOMIC_ACQUIRE)) {
-		while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2)
+	int32_t self = vs_getpid();
+
+	for (;;) {
+		if (seen < 0)
+			return region;
+		if (seen == self) {
 			vs_yield();
-		return region;
+			seen = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+			continue;
+		}
+		if (__atomic_compare_exchange_n(&state, &seen, self, 0, __ATOMIC_ACQ_REL,
+						__ATOMIC_ACQUIRE))
+			break;
 	}
+
 	unsigned char *mapped = NULL;
 	long fd = vs_open(VS_COV_DEV, VS_O_RDWR | VS_O_CLOEXEC);
 
@@ -513,8 +509,34 @@ VS_NO_COV static unsigned char *vs_cov_region(void)
 		}
 	}
 	region = mapped;
-	__atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+	__atomic_store_n(&state, -1, __ATOMIC_RELEASE);
 	return mapped;
+}
+
+/*
+ * Fork-safe intra-process spinlock storing the owning PID (0 = unlocked).
+ * Threads within the same process share the same PID and wait; a forked child
+ * sees a foreign PID and steals the orphaned lock via CAS.
+ */
+VS_NO_COV static void vs_pid_lock(int32_t *lock, int32_t self)
+{
+	int32_t cur = __atomic_load_n(lock, __ATOMIC_ACQUIRE);
+
+	for (;;) {
+		if (cur == self) {
+			vs_yield();
+			cur = __atomic_load_n(lock, __ATOMIC_ACQUIRE);
+			continue;
+		}
+		if (__atomic_compare_exchange_n(lock, &cur, self, 0, __ATOMIC_ACQ_REL,
+						__ATOMIC_ACQUIRE))
+			return;
+	}
+}
+
+VS_NO_COV static void vs_pid_unlock(int32_t *lock)
+{
+	__atomic_store_n(lock, 0, __ATOMIC_RELEASE);
 }
 
 /* Byte-1 POSIX flock on /dev/rewind-cov matching sdk/c/rewind-cov.c and sdk/go/cov_unix.go. */
@@ -575,12 +597,12 @@ VS_NO_COV static int vs_claim_module(uint64_t key, size_t byte_len, uint32_t *ou
 	if (fd_or_err < 0)
 		return 0;
 	int fd = (int)fd_or_err;
-	static int local_lock;
+	static int32_t local_lock;
+	int32_t self = vs_getpid();
 
-	while (__atomic_exchange_n(&local_lock, 1, __ATOMIC_ACQUIRE))
-		vs_yield();
+	vs_pid_lock(&local_lock, self);
 	if (vs_module_lock(fd, VS_F_WRLCK) < 0) {
-		__atomic_store_n(&local_lock, 0, __ATOMIC_RELEASE);
+		vs_pid_unlock(&local_lock);
 		vs_close(fd);
 		return 0;
 	}
@@ -611,7 +633,7 @@ VS_NO_COV static int vs_claim_module(uint64_t key, size_t byte_len, uint32_t *ou
 		__atomic_fetch_add(vs_u32(cov, VS_COV_MODULES_FULL), 1, __ATOMIC_RELAXED);
 
 	(void)vs_module_lock(fd, VS_F_UNLCK);
-	__atomic_store_n(&local_lock, 0, __ATOMIC_RELEASE);
+	vs_pid_unlock(&local_lock);
 	vs_close(fd);
 
 	if (!found)
@@ -659,16 +681,317 @@ VS_NO_COV static inline void vs_record_counter(size_t idx)
 }
 
 /* ========================================================================= */
+/* Compacting oversized JSONL (> 4095 bytes) so /dev/rewind stays valid JSON */
+/* ========================================================================= */
+
+VS_NO_COV static int vs_streq(const char *a, const char *b)
+{
+	while (*a && *b) {
+		if (*a != *b)
+			return 0;
+		a++;
+		b++;
+	}
+	return *a == '\0' && *b == '\0';
+}
+
+VS_NO_COV static void vs_buf_append(char *out, size_t *pos, size_t cap, const char *s)
+{
+	while (*s && *pos + 1u < cap) {
+		char c = *s++;
+
+		out[(*pos)++] = (c == '\n' || c == '\r') ? ' ' : c;
+	}
+}
+
+VS_NO_COV static void vs_json_skip_ws(const char *s, size_t len, size_t *pos)
+{
+	while (*pos < len) {
+		char c = s[*pos];
+
+		if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+			(*pos)++;
+		else
+			break;
+	}
+}
+
+/*
+ * Reads a JSON string literal starting at s[*pos] == '"', copying its raw
+ * escaped contents (without quotes) into `dst` (up to cap - 1 bytes, stripping
+ * any trailing odd backslash so truncation never leaves an invalid escape),
+ * and advances *pos past the closing '"'. Returns 1 on success.
+ */
+VS_NO_COV static int vs_json_read_string(const char *s, size_t len, size_t *pos, char *dst,
+					 size_t cap)
+{
+	vs_json_skip_ws(s, len, pos);
+	if (*pos >= len || s[*pos] != '"')
+		return 0;
+	(*pos)++;
+
+	size_t out = 0;
+	int escaped = 0;
+
+	while (*pos < len) {
+		char c = s[(*pos)++];
+
+		if (escaped) {
+			if (dst && out + 1u < cap)
+				dst[out++] = (c == '\n' || c == '\r') ? ' ' : c;
+			escaped = 0;
+			continue;
+		}
+		if (c == '"') {
+			if (dst && cap > 0) {
+				/* Strip trailing lone backslash if truncated mid-escape. */
+				size_t bs = 0;
+
+				while (bs < out && dst[out - 1u - bs] == '\\')
+					bs++;
+				if (bs & 1u)
+					out--;
+				dst[out] = '\0';
+			}
+			return 1;
+		}
+		if (c == '\\')
+			escaped = 1;
+		if (dst && out + 1u < cap)
+			dst[out++] = (c == '\n' || c == '\r') ? ' ' : c;
+	}
+	if (dst && cap > 0)
+		dst[0] = '\0';
+	return 0;
+}
+
+VS_NO_COV static int vs_json_read_bool(const char *s, size_t len, size_t *pos, int *out)
+{
+	vs_json_skip_ws(s, len, pos);
+	if (*pos + 4u <= len && s[*pos] == 't' && s[*pos + 1] == 'r' && s[*pos + 2] == 'u' &&
+	    s[*pos + 3] == 'e') {
+		*pos += 4u;
+		*out = 1;
+		return 1;
+	}
+	if (*pos + 5u <= len && s[*pos] == 'f' && s[*pos + 1] == 'a' && s[*pos + 2] == 'l' &&
+	    s[*pos + 3] == 's' && s[*pos + 4] == 'e') {
+		*pos += 5u;
+		*out = 0;
+		return 1;
+	}
+	return 0;
+}
+
+/* Skips one complete JSON value (string, nested object/array, or primitive). */
+VS_NO_COV static void vs_json_skip_value(const char *s, size_t len, size_t *pos)
+{
+	vs_json_skip_ws(s, len, pos);
+	if (*pos >= len)
+		return;
+	char c = s[*pos];
+
+	if (c == '"') {
+		(void)vs_json_read_string(s, len, pos, NULL, 0);
+		return;
+	}
+	if (c == '{' || c == '[') {
+		size_t depth = 0;
+		int in_str = 0;
+		int esc = 0;
+
+		while (*pos < len) {
+			char ch = s[(*pos)++];
+
+			if (in_str) {
+				if (esc)
+					esc = 0;
+				else if (ch == '\\')
+					esc = 1;
+				else if (ch == '"')
+					in_str = 0;
+				continue;
+			}
+			if (ch == '"') {
+				in_str = 1;
+			} else if (ch == '{' || ch == '[') {
+				depth++;
+			} else if (ch == '}' || ch == ']') {
+				if (depth > 0)
+					depth--;
+				if (depth == 0)
+					return;
+			}
+		}
+		return;
+	}
+	while (*pos < len) {
+		char ch = s[*pos];
+
+		if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\n' ||
+		    ch == '\r')
+			break;
+		(*pos)++;
+	}
+}
+
+/*
+ * Rewrites an oversized (> 4095 byte) Antithesis JSON payload into a compact,
+ * guaranteed-valid JSON line keeping the core assertion/lifecycle fields and
+ * `"details":{"_truncated":true}` so `/dev/rewind` never silently drops a
+ * failing assertion with a large `details` map. Returns bytes written
+ * (excluding trailing '\n'), or 0 if `data` is not a recognizable JSON object.
+ */
+VS_NO_COV static size_t vs_compact_oversized_json(const char *s, size_t len, char *out, size_t cap)
+{
+	size_t pos = 0;
+	char top_key[128];
+
+	vs_json_skip_ws(s, len, &pos);
+	if (pos >= len || s[pos] != '{')
+		return 0;
+	pos++;
+	if (!vs_json_read_string(s, len, &pos, top_key, sizeof top_key))
+		return 0;
+	vs_json_skip_ws(s, len, &pos);
+	if (pos >= len || s[pos] != ':')
+		return 0;
+	pos++;
+	vs_json_skip_ws(s, len, &pos);
+
+	size_t n = 0;
+
+	if (vs_streq(top_key, "antithesis_assert") && pos < len && s[pos] == '{') {
+		int has_hit = 0, hit = 0;
+		int has_must_hit = 0, must_hit = 0;
+		int has_cond = 0, cond = 0;
+		char assert_type[32];
+		char id[256];
+		char msg[256];
+
+		assert_type[0] = '\0';
+		id[0] = '\0';
+		msg[0] = '\0';
+		pos++;
+
+		while (pos < len) {
+			vs_json_skip_ws(s, len, &pos);
+			if (pos >= len || s[pos] == '}')
+				break;
+			if (s[pos] == ',') {
+				pos++;
+				continue;
+			}
+			char key[64];
+
+			if (!vs_json_read_string(s, len, &pos, key, sizeof key))
+				break;
+			vs_json_skip_ws(s, len, &pos);
+			if (pos >= len || s[pos] != ':')
+				break;
+			pos++;
+			if (vs_streq(key, "hit")) {
+				has_hit = vs_json_read_bool(s, len, &pos, &hit);
+			} else if (vs_streq(key, "must_hit")) {
+				has_must_hit = vs_json_read_bool(s, len, &pos, &must_hit);
+			} else if (vs_streq(key, "condition")) {
+				has_cond = vs_json_read_bool(s, len, &pos, &cond);
+			} else if (vs_streq(key, "assert_type")) {
+				(void)vs_json_read_string(s, len, &pos, assert_type,
+							  sizeof assert_type);
+			} else if (vs_streq(key, "id")) {
+				(void)vs_json_read_string(s, len, &pos, id, sizeof id);
+			} else if (vs_streq(key, "message")) {
+				(void)vs_json_read_string(s, len, &pos, msg, sizeof msg);
+			} else {
+				vs_json_skip_value(s, len, &pos);
+			}
+		}
+
+		if (!has_hit || !has_cond || assert_type[0] == '\0' ||
+		    (id[0] == '\0' && msg[0] == '\0'))
+			return 0;
+
+		vs_buf_append(out, &n, cap, "{\"antithesis_assert\":{\"hit\":");
+		vs_buf_append(out, &n, cap, hit ? "true" : "false");
+		if (has_must_hit) {
+			vs_buf_append(out, &n, cap, ",\"must_hit\":");
+			vs_buf_append(out, &n, cap, must_hit ? "true" : "false");
+		}
+		vs_buf_append(out, &n, cap, ",\"assert_type\":\"");
+		vs_buf_append(out, &n, cap, assert_type);
+		vs_buf_append(out, &n, cap, "\",\"condition\":");
+		vs_buf_append(out, &n, cap, cond ? "true" : "false");
+		if (id[0] != '\0') {
+			vs_buf_append(out, &n, cap, ",\"id\":\"");
+			vs_buf_append(out, &n, cap, id);
+			vs_buf_append(out, &n, cap, "\"");
+		}
+		if (msg[0] != '\0') {
+			vs_buf_append(out, &n, cap, ",\"message\":\"");
+			vs_buf_append(out, &n, cap, msg);
+			vs_buf_append(out, &n, cap, "\"");
+		}
+		vs_buf_append(out, &n, cap, ",\"details\":{\"_truncated\":true}}}");
+		return n;
+	}
+
+	if (vs_streq(top_key, "antithesis_setup") && pos < len && s[pos] == '{') {
+		char status[64];
+
+		status[0] = '\0';
+		pos++;
+		while (pos < len) {
+			vs_json_skip_ws(s, len, &pos);
+			if (pos >= len || s[pos] == '}')
+				break;
+			if (s[pos] == ',') {
+				pos++;
+				continue;
+			}
+			char key[64];
+
+			if (!vs_json_read_string(s, len, &pos, key, sizeof key))
+				break;
+			vs_json_skip_ws(s, len, &pos);
+			if (pos >= len || s[pos] != ':')
+				break;
+			pos++;
+			if (vs_streq(key, "status"))
+				(void)vs_json_read_string(s, len, &pos, status, sizeof status);
+			else
+				vs_json_skip_value(s, len, &pos);
+		}
+		if (status[0] == '\0')
+			return 0;
+		vs_buf_append(out, &n, cap, "{\"antithesis_setup\":{\"status\":\"");
+		vs_buf_append(out, &n, cap, status);
+		vs_buf_append(out, &n, cap, "\",\"details\":{\"_truncated\":true}}}");
+		return n;
+	}
+
+	if (top_key[0] != '\0') {
+		vs_buf_append(out, &n, cap, "{\"");
+		vs_buf_append(out, &n, cap, top_key);
+		vs_buf_append(out, &n, cap, "\":{\"_truncated\":true}}");
+		return n;
+	}
+	return 0;
+}
+
+/* ========================================================================= */
 /* Antithesis libvoidstar C ABI                                              */
 /* ========================================================================= */
 
 VS_EXPORT VS_NO_COV void fuzz_json_data(const char *data, size_t len)
 {
+	/* Cache only absence (-ENOENT) so outside Rewind calls stay zero-syscall,
+	 * while inside Rewind we open/write/close per call and never hold a stale fd. */
+	static int rewind_absent;
+
 	if (!data || len == 0)
 		return;
-	int fd = vs_rewind_fd();
-
-	if (fd < 0)
+	if (__atomic_load_n(&rewind_absent, __ATOMIC_RELAXED))
 		return;
 
 	/* Strip trailing newlines so the output has exactly one '\n'. */
@@ -676,24 +999,41 @@ VS_EXPORT VS_NO_COV void fuzz_json_data(const char *data, size_t len)
 		len--;
 	if (len == 0)
 		return;
-	if (len > VS_LINE_MAX - 1u)
-		len = VS_LINE_MAX - 1u;
+
+	long fd_or_err = vs_open(VS_REWIND_DEV, VS_O_WRONLY | VS_O_CLOEXEC);
+
+	if (fd_or_err < 0) {
+		if (fd_or_err == -VS_ENOENT)
+			__atomic_store_n(&rewind_absent, 1, __ATOMIC_RELAXED);
+		return;
+	}
 
 	char buf[VS_LINE_MAX];
+	size_t out_len = 0;
 
-	for (size_t i = 0; i < len; i++) {
-		char c = data[i];
+	if (len <= VS_LINE_MAX - 1u) {
+		for (size_t i = 0; i < len; i++) {
+			char c = data[i];
 
-		buf[i] = (c == '\n' || c == '\r') ? ' ' : c;
+			buf[i] = (c == '\n' || c == '\r') ? ' ' : c;
+		}
+		out_len = len;
+	} else {
+		out_len = vs_compact_oversized_json(data, len, buf, sizeof buf);
+		if (out_len == 0) {
+			vs_close((int)fd_or_err);
+			return;
+		}
 	}
-	buf[len] = '\n';
+	buf[out_len] = '\n';
 
 	for (;;) {
-		long r = vs_write(fd, buf, len + 1u);
+		long r = vs_write((int)fd_or_err, buf, out_len + 1u);
 
 		if (r >= 0 || r != -VS_EINTR)
 			break;
 	}
+	vs_close((int)fd_or_err);
 }
 
 VS_EXPORT VS_NO_COV void fuzz_flush(void)
@@ -721,11 +1061,11 @@ VS_EXPORT VS_NO_COV uint64_t fuzz_get_random(void)
 	}
 
 	if (use_urandom) {
-		int fd = vs_urandom_fd();
+		long fd_or_err = vs_open(VS_URANDOM_DEV, VS_O_RDONLY | VS_O_CLOEXEC);
 
-		if (fd >= 0) {
+		if (fd_or_err >= 0) {
 			while (got < sizeof bytes) {
-				long r = vs_read(fd, bytes + got, sizeof bytes - got);
+				long r = vs_read((int)fd_or_err, bytes + got, sizeof bytes - got);
 
 				if (r > 0) {
 					got += (size_t)r;
@@ -735,6 +1075,7 @@ VS_EXPORT VS_NO_COV uint64_t fuzz_get_random(void)
 					continue;
 				break;
 			}
+			vs_close((int)fd_or_err);
 		}
 	}
 

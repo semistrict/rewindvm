@@ -99,6 +99,20 @@ int main(void)
 			 "\"details\":{\"post\":%llu,\"acc\":%llu}}}",
 			 (unsigned long long)post, (unsigned long long)post_acc);
 		emit(line);
+	} else if (mode && strcmp(mode, "oversized") == 0) {
+		/* Emit a >6 KiB JSON payload with a nested `id` inside `details` before the
+		 * real assertion fields to verify libvoidstar compacts it into valid JSON. */
+		static char big[7168];
+		size_t p = (size_t)snprintf(
+			big, sizeof big,
+			"{\"antithesis_assert\":{\"details\":{\"id\":\"nested_decoy\",\"blob\":\"");
+		for (size_t i = 0; i < 5200 && p + 512 < sizeof big; i++)
+			big[p++] = (char)('a' + (i % 26));
+		snprintf(big + p, sizeof big - p,
+			 "\"},\"hit\":true,\"must_hit\":true,\"assert_type\":\"always\","
+			 "\"display_type\":\"Always\",\"condition\":false,"
+			 "\"id\":\"c_oversized_invariant\",\"message\":\"c_oversized_invariant\"}}");
+		emit(big);
 	} else if (mode && strcmp(mode, "branch") == 0 && (post & 3u) == 0u) {
 		snprintf(line, sizeof line,
 			 "{\"antithesis_assert\":{\"hit\":true,\"must_hit\":true,"

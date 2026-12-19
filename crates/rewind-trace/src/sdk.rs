@@ -131,12 +131,7 @@ fn parse_antithesis_mark(text: &str) -> Option<SdkMark> {
     let root: Value = serde_json::from_str(text).ok()?;
     let assert_obj = root.as_object()?.get("antithesis_assert")?.as_object()?;
 
-    // Startup catalog entries register assertions with `hit: false`; only
-    // evaluate assertions that actually fired during execution.
-    if assert_obj.get("hit").and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-
+    let hit = assert_obj.get("hit").and_then(Value::as_bool)?;
     let raw_id = assert_obj
         .get("id")
         .and_then(Value::as_str)
@@ -157,12 +152,26 @@ fn parse_antithesis_mark(text: &str) -> Option<SdkMark> {
     }
 
     let id = sanitize_antithesis_id(raw_id, "antithesis");
-    let condition = assert_obj.get("condition").and_then(Value::as_bool)?;
     let assert_type = assert_obj.get("assert_type").and_then(Value::as_str)?;
     let must_hit = assert_obj
         .get("must_hit")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+
+    // Startup catalog declarations emit `hit: false`. Skip `always` and
+    // `unreachable` declarations (they must not fail the run), while mapping
+    // `sometimes` / `reachable` (`must_hit: true`) declarations to
+    // `Sometimes { id, hit: false }` so never-reached properties still appear
+    // in coverage reports without failing the run.
+    if !hit {
+        return match assert_type {
+            "sometimes" => Some(SdkMark::Sometimes { id, hit: false }),
+            "reachability" if must_hit => Some(SdkMark::Sometimes { id, hit: false }),
+            _ => None,
+        };
+    }
+
+    let condition = assert_obj.get("condition").and_then(Value::as_bool)?;
 
     let details = format_antithesis_value(assert_obj.get("details"));
     let message = if !raw_message.is_empty() && raw_message != raw_id {
@@ -545,9 +554,32 @@ mod tests {
             })
         );
 
-        // Startup catalog registration (`hit: false`) MUST be ignored.
-        let catalog = r#"{"antithesis_assert":{"hit":false,"must_hit":true,"assert_type":"always","display_type":"Always","condition":false,"id":"balance conserved","message":"balance conserved"}}"#;
-        assert_eq!(SdkMark::parse(catalog), None);
+        // Startup catalog registration (`hit: false`) for `always` and `unreachable`
+        // MUST be ignored so they do not fail the run.
+        let catalog_always = r#"{"antithesis_assert":{"hit":false,"must_hit":true,"assert_type":"always","display_type":"Always","condition":false,"id":"balance conserved","message":"balance conserved"}}"#;
+        assert_eq!(SdkMark::parse(catalog_always), None);
+        let catalog_unreachable = r#"{"antithesis_assert":{"hit":false,"must_hit":false,"assert_type":"reachability","display_type":"Unreachable","condition":false,"id":"never_here","message":"never_here"}}"#;
+        assert_eq!(SdkMark::parse(catalog_unreachable), None);
+
+        // Startup catalog registration (`hit: false`) for `sometimes` and
+        // `reachable` (`must_hit: true`) records a miss so never-reached
+        // properties still appear in coverage reports without failing the run.
+        let catalog_sometimes = r#"{"antithesis_assert":{"hit":false,"must_hit":true,"assert_type":"sometimes","display_type":"Sometimes","condition":false,"id":"rare_path","message":"rare_path"}}"#;
+        assert_eq!(
+            SdkMark::parse(catalog_sometimes),
+            Some(SdkMark::Sometimes {
+                id: "rare_path".into(),
+                hit: false,
+            })
+        );
+        let catalog_reachable = r#"{"antithesis_assert":{"hit":false,"must_hit":true,"assert_type":"reachability","display_type":"Reachable","condition":false,"id":"recovery_done","message":"recovery_done"}}"#;
+        assert_eq!(
+            SdkMark::parse(catalog_reachable),
+            Some(SdkMark::Sometimes {
+                id: "recovery_done".into(),
+                hit: false,
+            })
+        );
 
         // Go no-CGO synthetic degraded-mode property MUST be ignored.
         let go_degraded = r#"{"antithesis_assert":{"hit":true,"must_hit":true,"assert_type":"always","display_type":"Always","condition":false,"id":"Go application under test compiled with CGO enabled","message":"Go application under test compiled with CGO enabled"}}"#;

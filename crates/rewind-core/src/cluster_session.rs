@@ -166,6 +166,7 @@ struct SessionRecorder {
     buffers: Vec<NodeBuffers>,
     signals: Vec<ControlSignal>,
     consumed_signals: BTreeSet<u64>,
+    next_mark_signal_seq: u64,
     echo: bool,
 }
 
@@ -182,6 +183,7 @@ impl SessionRecorder {
             buffers: vec![NodeBuffers::default(); n],
             signals: Vec::new(),
             consumed_signals: BTreeSet::new(),
+            next_mark_signal_seq: MARK_SIGNAL_SEQ_BASE,
             echo,
         }
     }
@@ -209,10 +211,12 @@ impl SessionRecorder {
             .collect()
     }
 
-    fn record_event(&mut self, node: usize, step: u64, record: &[u8]) {
+    /// Records one trace record for `node`. Returns `true` when the record
+    /// synthesized a new Antithesis mark signal.
+    fn record_event(&mut self, node: usize, step: u64, record: &[u8]) -> bool {
         self.node_records[node].push((step, record.to_vec()));
         let Ok(event) = Event::decode(step, record) else {
-            return;
+            return false;
         };
         match &event.kind {
             EventKind::Output { bytes, .. } => {
@@ -224,9 +228,11 @@ impl SessionRecorder {
                         eprintln!("[{name}] {line}");
                     }
                 }
+                false
             }
             EventKind::Console { text } => {
                 self.buffers[node].push_console(text.as_bytes());
+                false
             }
             EventKind::Mark { text } => {
                 self.buffers[node].push_mark(text);
@@ -236,7 +242,8 @@ impl SessionRecorder {
                     self.statuses[node] = Some(status);
                 }
                 if let Some((name, payload)) = event.antithesis_signal() {
-                    let seq = next_mark_signal_seq(&self.signals);
+                    let seq = self.next_mark_signal_seq;
+                    self.next_mark_signal_seq = seq.saturating_add(1);
                     let ns = self.node_slice_ns.get(node).copied().unwrap_or(0);
                     self.record_signal(&ControlSignal {
                         seq,
@@ -247,9 +254,11 @@ impl SessionRecorder {
                         barrier: false,
                         conn_id: None,
                     });
+                    return true;
                 }
+                false
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -312,7 +321,7 @@ impl ClusterObserver for SessionRecorder {
     }
 
     fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
-        self.record_event(node, step, record);
+        let _ = self.record_event(node, step, record);
     }
 
     fn node_serial(&mut self, node: usize, _step: u64, byte: u8) {
@@ -459,9 +468,10 @@ impl ClusterObserver for WaitSignalObserver<'_> {
     }
 
     fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
-        self.rec.record_event(node, step, record);
+        let emitted_signal = self.rec.record_event(node, step, record);
         self.deadlock.note_progress(self.last_ns);
-        if self.matched.is_none()
+        if emitted_signal
+            && self.matched.is_none()
             && let Some(found) =
                 self.rec
                     .try_match_signal(self.names, self.nodes, self.barrier, false)
@@ -1788,6 +1798,7 @@ impl ClusterSession {
             .collect();
         let init_marks = SessionRecorder::rebuild_init_marks(&saved.node_records);
         let node_slice_ns = vec![cluster.cluster_ns(); node_names.len()];
+        let next_mark_signal_seq = next_mark_signal_seq(&saved.signals);
         let recorder = SessionRecorder {
             node_names: node_names.clone(),
             node_records: saved.node_records,
@@ -1798,6 +1809,7 @@ impl ClusterSession {
             buffers: saved.buffers,
             signals: saved.signals,
             consumed_signals: saved.consumed_signals,
+            next_mark_signal_seq,
             echo,
         };
         let prepared = PreparedCluster {
@@ -3203,6 +3215,7 @@ impl ClusterSession {
         self.recorder.buffers = branch.buffers;
         self.recorder.signals = branch.signals;
         self.recorder.consumed_signals = branch.consumed_signals;
+        self.recorder.next_mark_signal_seq = next_mark_signal_seq(&self.recorder.signals);
         self.recorded_faults = branch.recorded_faults;
         self.keyframes = branch.keyframes;
         self.node_kf_parents = branch.node_kf_parents;
