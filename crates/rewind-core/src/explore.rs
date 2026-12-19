@@ -6253,21 +6253,58 @@ fn apply_quiesce_faults(
     Ok(Some(quiesce_at_ns))
 }
 
-/// Replays a standalone [`MinimizedReproducer`] from its embedded cluster
-/// specification, resolved epoch, pinned input hashes, effective timeout,
-/// machine/branch configuration, and lineage steps, returning the observed
-/// [`BranchOutcome`]. Fails closed if required identity fields are missing or
-/// any referenced input image or cluster identity changed since export
-/// (#1569, #1570, #1571, #1584).
-pub fn replay_minimized_reproducer(
+/// Result returned by [`replay_minimized_reproducer_with_record`] (shared by
+/// CLI `rewind cluster replay-repro` and gRPC `ClusterService.ReplayReproducer`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReplayReproducerReport {
+    pub name: String,
+    pub reproduced: bool,
+    pub passed: bool,
+    pub stop: ClusterStop,
+    pub cluster_ns: u64,
+    pub wall_ms: u64,
+    pub failure_reasons: Vec<String>,
+    pub expected_stop: ClusterStop,
+    pub expected_failure_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_run_id: Option<String>,
+}
+
+/// Result returned by [`minimize_reproducer_artifact`] (shared by CLI
+/// `rewind cluster minimize` and gRPC `ClusterService.MinimizeReproducer`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MinimizeReproducerReport {
+    pub name: String,
+    pub original_steps: usize,
+    pub minimized_steps: usize,
+    pub original_mutations: usize,
+    pub minimized_mutations: usize,
+    pub nemesis_materialized_faults: usize,
+    pub trials: usize,
+    pub error_trials: usize,
+    pub incomplete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub elapsed_ms: u64,
+    pub outcome: BranchOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divergence: Option<DivergenceDiff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reproducer_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_run_id: Option<String>,
+}
+
+/// Validates and prepares a [`MinimizedReproducer`]'s pinned cluster template,
+/// failing closed if any referenced input image hash or `base_cluster_id`
+/// drifted since export (#1569, #1570, #1571, #1584).
+fn prepare_verified_reproducer_template(
     home: &Home,
     guest: &Guest,
     repro: &MinimizedReproducer,
-    wall_timeout: Option<Duration>,
-) -> Result<BranchOutcome> {
+    effective_timeout: Option<Duration>,
+) -> Result<(PreparedClusterTemplate, ClusterConfig, u64, Option<u64>)> {
     repro.validate()?;
-    let effective_timeout =
-        wall_timeout.or_else(|| repro.wall_timeout_ms.map(Duration::from_millis));
     let run_opts = ClusterRunOptions {
         seed: repro.seed,
         schedule: 0,
@@ -6365,6 +6402,49 @@ pub fn replay_minimized_reproducer(
         let q = apply_quiesce_faults(&mut base_cfg, root_until_ns, repro.quiesce_ms)?;
         (root_until_ns, q)
     };
+    Ok((template, base_cfg, boot_until_ns, quiesce_at_ns))
+}
+
+fn repro_expected_outcome(repro: &MinimizedReproducer) -> BranchOutcome {
+    let last = repro.lineage.last();
+    BranchOutcome {
+        seed: last.map_or(repro.seed, |s| s.seed),
+        schedule: last.map_or(0, |s| s.schedule),
+        depth: repro.lineage.len().saturating_sub(1),
+        lineage: repro.lineage.clone(),
+        passed: false,
+        stop: repro.stop,
+        cluster_ns: 0,
+        cluster_step: 0,
+        rewind_us: 0,
+        wall_ms: 0,
+        pages_rewritten: 0,
+        features: 0,
+        new_features: 0,
+        at_ms: 0,
+        corpus_entry: None,
+        failure_reasons: repro.failure_reasons.clone(),
+        error: None,
+        budget_cutoff: false,
+    }
+}
+
+/// Replays a standalone [`MinimizedReproducer`] from its embedded cluster
+/// specification, resolved epoch, pinned input hashes, effective timeout,
+/// machine/branch configuration, and lineage steps, returning the observed
+/// [`BranchOutcome`]. Fails closed if required identity fields are missing or
+/// any referenced input image or cluster identity changed since export
+/// (#1569, #1570, #1571, #1584).
+pub fn replay_minimized_reproducer(
+    home: &Home,
+    guest: &Guest,
+    repro: &MinimizedReproducer,
+    wall_timeout: Option<Duration>,
+) -> Result<BranchOutcome> {
+    let effective_timeout =
+        wall_timeout.or_else(|| repro.wall_timeout_ms.map(Duration::from_millis));
+    let (_template, base_cfg, boot_until_ns, quiesce_at_ns) =
+        prepare_verified_reproducer_template(home, guest, repro, effective_timeout)?;
     let (mut warm, _root_step) = WarmCluster::boot(
         base_cfg,
         boot_until_ns,
@@ -6397,6 +6477,239 @@ pub fn replay_minimized_reproducer(
     run.outcome.lineage = repro.lineage.clone();
     run.outcome.depth = repro.lineage.len().saturating_sub(1);
     Ok(run.outcome)
+}
+
+/// Replays a standalone [`MinimizedReproducer`] and optionally records a full
+/// keyframe cluster run when the expected failure reproduces.
+pub fn replay_minimized_reproducer_with_record(
+    home: &Home,
+    guest: &Guest,
+    repro: &MinimizedReproducer,
+    wall_timeout: Option<Duration>,
+    record: bool,
+) -> Result<ReplayReproducerReport> {
+    let effective_timeout =
+        wall_timeout.or_else(|| repro.wall_timeout_ms.map(Duration::from_millis));
+    let (template, base_cfg, boot_until_ns, quiesce_at_ns) =
+        prepare_verified_reproducer_template(home, guest, repro, effective_timeout)?;
+    let (mut warm, _root_step) = WarmCluster::boot(
+        base_cfg,
+        boot_until_ns,
+        repro.warm_until_signal.as_deref(),
+        EdgeBuckets::default(),
+        Vec::new(),
+        None,
+        None,
+    )?;
+    let actual_root_ns = warm.root_ns;
+    if let Some(q) = quiesce_at_ns
+        && actual_root_ns >= q
+    {
+        bail!(
+            "warm signal {:?} fired at {}ms, at or after quiesce start {}ms",
+            repro.warm_until_signal.as_deref().unwrap_or(""),
+            actual_root_ns / 1_000_000,
+            q / 1_000_000
+        );
+    }
+    let raw_steps: Vec<(u64, String)> = repro
+        .lineage
+        .iter()
+        .map(|st| {
+            let b = lineage_step_branch(&repro.branch_template, st);
+            Ok((st.from_ns, serde_json::to_string(&b)?))
+        })
+        .collect::<Result<_>>()?;
+    let timeout_ms = effective_timeout.map(|d| d.as_millis() as u64);
+    let mut run = warm.run(&raw_steps, None, false, timeout_ms, None, None)?;
+    run.outcome.lineage = repro.lineage.clone();
+    run.outcome.depth = repro.lineage.len().saturating_sub(1);
+    let outcome = run.outcome;
+    drop(warm);
+
+    let expected = repro_expected_outcome(repro);
+    let reproduced = outcome_matches_failure(&outcome, &expected);
+    let recorded_run_id = if record && reproduced {
+        record_failing_lineage(
+            home,
+            &template,
+            &repro.branch_template,
+            repro.seed,
+            actual_root_ns,
+            repro.warm_until_signal.as_deref(),
+            repro.quiesce_ms,
+            effective_timeout,
+            &outcome,
+        )?
+    } else {
+        None
+    };
+
+    Ok(ReplayReproducerReport {
+        name: repro.name.clone(),
+        reproduced,
+        passed: outcome.passed,
+        stop: outcome.stop,
+        cluster_ns: outcome.cluster_ns,
+        wall_ms: outcome.wall_ms,
+        failure_reasons: outcome.failure_reasons,
+        expected_stop: repro.stop,
+        expected_failure_reasons: repro.failure_reasons.clone(),
+        recorded_run_id,
+    })
+}
+
+/// Runs standalone post-hoc delta-debugging minimization on an exported
+/// [`MinimizedReproducer`] artifact across a warm OS worker pool, optionally
+/// writing the shrunk artifact atomically to `out_path` and/or recording full
+/// keyframes for replay/inspection.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "standalone reproducer minimization entry point"
+)]
+pub fn minimize_reproducer_artifact(
+    home: &Home,
+    guest: &Guest,
+    repro: &MinimizedReproducer,
+    jobs: usize,
+    max_trials: Option<usize>,
+    wall_timeout: Option<Duration>,
+    out_path: Option<&Path>,
+    record: bool,
+) -> Result<MinimizeReproducerReport> {
+    let min_started = Instant::now();
+    let effective_timeout =
+        wall_timeout.or_else(|| repro.wall_timeout_ms.map(Duration::from_millis));
+    let (template, base_cfg, boot_until_ns, quiesce_at_ns) =
+        prepare_verified_reproducer_template(home, guest, repro, effective_timeout)?;
+
+    let workers = jobs.max(1);
+    let _in_use = home.in_use()?;
+    let mut pool = ExplorePool::spawn_with_signal_and_options(
+        &base_cfg,
+        boot_until_ns,
+        repro.warm_until_signal.clone(),
+        workers,
+        EdgeBuckets::default(),
+        Vec::new(),
+        Some(home.warm_roots()),
+    )?;
+    let actual_root_ns = pool.root_ns();
+    if let Some(q) = quiesce_at_ns
+        && actual_root_ns >= q
+    {
+        bail!(
+            "warm signal {:?} fired at {}ms, at or after quiesce start {}ms",
+            repro.warm_until_signal.as_deref().unwrap_or(""),
+            actual_root_ns / 1_000_000,
+            q / 1_000_000
+        );
+    }
+
+    let expected = repro_expected_outcome(repro);
+    // Verify the artifact reproduces on this pool before minimizing.
+    let initial_eval = pool.run_lineages(
+        std::slice::from_ref(&repro.lineage),
+        &repro.branch_template,
+        effective_timeout,
+    );
+    if let Some(err) = initial_eval.transport_error {
+        bail!("verifying reproducer before minimization: {err}");
+    }
+    let initial_outcome = initial_eval
+        .outcomes
+        .into_iter()
+        .next()
+        .flatten()
+        .context("verifying reproducer before minimization: missing outcome")?;
+    if !outcome_matches_failure(&initial_outcome, &expected) {
+        bail!(
+            "reproducer did not reproduce expected failure before minimization \
+             (expected {:?}: {:?}; got {:?}: {:?})",
+            repro.stop,
+            repro.failure_reasons,
+            initial_outcome.stop,
+            initial_outcome.failure_reasons
+        );
+    }
+
+    let orig_steps = initial_outcome.lineage.len();
+    let orig_mutations = lineage_mutation_count(&initial_outcome.lineage);
+    let budget = max_trials.unwrap_or(MAX_MINIMIZE_TRIALS);
+    let mut min_summary = pool.minimize_failure(
+        &initial_outcome,
+        &repro.branch_template,
+        effective_timeout,
+        budget,
+    );
+    let min_outcome = min_summary.outcome;
+    let node_names: Vec<String> = base_cfg.nodes.iter().map(|n| n.name.clone()).collect();
+    let divergence = if min_summary.error.is_none() {
+        match pool.diff_failure_divergence(
+            &min_outcome,
+            &[],
+            &node_names,
+            &repro.branch_template,
+            effective_timeout,
+        ) {
+            Ok(diff) => diff,
+            Err(err) => {
+                min_summary.incomplete = true;
+                min_summary.error = Some(err.to_string());
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let reproducer_path = if let Some(path) = out_path {
+        let mut updated = repro.clone();
+        updated.root_ns = actual_root_ns;
+        updated.lineage = min_outcome.lineage.clone();
+        updated.stop = min_outcome.stop;
+        updated.failure_reasons = min_outcome.failure_reasons.clone();
+        updated.divergence = divergence.clone();
+        write_reproducer_atomic(path, &updated)?;
+        Some(path.display().to_string())
+    } else {
+        None
+    };
+    drop(pool);
+
+    let recorded_run_id = if record {
+        record_failing_lineage(
+            home,
+            &template,
+            &repro.branch_template,
+            repro.seed,
+            actual_root_ns,
+            repro.warm_until_signal.as_deref(),
+            repro.quiesce_ms,
+            effective_timeout,
+            &min_outcome,
+        )?
+    } else {
+        None
+    };
+
+    Ok(MinimizeReproducerReport {
+        name: repro.name.clone(),
+        original_steps: orig_steps,
+        minimized_steps: min_outcome.lineage.len(),
+        original_mutations: orig_mutations,
+        minimized_mutations: lineage_mutation_count(&min_outcome.lineage),
+        nemesis_materialized_faults: min_summary.nemesis_materialized_faults,
+        trials: min_summary.trials,
+        error_trials: min_summary.error_trials,
+        incomplete: min_summary.incomplete,
+        error: min_summary.error,
+        elapsed_ms: min_started.elapsed().as_millis() as u64,
+        outcome: min_outcome,
+        divergence,
+        reproducer_path,
+        recorded_run_id,
+    })
 }
 
 /// Completed outcomes and optional worker transport error from evaluating one
@@ -7613,8 +7926,14 @@ pub struct ExploreSpecOptions {
     /// Minimize the first failing lineage on the warm worker pool and compute
     /// its passing-sibling divergence diff.
     pub minimize: bool,
-    /// Optional host path to atomically export the minimized reproducer JSON.
+    /// Optional host path to atomically export the minimized reproducer JSON
+    /// (implies `minimize`).
     pub minimize_out: Option<PathBuf>,
+    /// Optional host path to atomically export the first failing branch as a
+    /// standalone reproducer JSON without requiring inline minimization (so it
+    /// can be replayed or minimized later via `rewind cluster replay-repro` /
+    /// `rewind cluster minimize`).
+    pub repro_out: Option<PathBuf>,
     pub wall_timeout: Option<Duration>,
     /// Guest binaries (host paths) whose `rewind_sites` sections list every
     /// probe they have, so the report can name the ones no run reached.
@@ -7754,6 +8073,10 @@ pub struct ExploreReport {
     /// circuit breaker (for example, a broken test harness failing every run).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aborted_reason: Option<String>,
+    /// Path to an exported standalone reproducer JSON written by `--repro-out`
+    /// or `--minimize-out`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reproducer_path: Option<String>,
     pub recorded_run_id: Option<String>,
     pub growth: Vec<GrowthPoint>,
     pub corpus: Vec<CorpusEntry>,
@@ -7827,6 +8150,11 @@ fn record_failing_lineage(
     fail: &BranchOutcome,
 ) -> Result<Option<String>> {
     let mut base_prep = template.materialize(seed, 0, 0..u64::MAX, false, false, false)?;
+    base_prep.manifest.explore_branch = Some(rewind_trace::cluster::ExploreBranchMeta {
+        seed: fail.seed,
+        schedule: fail.schedule,
+        depth: fail.depth,
+    });
     let quiesce_at_ns = if warm_until_signal.is_some() {
         apply_quiesce_faults(&mut base_prep.cluster_config, 0, quiesce_ms)?
     } else {
@@ -8140,6 +8468,50 @@ pub fn explore_cluster_spec(
     } else {
         None
     };
+    let exported_reproducer_path = if let Some(out_path) = opts.repro_out.as_ref() {
+        let target_outcome = minimized_failure
+            .as_ref()
+            .map(|m| &m.outcome)
+            .or(first_failure.as_ref());
+        if let Some(target) = target_outcome {
+            let canonical_spec_dir =
+                std::fs::canonicalize(spec_dir).unwrap_or_else(|_| spec_dir.to_path_buf());
+            let repro = MinimizedReproducer {
+                format_version: MINIMIZED_REPRODUCER_VERSION,
+                name: spec.name.clone(),
+                spec: spec.clone(),
+                spec_dir: canonical_spec_dir.display().to_string(),
+                spec_source: spec_source.to_string(),
+                warm_ms: effective_warm_ms,
+                warm_until_signal: opts.warm_until_signal.clone(),
+                quiesce_ms: opts.quiesce_ms,
+                root_ns: actual_root_ns,
+                seed: opts.seed,
+                epoch: template.base_manifest().epoch,
+                cpu: opts.cpu,
+                clock: opts.clock,
+                mem_mib_override: opts.mem_mib_override,
+                cores_override: opts.cores_override,
+                max_virtual_ms_override: opts.max_virtual_ms_override,
+                wall_timeout_ms: opts.wall_timeout.map(|d| d.as_millis() as u64),
+                base_cluster_id: template.base_id().as_str().to_string(),
+                node_inputs: ReproducerNodeInput::from_manifest(template.base_manifest()),
+                branch_template: branch_template.clone(),
+                lineage: target.lineage.clone(),
+                stop: target.stop,
+                failure_reasons: target.failure_reasons.clone(),
+                divergence: minimized_failure.as_ref().and_then(|m| m.divergence.clone()),
+            };
+            write_reproducer_atomic(out_path, &repro)?;
+            Some(out_path.display().to_string())
+        } else {
+            None
+        }
+    } else {
+        minimized_failure
+            .as_ref()
+            .and_then(|m| m.reproducer_path.clone())
+    };
     drop(pool);
 
     let total_branches = found.outcomes.len();
@@ -8237,6 +8609,7 @@ pub fn explore_cluster_spec(
         errors,
         first_error,
         aborted_reason: found.aborted_reason,
+        reproducer_path: exported_reproducer_path,
         recorded_run_id,
         growth: found.growth,
         corpus: found.corpus,

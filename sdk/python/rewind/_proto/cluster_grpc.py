@@ -207,6 +207,14 @@ class ClusterServiceBase(abc.ABC):
         pass
 
     @abc.abstractmethod
+    async def ReplayReproducer(self, stream: 'grpclib.server.Stream[cluster_pb2.ReplayReproducerRequest, cluster_pb2.JsonResponse]') -> None:
+        pass
+
+    @abc.abstractmethod
+    async def MinimizeReproducer(self, stream: 'grpclib.server.Stream[cluster_pb2.MinimizeReproducerRequest, cluster_pb2.JsonResponse]') -> None:
+        pass
+
+    @abc.abstractmethod
     async def ListClusters(self, stream: 'grpclib.server.Stream[cluster_pb2.Empty, cluster_pb2.JsonResponse]') -> None:
         pass
 
@@ -542,6 +550,18 @@ class ClusterServiceBase(abc.ABC):
                 self.Explore,
                 grpclib.const.Cardinality.UNARY_UNARY,
                 cluster_pb2.ExploreRequest,
+                cluster_pb2.JsonResponse,
+            ),
+            '/rewind.cluster.v1.ClusterService/ReplayReproducer': grpclib.const.Handler(
+                self.ReplayReproducer,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                cluster_pb2.ReplayReproducerRequest,
+                cluster_pb2.JsonResponse,
+            ),
+            '/rewind.cluster.v1.ClusterService/MinimizeReproducer': grpclib.const.Handler(
+                self.MinimizeReproducer,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                cluster_pb2.MinimizeReproducerRequest,
                 cluster_pb2.JsonResponse,
             ),
             '/rewind.cluster.v1.ClusterService/ListClusters': grpclib.const.Handler(
@@ -908,6 +928,18 @@ class ClusterServiceStub:
             channel,
             '/rewind.cluster.v1.ClusterService/Explore',
             cluster_pb2.ExploreRequest,
+            cluster_pb2.JsonResponse,
+        )
+        self.ReplayReproducer = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/rewind.cluster.v1.ClusterService/ReplayReproducer',
+            cluster_pb2.ReplayReproducerRequest,
+            cluster_pb2.JsonResponse,
+        )
+        self.MinimizeReproducer = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/rewind.cluster.v1.ClusterService/MinimizeReproducer',
+            cluster_pb2.MinimizeReproducerRequest,
             cluster_pb2.JsonResponse,
         )
         self.ListClusters = grpclib.client.UnaryUnaryMethod(

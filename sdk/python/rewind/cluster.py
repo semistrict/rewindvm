@@ -276,6 +276,7 @@ class ClusterInspection:
             Union[Tuple[str, int], Tuple[str, int, int], Dict[str, Any]]
         ] = (),
         bind: str = "127.0.0.1",
+        keep_alive: bool = False,
         grpc_client: Optional[AsyncGrpcClient] = None,
         rewind_bin: Optional[str] = None,
         target: Optional[str] = None,
@@ -286,6 +287,7 @@ class ClusterInspection:
         self._specs = [_normalize_forward_spec(f) for f in forward]
         self._at_ms_req = int(at_ms)
         self._bind = bind
+        self._keep_alive = bool(keep_alive)
         self._owns_client = grpc_client is None
         if dedicated:
             resolved_target = None
@@ -319,6 +321,7 @@ class ClusterInspection:
             at_ms=self._at_ms_req,
             forwards=self._specs,
             bind=self._bind,
+            keep_alive=self._keep_alive,
         )
         if self._cluster_ref is not None:
             req.cluster = self._cluster_ref
@@ -1600,12 +1603,14 @@ class Cluster:
         at_ms: int = 0,
         cluster: Optional[str] = None,
         bind: str = "127.0.0.1",
+        keep_alive: bool = False,
     ) -> Dict[str, Any]:
         """Opens a read-only in-memory fork of a recorded cluster at ``at_ms``."""
         req = cluster_pb2.OpenInspectionRequest(
             at_ms=int(at_ms),
             forwards=[_normalize_forward_spec(f) for f in forward],
             bind=bind,
+            keep_alive=bool(keep_alive),
         )
         resolved_cluster = self._resolve_cluster(cluster)
         if resolved_cluster is not None:
@@ -1638,6 +1643,7 @@ class Cluster:
             Union[Tuple[str, int], Tuple[str, int, int], Dict[str, Any]]
         ] = (),
         bind: str = "127.0.0.1",
+        keep_alive: bool = False,
     ) -> ClusterInspection:
         """Opens a read-only inspection fork reusing this controller's gRPC connection."""
         return ClusterInspection(
@@ -1645,6 +1651,7 @@ class Cluster:
             at_ms=at_ms,
             forward=forward,
             bind=bind,
+            keep_alive=keep_alive,
             grpc_client=self._grpc,
         )
 
@@ -1658,6 +1665,7 @@ class Cluster:
             Union[Tuple[str, int], Tuple[str, int, int], Dict[str, Any]]
         ] = (),
         bind: str = "127.0.0.1",
+        keep_alive: bool = False,
         rewind_bin: Optional[str] = None,
         target: Optional[str] = None,
         socket_path: Optional[str] = None,
@@ -1682,6 +1690,7 @@ class Cluster:
             at_ms=at_ms,
             forward=forward,
             bind=bind,
+            keep_alive=keep_alive,
             rewind_bin=rewind_bin,
             target=target,
             socket_path=socket_path,
@@ -2024,6 +2033,7 @@ class Cluster:
         record_failure: bool = False,
         minimize: bool = False,
         minimize_out: Optional[Union[str, os.PathLike[str]]] = None,
+        repro_out: Optional[Union[str, os.PathLike[str]]] = None,
         wall_timeout_ms: Optional[int] = None,
         sites_from: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
     ) -> Dict[str, Any]:
@@ -2140,6 +2150,8 @@ class Cluster:
             )
         if minimize_out is not None:
             params["minimize_out"] = self._host_path(minimize_out)
+        if repro_out is not None:
+            params["repro_out"] = self._host_path(repro_out)
         if wall_timeout_ms is not None:
             params["wall_timeout_ms"] = int(wall_timeout_ms)
         if sites_from:
@@ -2151,6 +2163,51 @@ class Cluster:
                 cluster_pb2.ExploreRequest(params_json=json.dumps(params))
             )
         )
+        return json.loads(resp.json)
+
+    async def replay_reproducer(
+        self,
+        path: Union[str, os.PathLike[str]],
+        *,
+        record: bool = False,
+        wall_timeout_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Replays an exported ``MinimizedReproducer`` JSON artifact and
+        optionally records full keyframes when the expected failure reproduces."""
+        req = cluster_pb2.ReplayReproducerRequest(
+            path=self._host_path(path),
+            record=bool(record),
+        )
+        if wall_timeout_ms is not None:
+            req.wall_timeout_ms = int(wall_timeout_ms)
+        resp = await self._grpc.invoke(lambda s: s.ReplayReproducer(req))
+        return json.loads(resp.json)
+
+    async def minimize_reproducer(
+        self,
+        path: Union[str, os.PathLike[str]],
+        *,
+        out_path: Optional[Union[str, os.PathLike[str]]] = None,
+        jobs: Optional[int] = None,
+        max_trials: Optional[int] = None,
+        wall_timeout_ms: Optional[int] = None,
+        record: bool = False,
+    ) -> Dict[str, Any]:
+        """Minimizes an exported ``MinimizedReproducer`` JSON artifact post-hoc
+        across a warm worker pool."""
+        req = cluster_pb2.MinimizeReproducerRequest(
+            path=self._host_path(path),
+            record=bool(record),
+        )
+        if out_path is not None:
+            req.out_path = self._host_path(out_path)
+        if jobs is not None:
+            req.jobs = int(jobs)
+        if max_trials is not None:
+            req.max_trials = int(max_trials)
+        if wall_timeout_ms is not None:
+            req.wall_timeout_ms = int(wall_timeout_ms)
+        resp = await self._grpc.invoke(lambda s: s.MinimizeReproducer(req))
         return json.loads(resp.json)
 
     async def finish(

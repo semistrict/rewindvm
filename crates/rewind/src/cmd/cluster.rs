@@ -45,6 +45,11 @@ pub(crate) enum ClusterAction {
     Run(ClusterRunArgs),
     /// Replay a recorded cluster run standalone and verify every node and network event matches.
     Replay(ClusterReplayArgs),
+    /// Replay an exported standalone reproducer JSON artifact (from `explore --repro-out` or `--minimize-out`).
+    #[command(name = "replay-repro")]
+    ReplayRepro(ClusterReplayReproArgs),
+    /// Delta-debug an exported reproducer JSON artifact post-hoc across a warm worker pool.
+    Minimize(ClusterMinimizeArgs),
     /// Fork a recorded cluster run from a virtual timestamp under another schedule or seed.
     Fork(ClusterForkArgs),
     /// List recorded cluster runs.
@@ -315,6 +320,11 @@ pub(crate) struct ClusterExploreArgs {
     /// Write the minimized reproducer JSON artifact to this path (implies `--minimize`).
     #[arg(long = "minimize-out", value_name = "PATH")]
     pub(crate) minimize_out: Option<PathBuf>,
+    /// Export the first failing branch as a standalone reproducer JSON artifact
+    /// without running inline minimization (can be replayed or minimized later
+    /// with `rewind cluster replay-repro` / `rewind cluster minimize`).
+    #[arg(long = "repro-out", value_name = "PATH")]
+    pub(crate) repro_out: Option<PathBuf>,
     /// Per-branch host wall-clock timeout in seconds.
     #[arg(long)]
     pub(crate) timeout: Option<u64>,
@@ -348,6 +358,45 @@ pub(crate) struct ClusterReplayArgs {
     /// Where to compare machine & switch state (`every`, `last`, or `none`).
     #[arg(long, value_enum, default_value_t = MachineArg::Every)]
     pub(crate) machine: MachineArg,
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct ClusterReplayReproArgs {
+    /// Path to an exported MinimizedReproducer JSON artifact.
+    pub(crate) path: PathBuf,
+    /// Record full keyframes into `$REWIND_HOME/clusters/` when the failure reproduces.
+    #[arg(long)]
+    pub(crate) record: bool,
+    /// Host wall-clock timeout in seconds (overrides the artifact's saved timeout).
+    #[arg(long)]
+    pub(crate) timeout: Option<u64>,
+    /// Print the replay report as JSON on stdout.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct ClusterMinimizeArgs {
+    /// Path to an exported MinimizedReproducer JSON artifact.
+    pub(crate) path: PathBuf,
+    /// Write the newly minimized reproducer JSON artifact atomically to this path.
+    #[arg(short, long, value_name = "PATH")]
+    pub(crate) out: Option<PathBuf>,
+    /// Number of parallel warm OS worker processes (defaults to `host_cpus / node_count`).
+    #[arg(long, short)]
+    pub(crate) jobs: Option<usize>,
+    /// Maximum candidate trials during delta-debugging (defaults to 64).
+    #[arg(long = "max-trials", value_name = "N")]
+    pub(crate) max_trials: Option<usize>,
+    /// Per-trial host wall-clock timeout in seconds.
+    #[arg(long)]
+    pub(crate) timeout: Option<u64>,
+    /// Record full keyframes for the minimized failing lineage.
+    #[arg(long)]
+    pub(crate) record: bool,
+    /// Print the minimization report as JSON on stdout.
     #[arg(long)]
     pub(crate) json: bool,
 }
@@ -509,6 +558,10 @@ pub(crate) struct ClusterInspectArgs {
     /// Host IP address to bind listeners on (default `127.0.0.1`).
     #[arg(long, default_value = "127.0.0.1", value_name = "IP")]
     pub(crate) bind: std::net::IpAddr,
+    /// Keep service nodes running on forwarded ports even if driver nodes exit
+    /// shortly after `--at-ms`.
+    #[arg(long = "keep-alive")]
+    pub(crate) keep_alive: bool,
     /// Print bound endpoints as one JSON line on stdout once ready.
     #[arg(long)]
     pub(crate) json: bool,
@@ -576,6 +629,8 @@ impl ClusterArgs {
                 | ClusterAction::Check(_)
                 | ClusterAction::Explore(_)
                 | ClusterAction::Replay(_)
+                | ClusterAction::ReplayRepro(_)
+                | ClusterAction::Minimize(_)
                 | ClusterAction::Fork(_)
                 | ClusterAction::Pcap(_)
                 | ClusterAction::Video(_)
@@ -592,6 +647,8 @@ pub(crate) fn dispatch(home: &Home, args: ClusterArgs) -> Result<ExitCode> {
         ClusterAction::Explore(a) => cmd_explore(home, *a),
         ClusterAction::Run(a) => cmd_run(home, a),
         ClusterAction::Replay(a) => cmd_replay(home, a),
+        ClusterAction::ReplayRepro(a) => cmd_replay_repro(home, a),
+        ClusterAction::Minimize(a) => cmd_minimize(home, a),
         ClusterAction::Fork(a) => cmd_fork(home, a),
         ClusterAction::Ls(a) => cmd_ls(home, a),
         ClusterAction::Show(a) => cmd_show(home, a),
@@ -1217,6 +1274,7 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         record_failure: args.record_failure,
         minimize: args.minimize,
         minimize_out: args.minimize_out.clone(),
+        repro_out: args.repro_out.clone(),
         wall_timeout: args.timeout.map(Duration::from_secs),
         sites_from: args.sites_from.clone(),
     };
@@ -1569,6 +1627,101 @@ fn cmd_replay(home: &Home, args: ClusterReplayArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn cmd_replay_repro(home: &Home, args: ClusterReplayReproArgs) -> Result<ExitCode> {
+    rewind_vmm::kvm::open()?;
+    let guest = Guest::from_env()?;
+    let repro = rewind_core::explore::MinimizedReproducer::load(&args.path)?;
+    let report = rewind_core::explore::replay_minimized_reproducer_with_record(
+        home,
+        &guest,
+        &repro,
+        args.timeout.map(Duration::from_secs),
+        args.record,
+    )?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let status = if report.reproduced {
+            "REPRODUCED"
+        } else if report.passed {
+            "PASSED (did not reproduce expected failure)"
+        } else {
+            "DIFFERENT FAILURE"
+        };
+        println!(
+            "reproducer {} ({}): {status} at {:.1}ms VT (wall {}ms)",
+            args.path.display(),
+            report.name,
+            report.cluster_ns as f64 / 1_000_000.0,
+            report.wall_ms,
+        );
+        for r in &report.failure_reasons {
+            println!("  reason: {r}");
+        }
+        if let Some(id) = &report.recorded_run_id {
+            println!("  recorded: {id} (inspect with `rewind cluster show {id}` or `rewind cluster replay {id}`)");
+        }
+    }
+    if report.reproduced {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(exit::DIFFERS))
+    }
+}
+
+fn cmd_minimize(home: &Home, args: ClusterMinimizeArgs) -> Result<ExitCode> {
+    rewind_vmm::kvm::open()?;
+    let guest = Guest::from_env()?;
+    let repro = rewind_core::explore::MinimizedReproducer::load(&args.path)?;
+    let default_jobs = rewind_core::explore::default_explore_jobs(repro.spec.nodes.len());
+    let jobs = args.jobs.unwrap_or(default_jobs).max(1);
+    let report = rewind_core::explore::minimize_reproducer_artifact(
+        home,
+        &guest,
+        &repro,
+        jobs,
+        args.max_trials,
+        args.timeout.map(Duration::from_secs),
+        args.out.as_deref(),
+        args.record,
+    )?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let status = if report.incomplete {
+            " (incomplete)"
+        } else {
+            ""
+        };
+        println!(
+            "minimized {} ({}) in {}ms ({} trials, {} errors{status}):",
+            args.path.display(),
+            report.name,
+            report.elapsed_ms,
+            report.trials,
+            report.error_trials,
+        );
+        println!(
+            "  steps: {} -> {}, mutations: {} -> {} (materialized {} nemesis faults)",
+            report.original_steps,
+            report.minimized_steps,
+            report.original_mutations,
+            report.minimized_mutations,
+            report.nemesis_materialized_faults,
+        );
+        if let Some(path) = &report.reproducer_path {
+            println!("  wrote: {path}");
+        }
+        if let Some(id) = &report.recorded_run_id {
+            println!("  recorded: {id}");
+        }
+        if let Some(err) = &report.error {
+            eprintln!("  warning: {err}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn cmd_fork(home: &Home, args: ClusterForkArgs) -> Result<ExitCode> {
     rewind_vmm::kvm::open()?;
     let parent = ClusterRun::find(home, &args.cluster)?;
@@ -1839,8 +1992,14 @@ fn cmd_inspect(home: &Home, args: ClusterInspectArgs) -> Result<ExitCode> {
         .collect::<Result<Vec<_>>>()?;
 
     let run = ClusterRun::find(home, &args.cluster)?;
-    let (mut cluster, mut bridge, ready) =
-        run.prepare_forward(home, args.at_ms, None, args.bind, &specs)?;
+    let (mut cluster, mut bridge, ready) = run.prepare_forward_with_options(
+        home,
+        args.at_ms,
+        None,
+        args.bind,
+        &specs,
+        args.keep_alive,
+    )?;
 
     if args.json {
         println!("{}", serde_json::to_string(&ready)?);
@@ -2026,6 +2185,12 @@ fn print_cluster_summary(run: &ClusterRun) {
         m.schedule,
         m.stop_when
     );
+    if let Some(br) = &m.explore_branch {
+        println!(
+            "  branch:  seed={}  schedule={}  depth={}",
+            br.seed, br.schedule, br.depth
+        );
+    }
     if let Some(o) = &m.outcome {
         println!(
             "  virtual: {:.3}ms  wall: {}ms  stop: {}  frames: {} tx / {} delivered / {} dropped / {} dup",
