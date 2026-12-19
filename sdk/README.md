@@ -106,7 +106,9 @@ module's run, and the binary's pc-table names it. The counter space holds
 about four million edges.
 
 For Go services (both `CGO_ENABLED=0` and `CGO_ENABLED=1`), build with
-`go build -cover -covermode=atomic` and add a single blank import to `main`:
+`go build -cover -covermode=atomic -coverpkg=./...` (so every package in
+the module is instrumented alongside `main`) and add a single blank import
+to `main`:
 
 ```go
 import _ "github.com/fzakaria/rewindvm/sdk/go/autocov"

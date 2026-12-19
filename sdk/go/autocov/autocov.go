@@ -4,7 +4,7 @@
 // Rewind's `/dev/rewind-cov` shared coverage region at process startup.
 //
 // Add a single blank import to any Go service main package and build with
-// `go build -cover -covermode=atomic`:
+// `go build -cover -covermode=atomic -coverpkg=./...`:
 //
 //	import _ "github.com/fzakaria/rewindvm/sdk/go/autocov"
 //

@@ -49,7 +49,9 @@ func main() {
 		_ = f.Close()
 		break
 	}
-	n, err := rewind.FlushCoverage()
-	fmt.Printf("go-cov-ready counters=%d err=%v\n", n, err)
+	// Do NOT call rewind.FlushCoverage() explicitly here: verify that the
+	// blank `autocov` import alone bridges `-cover` counters after Go's main
+	// coverage init hook runs.
+	fmt.Println("go-cov-ready")
 	time.Sleep(10 * time.Second)
 }

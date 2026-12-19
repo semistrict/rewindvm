@@ -467,13 +467,14 @@ func flushCoverageToRegion(region []byte, tableLen uint32, writeCounters func(io
 // basic-block counters into /dev/rewind-cov every interval (defaulting to 25ms
 // when interval <= 0), returning a stop function that performs one final flush.
 //
-// Outside Rewind (or if the binary was not built with `go build -cover`), it
-// returns a no-op stop function without spawning a goroutine.
+// Safe to call from package init() (such as github.com/fzakaria/rewindvm/sdk/go/autocov):
+// Go runs imported package init() functions before main's synthetic coverage
+// initialization hook, so StartCoverage defers the first WriteCounters check
+// to the background goroutine and exits cleanly if the binary was not built
+// with `-cover -covermode=atomic`. Outside Rewind, it returns a no-op stop
+// function without spawning a goroutine.
 func StartCoverage(interval time.Duration) func() {
 	if covMap() == nil {
-		return func() {}
-	}
-	if _, err := FlushCoverage(); err != nil {
 		return func() {}
 	}
 	if interval <= 0 {
@@ -492,10 +493,25 @@ func StartCoverage(interval time.Duration) func() {
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		everSucceeded := false
+		consecutiveFailures := 0
 		for {
 			select {
 			case <-ticker.C:
-				_, _ = FlushCoverage()
+				if _, err := FlushCoverage(); err == nil {
+					everSucceeded = true
+					consecutiveFailures = 0
+				} else if !everSucceeded {
+					consecutiveFailures++
+					if consecutiveFailures >= 3 {
+						goCovStartMu.Lock()
+						if goCovStopCh == stopCh {
+							goCovStopCh = nil
+						}
+						goCovStartMu.Unlock()
+						return
+					}
+				}
 			case <-stopCh:
 				_, _ = FlushCoverage()
 				return
