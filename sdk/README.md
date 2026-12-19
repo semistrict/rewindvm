@@ -119,6 +119,22 @@ reading Go's live basic-block counters via `runtime/coverage.WriteCounters`
 and writing them straight into `/dev/rewind-cov` with no VM exits. Outside
 Rewind or without `-cover -covermode=atomic`, it is a no-op.
 
+### Antithesis Go SDK bridge
+
+Go services that already embed `github.com/antithesishq/antithesis-sdk-go`
+assertions (`assert`, `lifecycle`, `random`) can route them straight into
+Rewind with a single `go.mod` `replace` directive and zero edits to target
+source files:
+
+```go
+replace github.com/antithesishq/antithesis-sdk-go => /path/to/rewindvm/sdk/go/antithesis-sdk-go
+```
+
+`assert.Always`, `AlwaysOrUnreachable`, `Sometimes`, `Reachable`, and
+`Unreachable` forward to `/dev/rewind` with zero external module dependencies.
+`lifecycle.SetupComplete` emits the `setup_complete` control signal, pairing
+directly with `rewind cluster explore --warm-until-signal setup_complete`.
+
 ## The region's layout
 
 A library for another language maps the first 64 KiB of `/dev/rewind-cov`

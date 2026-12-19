@@ -57,6 +57,37 @@ pub(crate) enum ArchiveFormat {
     Tar,
 }
 
+/// Detects when a user passes a recorded cluster node directory directly
+/// (`<home>/clusters/<id>/nodes/<name>`) without `--node` and rewrites it to
+/// `(cluster_dir, Some(node_name))` so `cat`, `files`, and `shell` replay the
+/// node inside its cluster switch instead of failing standalone replay.
+fn resolve_cluster_node_selector(run: String, node: Option<String>) -> (String, Option<String>) {
+    if node.is_some() {
+        return (run, node);
+    }
+    let path = std::path::Path::new(&run);
+    let candidate = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let Some(node_name) = candidate.file_name().and_then(|s| s.to_str()) else {
+        return (run, None);
+    };
+    let Some(nodes_dir) = candidate.parent() else {
+        return (run, None);
+    };
+    if nodes_dir.file_name().and_then(|s| s.to_str()) != Some("nodes") {
+        return (run, None);
+    }
+    let Some(cluster_dir) = nodes_dir.parent() else {
+        return (run, None);
+    };
+    if cluster_dir.join("cluster.json").is_file() {
+        return (
+            cluster_dir.to_string_lossy().into_owned(),
+            Some(node_name.to_string()),
+        );
+    }
+    (run, None)
+}
+
 pub(crate) fn cat(home: &Home, args: CatArgs) -> Result<ExitCode> {
     let CatArgs {
         run,
@@ -66,6 +97,7 @@ pub(crate) fn cat(home: &Home, args: CatArgs) -> Result<ExitCode> {
         archive,
         node,
     } = args;
+    let (run, node) = resolve_cluster_node_selector(run, node);
     if let Some(node_name) = node {
         if archive.is_some() {
             bail!("--archive is not yet supported with --node");
@@ -249,6 +281,7 @@ pub(crate) fn files(home: &Home, args: FilesArgs) -> Result<ExitCode> {
         json,
         node,
     } = args;
+    let (run, node) = resolve_cluster_node_selector(run, node);
     let paint = crate::color::stderr();
     let (bytes, resolved_step) = if let Some(node_name) = node {
         let cluster = rewind_core::cluster::ClusterRun::find(home, &run)?;
@@ -405,6 +438,7 @@ pub(crate) fn shell(home: &Home, args: ShellArgs) -> Result<ExitCode> {
     use std::io::Write;
     use std::os::fd::AsRawFd;
 
+    let (run, node) = resolve_cluster_node_selector(run, node);
     if let Some(node_name) = node {
         rewind_vmm::kvm::open()?;
         let cluster = rewind_core::cluster::ClusterRun::find(home, &run)?;
@@ -813,5 +847,44 @@ mod tests {
         assert_eq!(root_name(".."), UNNAMED_ROOT);
         assert_eq!(entries(1), "1 entry");
         assert_eq!(entries(3), "3 entries");
+    }
+
+    #[test]
+    fn resolve_cluster_node_selector_detects_cluster_node_subdirs() {
+        let base = std::env::temp_dir().join(format!(
+            "rewind-inspect-cluster-sel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let cluster_dir = base.join("clusters").join("abcdef0123456789");
+        let node_dir = cluster_dir.join("nodes").join("n2");
+        let standalone_dir = base.join("runs").join("fedcba9876543210");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        std::fs::create_dir_all(&standalone_dir).unwrap();
+        std::fs::write(cluster_dir.join("cluster.json"), b"{}").unwrap();
+
+        let (resolved_run, resolved_node) =
+            resolve_cluster_node_selector(node_dir.to_string_lossy().into_owned(), None);
+        assert_eq!(
+            std::fs::canonicalize(&resolved_run).unwrap(),
+            std::fs::canonicalize(&cluster_dir).unwrap()
+        );
+        assert_eq!(resolved_node.as_deref(), Some("n2"));
+
+        // Explicit --node is preserved unchanged.
+        let (kept_run, kept_node) = resolve_cluster_node_selector(
+            "abcdef0123456789".to_string(),
+            Some("n1".to_string()),
+        );
+        assert_eq!(kept_run, "abcdef0123456789");
+        assert_eq!(kept_node.as_deref(), Some("n1"));
+
+        // Standalone run directory without cluster.json is untouched.
+        let (st_run, st_node) =
+            resolve_cluster_node_selector(standalone_dir.to_string_lossy().into_owned(), None);
+        assert_eq!(st_run, standalone_dir.to_string_lossy());
+        assert_eq!(st_node, None);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
