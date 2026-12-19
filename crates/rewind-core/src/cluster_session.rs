@@ -4128,6 +4128,7 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> rewind_trace::cluste
         trace_hash: None,
         probes: BTreeMap::new(),
         buggify_sites: BTreeMap::new(),
+        explore_branch: None,
         recorded_by: "test".to_string(),
     }
 }

@@ -39,7 +39,10 @@ use crate::cluster::{
 use crate::cluster_session::{
     ClusterSession, LogStream, files_result_from_inspection,
 };
-use crate::explore::{ExploreSpecOptions, explore_cluster_spec};
+use crate::explore::{
+    ExploreSpecOptions, MinimizedReproducer, default_explore_jobs, explore_cluster_spec,
+    minimize_reproducer_artifact, replay_minimized_reproducer_with_record,
+};
 use crate::forward::{ChannelMsg, ForwardSpec, IncomingChannel, run_forward_loop};
 use crate::home::{Guest, Home};
 use crate::inspect::{Inspection, cat_on_machine, list_on_machine};
@@ -789,6 +792,8 @@ enum WorkerOp {
     Rewind(RewindRequest),
     RunSpec(RunSpecRequest),
     Explore(ExploreRequest),
+    ReplayReproducer(ReplayReproducerRequest),
+    MinimizeReproducer(MinimizeReproducerRequest),
     ListClusters,
     ShowCluster(OptionalClusterRequest),
     RemoveClusters(RemoveClustersRequest),
@@ -1010,6 +1015,7 @@ struct ExploreParams {
     #[serde(default)]
     minimize: bool,
     minimize_out: Option<PathBuf>,
+    repro_out: Option<PathBuf>,
     wall_timeout_ms: Option<u64>,
     #[serde(default)]
     sites_from: Vec<PathBuf>,
@@ -2168,7 +2174,7 @@ fn handle_worker_op(
                 let src = serde_json::to_string(&spec)?;
                 (spec, defaults.workdir.clone(), src)
             };
-            let default_jobs = crate::explore::default_explore_jobs(spec_file.nodes.len());
+            let default_jobs = default_explore_jobs(spec_file.nodes.len());
             let jobs = params.jobs.unwrap_or(default_jobs).max(1);
             let jitter_ns = params
                 .jitter_us
@@ -2208,6 +2214,7 @@ fn handle_worker_op(
                 record_failure: params.record_failure,
                 minimize: params.minimize,
                 minimize_out: params.minimize_out.map(|p| resolve_path(p, defaults)),
+                repro_out: params.repro_out.map(|p| resolve_path(p, defaults)),
                 wall_timeout: params.wall_timeout_ms.map(Duration::from_millis),
                 sites_from: params
                     .sites_from
@@ -2223,6 +2230,44 @@ fn handle_worker_op(
                 &spec_source,
                 &opts,
                 |_| {},
+            )?;
+            Ok(WorkerResp::Json(serde_json::to_string(&report)?))
+        }
+        WorkerOp::ReplayReproducer(p) => {
+            if p.path.trim().is_empty() {
+                bail!("ReplayReproducer requires a non-empty reproducer path");
+            }
+            let path = resolve_path(PathBuf::from(p.path), defaults);
+            let repro = MinimizedReproducer::load(&path)?;
+            let report = replay_minimized_reproducer_with_record(
+                &defaults.home,
+                &defaults.guest,
+                &repro,
+                p.wall_timeout_ms.map(Duration::from_millis),
+                p.record,
+            )?;
+            Ok(WorkerResp::Json(serde_json::to_string(&report)?))
+        }
+        WorkerOp::MinimizeReproducer(p) => {
+            if p.path.trim().is_empty() {
+                bail!("MinimizeReproducer requires a non-empty reproducer path");
+            }
+            let path = resolve_path(PathBuf::from(p.path), defaults);
+            let repro = MinimizedReproducer::load(&path)?;
+            let jobs = p
+                .jobs
+                .map(|j| (j as usize).max(1))
+                .unwrap_or_else(|| default_explore_jobs(repro.spec.nodes.len()));
+            let out_path = p.out_path.map(|o| resolve_path(PathBuf::from(o), defaults));
+            let report = minimize_reproducer_artifact(
+                &defaults.home,
+                &defaults.guest,
+                &repro,
+                jobs,
+                p.max_trials.map(|m| m as usize),
+                p.wall_timeout_ms.map(Duration::from_millis),
+                out_path.as_deref(),
+                p.record,
             )?;
             Ok(WorkerResp::Json(serde_json::to_string(&report)?))
         }
@@ -2730,6 +2775,22 @@ impl ClusterService for ClusterGrpcService {
         self.call_json(WorkerOp::Explore(req.into_inner())).await
     }
 
+    async fn replay_reproducer(
+        &self,
+        req: Request<ReplayReproducerRequest>,
+    ) -> std::result::Result<Response<JsonResponse>, Status> {
+        self.call_json(WorkerOp::ReplayReproducer(req.into_inner()))
+            .await
+    }
+
+    async fn minimize_reproducer(
+        &self,
+        req: Request<MinimizeReproducerRequest>,
+    ) -> std::result::Result<Response<JsonResponse>, Status> {
+        self.call_json(WorkerOp::MinimizeReproducer(req.into_inner()))
+            .await
+    }
+
     async fn list_clusters(
         &self,
         _req: Request<Empty>,
@@ -2839,6 +2900,7 @@ impl ClusterService for ClusterGrpcService {
         let defaults = self.defaults.clone();
         let at_ms = p.at_ms;
         let cluster_query = p.cluster;
+        let keep_alive = p.keep_alive;
 
         let (incoming_tx, incoming_rx) = std_mpsc::channel::<IncomingChannel>();
         let stop = Arc::new(AtomicBool::new(false));
@@ -2858,12 +2920,13 @@ impl ClusterService for ClusterGrpcService {
                         &defaults,
                         "OpenInspection",
                     )?;
-                    run.prepare_forward(
+                    run.prepare_forward_with_options(
                         &defaults.home,
                         at_ms,
                         Some(incoming_rx),
                         bind_ip,
                         &specs,
+                        keep_alive,
                     )
                 })();
                 match prepared {

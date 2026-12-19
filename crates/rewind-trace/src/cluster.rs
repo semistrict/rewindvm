@@ -276,7 +276,20 @@ pub struct ClusterManifest {
     pub probes: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub buggify_sites: BTreeMap<String, bool>,
+    /// Failing exploration branch coordinates when materialized via
+    /// `explore --record-failure` (leaving `seed`/`schedule` at the base
+    /// warm-root coordinates required for deterministic replay).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explore_branch: Option<ExploreBranchMeta>,
     pub recorded_by: String,
+}
+
+/// Exploration branch coordinates captured on a recorded failing cluster run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExploreBranchMeta {
+    pub seed: u64,
+    pub schedule: u64,
+    pub depth: usize,
 }
 
 /// Parent cluster run from which a forked cluster branched.
