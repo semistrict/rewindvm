@@ -6365,8 +6365,62 @@ fn try_materialize_and_minimize_nemesis(
     }
 }
 
-/// Single authority for exact failure equivalence during minimization and
+/// Strips volatile per-run step numbers (`step <N>: `) and dynamic SDK
+/// assertion detail suffixes (`always "<id>" failed: <msg>` /
+/// `unreachable "<id>" reached: <msg>`) from a formatted failure reason so
+/// minimization (`ddmin`) and failure-signature deduplication treat the same
+/// violated invariant on the same node as equivalent even when removing
+/// irrelevant earlier faults shifts the failing guest step or detail text.
+fn canonicalize_failure_reason(reason: &str) -> String {
+    let (prefix, body) = if reason.starts_with("node ")
+        && let Some(idx) = reason.find(": ")
+    {
+        (&reason[..idx + 2], &reason[idx + 2..])
+    } else {
+        ("", reason)
+    };
+    let normalized_parts: Vec<&str> = body
+        .split("; ")
+        .map(|part| {
+            let without_step = if let Some(rest) = part.strip_prefix("step ")
+                && let Some(colon) = rest.find(": ")
+                && colon > 0
+                && rest[..colon].bytes().all(|b| b.is_ascii_digit())
+            {
+                &rest[colon + 2..]
+            } else {
+                part
+            };
+            if let Some(after_prefix) = without_step.strip_prefix("always \"")
+                && let Some(end) = after_prefix.find("\" failed")
+            {
+                &without_step[.."always \"".len() + end + "\" failed".len()]
+            } else if let Some(after_prefix) = without_step.strip_prefix("unreachable \"")
+                && let Some(end) = after_prefix.find("\" reached")
+            {
+                &without_step[.."unreachable \"".len() + end + "\" reached".len()]
+            } else {
+                without_step
+            }
+        })
+        .collect();
+    format!("{prefix}{}", normalized_parts.join("; "))
+}
+
+fn canonicalize_failure_reasons(reasons: &[String]) -> Vec<String> {
+    reasons
+        .iter()
+        .map(|r| canonicalize_failure_reason(r))
+        .collect()
+}
+
+/// Single authority for failure equivalence during minimization and
 /// divergence diffing.
+///
+/// Compares canonicalized failure reasons (stripping volatile guest `step N:`
+/// offsets and dynamic SDK assertion detail suffixes) so removing an irrelevant
+/// earlier fault that shifts the failing step number still counts as
+/// reproducing the same failure.
 ///
 /// When `target.budget_cutoff` is set, the original trial observed real guest
 /// failures (e.g. failed assertions) before the global search `time_budget`
@@ -6380,15 +6434,21 @@ fn outcome_matches_failure(candidate: &BranchOutcome, target: &BranchOutcome) ->
     if target.budget_cutoff {
         return reasons_match_budget_cutoff(&candidate.failure_reasons, &target.failure_reasons);
     }
-    candidate.stop == target.stop && candidate.failure_reasons == target.failure_reasons
+    candidate.stop == target.stop
+        && canonicalize_failure_reasons(&candidate.failure_reasons)
+            == canonicalize_failure_reasons(&target.failure_reasons)
 }
 
 fn reasons_match_budget_cutoff(candidate_reasons: &[String], target_reasons: &[String]) -> bool {
-    let cand_guest: Vec<&String> = candidate_reasons
+    let cand_guest: Vec<String> = candidate_reasons
         .iter()
         .filter(|r| r.as_str() != crate::cluster::CLUSTER_WALL_TIMEOUT_REASON)
+        .map(|r| canonicalize_failure_reason(r))
         .collect();
-    !cand_guest.is_empty() && target_reasons.iter().all(|t| cand_guest.contains(&t))
+    !cand_guest.is_empty()
+        && target_reasons
+            .iter()
+            .all(|t| cand_guest.contains(&canonicalize_failure_reason(t)))
 }
 
 fn lineage_mutation_count(lineage: &[LineageStep]) -> usize {
@@ -7397,12 +7457,15 @@ pub struct ExploreSpecOptions {
 const MAX_RECORDED_FAILURE_GROUPS: usize = 16;
 
 /// Canonical failure signature used to deduplicate failing exploration branches.
+/// Strips volatile guest step numbers and dynamic SDK assertion detail suffixes
+/// so runs violating the same invariant group together.
 pub fn failure_signature(outcome: &BranchOutcome) -> String {
     let stop = format!("{:?}", outcome.stop);
     if outcome.failure_reasons.is_empty() {
         stop
     } else {
-        format!("{stop}: {}", outcome.failure_reasons.join("; "))
+        let norm = canonicalize_failure_reasons(&outcome.failure_reasons);
+        format!("{stop}: {}", norm.join("; "))
     }
 }
 
@@ -11760,5 +11823,129 @@ mod tests {
         assert_eq!(groups[1].0.count, 2);
         assert_eq!(groups[1].0.first_seed, 3);
         assert_eq!(groups[1].0.signature, "Completed: node n0: crash");
+    }
+
+    #[test]
+    fn canonicalize_failure_reason_allows_ddmin_and_dedup_across_shifted_assertion_steps() {
+        let root_ns = 100_000_000u64;
+        let mut faults = Vec::new();
+        for k in 1u64..=16 {
+            let f = if k == 9 {
+                BranchFault::Crash { node: 0 }
+            } else {
+                BranchFault::Heal
+            };
+            faults.push((k * 50_000_000, f));
+        }
+        let step = LineageStep {
+            from_ns: root_ns,
+            seed: 47,
+            schedule: 5,
+            buggify: false,
+            nemesis: false,
+            force_buggify: Vec::new(),
+            faults: Vec::new(),
+            delayed_faults: faults,
+        };
+        let fail = BranchOutcome {
+            seed: 47,
+            schedule: 5,
+            passed: false,
+            stop: ClusterStop::Completed,
+            cluster_ns: 2_000_000_000,
+            cluster_step: 100,
+            wall_ms: 10,
+            rewind_us: 100,
+            pages_rewritten: 0,
+            failure_reasons: vec![
+                "node driver: step 23441: always \"post_quiesce_durable_write\" failed: canary via n1: timeout".into(),
+                "node driver: exited with code 1".into(),
+            ],
+            depth: 0,
+            lineage: vec![step],
+            features: 0,
+            new_features: 0,
+            corpus_entry: None,
+            at_ms: 10,
+            budget_cutoff: false,
+            error: None,
+        };
+
+        // Every time irrelevant faults are deleted, the failing step number and
+        // dynamic detail text shift, yet the same assertion still fails as long
+        // as Crash(0) @ 450ms remains. If Crash(0) is dropped, a DIFFERENT
+        // assertion fails (which ddmin must reject).
+        let summary = minimize_lineage_with(root_ns, &fail, MAX_MINIMIZE_TRIALS, &mut |batch| {
+            let outcomes = batch
+                .iter()
+                .map(|cand| {
+                    let count: usize = cand.iter().map(|s| s.delayed_faults.len()).sum();
+                    let has_crash = cand.iter().any(|s| {
+                        s.delayed_faults
+                            .iter()
+                            .any(|(_, f)| *f == BranchFault::Crash { node: 0 })
+                    });
+                    let shifted_step = 20_000 + count * 100;
+                    let reasons = if has_crash {
+                        vec![
+                            format!(
+                                "node driver: step {shifted_step}: always \"post_quiesce_durable_write\" failed: canary via n2: count={count}"
+                            ),
+                            "node driver: exited with code 1".into(),
+                        ]
+                    } else {
+                        vec![
+                            format!(
+                                "node driver: step {shifted_step}: always \"different_invariant\" failed: unrelated"
+                            ),
+                            "node driver: exited with code 1".into(),
+                        ]
+                    };
+                    Some(BranchOutcome {
+                        passed: false,
+                        failure_reasons: reasons,
+                        lineage: cand.clone(),
+                        ..fail.clone()
+                    })
+                })
+                .collect();
+            BatchEval {
+                outcomes,
+                transport_error: None,
+            }
+        });
+        assert!(!summary.incomplete, "{summary:?}");
+        assert_eq!(summary.outcome.lineage.len(), 1);
+        assert_eq!(
+            summary.outcome.lineage[0].delayed_faults,
+            vec![(450_000_000, BranchFault::Crash { node: 0 })]
+        );
+
+        // Deduplication groups shifted steps & detail text under one signature,
+        // while keeping distinct assertion IDs separate.
+        let mut other_step = fail.clone();
+        other_step.seed = 48;
+        other_step.failure_reasons = vec![
+            "node driver: step 19812: always \"post_quiesce_durable_write\" failed: canary via n3: no leader".into(),
+            "node driver: exited with code 1".into(),
+        ];
+        let mut other_inv = fail.clone();
+        other_inv.seed = 49;
+        other_inv.failure_reasons = vec![
+            "node driver: step 19812: unreachable \"split_brain\" reached: term=4".into(),
+            "node driver: exited with code 1".into(),
+        ];
+        let groups = group_failures(&[fail, other_step, other_inv]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0.count, 2);
+        assert_eq!(
+            groups[0].0.signature,
+            "Completed: node driver: always \"post_quiesce_durable_write\" failed; node driver: exited with code 1"
+        );
+        assert_eq!(groups[1].0.count, 1);
+        assert_eq!(
+            groups[1].0.signature,
+            "Completed: node driver: unreachable \"split_brain\" reached; node driver: exited with code 1"
+        );
     }
 }
