@@ -61,18 +61,21 @@ pub const TLBI_EXIT_IPA: u64 = TLBI_TRAMPOLINE_IPA + HOST_PAGE_SIZE as u64;
 
 /// Byte offset of the EL2 (`nested_kvm`) `TLBI` trampoline inside
 /// [`TLBI_TRAMPOLINE_IPA`].
-pub const TLBI_TRAMPOLINE_EL2_OFFSET: u64 = 16;
+pub const TLBI_TRAMPOLINE_EL2_OFFSET: u64 = 20;
 
-/// Architectural AArch64 `TLBI` trampolines written to [`TLBI_TRAMPOLINE_IPA`]:
-/// - Offset 0 (EL1): `tlbi vmalle1is; dsb ish; isb; str xzr, [x0]`
-/// - Offset 16 (EL2): `tlbi alle2is; tlbi alle1is; dsb ish; isb; str xzr, [x0]`
-pub const TLBI_TRAMPOLINE_WORDS: [u32; 9] = [
+/// Architectural AArch64 `TLBI` + I-cache invalidation trampolines written to
+/// [`TLBI_TRAMPOLINE_IPA`]:
+/// - Offset 0 (EL1): `tlbi vmalle1is; ic ialluis; dsb ish; isb; str xzr, [x0]`
+/// - Offset 20 (EL2): `tlbi alle2is; tlbi alle1is; ic ialluis; dsb ish; isb; str xzr, [x0]`
+pub const TLBI_TRAMPOLINE_WORDS: [u32; 11] = [
     0xd508_831f, // tlbi vmalle1is
+    0xd508_711f, // ic ialluis
     0xd503_3b9f, // dsb ish
     0xd503_3fdf, // isb
     0xf900_001f, // str xzr, [x0]
     0xd50c_831f, // tlbi alle2is
     0xd50c_839f, // tlbi alle1is
+    0xd508_711f, // ic ialluis
     0xd503_3b9f, // dsb ish
     0xd503_3fdf, // isb
     0xf900_001f, // str xzr, [x0]

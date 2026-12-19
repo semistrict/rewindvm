@@ -42,6 +42,51 @@ impl CheckpointId {
 /// the session even on a single-node cluster (#3021).
 pub(crate) const REWIND_ROLLBACK_FAILED_MARKER: &str = "rewind rollback failed";
 
+/// Cleans rewritten guest RAM pages from the host D-cache to the Point of
+/// Unification on ARM64 Linux hosts without `CTR_EL0.IDC` (data-to-instruction
+/// cache coherence). Paired with `ic ialluis` in the ARM64 restore trampoline,
+/// this prevents in-place rewinds and restores from executing stale cached
+/// instructions after overwriting code pages.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn clean_dcache_for_icache(ram: &[u8], pages: impl Iterator<Item = usize>) {
+    use std::sync::OnceLock;
+    static CACHE_INFO: OnceLock<(bool, usize)> = OnceLock::new();
+    let &(idc, line_size) = CACHE_INFO.get_or_init(|| {
+        let ctr: u64;
+        // SAFETY: `CTR_EL0` is an unprivileged EL0-readable cache type register.
+        unsafe { std::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
+        let idc = (ctr & (1 << 28)) != 0;
+        let dminline = 4usize << ((ctr >> 16) & 0xf);
+        (idc, dminline.max(4))
+    });
+    if idc {
+        return;
+    }
+    let base = ram.as_ptr() as usize;
+    let mut cleaned_any = false;
+    for page in pages {
+        let start = base + page * PAGE_SIZE;
+        let end = start + PAGE_SIZE;
+        let mut addr = start;
+        while addr < end {
+            // SAFETY: `addr` lies inside `ram`, which is mapped and readable.
+            unsafe {
+                std::arch::asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags));
+            }
+            addr += line_size;
+        }
+        cleaned_any = true;
+    }
+    if cleaned_any {
+        // SAFETY: data synchronization barrier ordering `dc cvau` before guest fetch.
+        unsafe { std::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+#[inline]
+fn clean_dcache_for_icache(_ram: &[u8], _pages: impl Iterator<Item = usize>) {}
+
 /// A guest page number.
 type Page = u32;
 
@@ -1187,6 +1232,10 @@ impl Machine {
             self.dev.ram.mark_page(page as usize);
             self.dev.keyframe_dirty_pages.insert(page as usize);
         }
+        clean_dcache_for_icache(
+            self.dev.ram.as_slice(),
+            planned.iter().map(|&(page, _)| page as usize),
+        );
         if let Some(t) = t_copy {
             crate::profile_stats::add(&crate::profile_stats::STATS.rewind_calls, 1);
             crate::profile_stats::add(&crate::profile_stats::STATS.rewind_pages, rewritten as u64);
@@ -1510,6 +1559,14 @@ impl Machine {
             let src = i * PAGE_SIZE;
             ram[at..at + PAGE_SIZE].copy_from_slice(&staged.staged_bytes[src..src + PAGE_SIZE]);
         }
+        clean_dcache_for_icache(
+            ram,
+            staged
+                .zero_pages
+                .iter()
+                .chain(staged.read_pages.iter())
+                .map(|&p| p as usize),
+        );
 
         let old_origin = std::mem::replace(&mut self.origin, Origin::Restored(staged.new_origin));
         let next_id = self.checkpoints.tree.next_id;
@@ -1580,6 +1637,13 @@ impl Machine {
             ram[at..at + PAGE_SIZE]
                 .copy_from_slice(&rb.saved_read_bytes[i * PAGE_SIZE..(i + 1) * PAGE_SIZE]);
         }
+        clean_dcache_for_icache(
+            ram,
+            rb.zero_pages
+                .iter()
+                .chain(rb.read_pages.iter())
+                .map(|&p| p as usize),
+        );
         self.origin = rb.old_origin;
         self.checkpoints = rb.old_checkpoints;
         let _ = self.apply_state(&rb.old_cpu, &rb.old_irqchips, &rb.old_devices);
