@@ -144,13 +144,17 @@ Fallback API:
     so `rewind cluster explore --warm-until-signal setup_complete` and
     `Cluster.wait_signal("setup_complete")` work in every language without code
     changes. Custom single-key `send_event` payloads emit named signals too.
-- **Static `CGO_ENABLED=0` Go binaries & Fallback JSONL API**: Set
-  `ANTITHESIS_SDK_LOCAL_OUTPUT=/dev/rewind` in the node's `env` so binaries
-  that cannot `dlopen` `/usr/lib/libvoidstar.so` write JSONL straight to
-  `/dev/rewind`.
+- **Static `CGO_ENABLED=0` Go binaries, ARM64 Go binaries & Fallback JSONL API**:
+  Set `ANTITHESIS_SDK_LOCAL_OUTPUT=/dev/rewind` in the node's `env` so binaries
+  that cannot `dlopen` `/usr/lib/libvoidstar.so` (including upstream
+  `antithesis-sdk-go`, whose `VoidstarHandler` build tag is `linux && amd64`)
+  write JSONL straight to `/dev/rewind`. All other SDKs (Rust, C, C++, Python,
+  Java, JS/TS, .NET) load `/usr/lib/libvoidstar.so` natively on both `x86_64`
+  and `aarch64` Linux guests (including Apple Silicon HVF).
 - **Standalone build**: Run `nix build .#libvoidstar` (or compile
-  [`c/libvoidstar.c`](c/libvoidstar.c) directly with `cc -shared -fPIC -O2`)
-  if you need the shared object outside a Rewind guest.
+  [`c/libvoidstar.c`](c/libvoidstar.c) directly with `cc -shared -fPIC -O2`,
+  adding `-mno-outline-atomics` when using `-nostdlib` on `aarch64`) if you
+  need the shared object outside a Rewind guest.
 
 For Go repositories that prefer compile-time substitution without CGO or
 `libvoidstar.so`, Rewind also provides a zero-dependency drop-in module at

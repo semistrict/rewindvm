@@ -129,6 +129,7 @@ let
     buildPhase = ''
       runHook preBuild
       $CC -shared -fPIC -O2 -Wall -Wextra -Werror \
+        ${lib.optionalString linuxPkgs.stdenv.hostPlatform.isAarch64 "-mno-outline-atomics"} \
         -nostdlib -fno-stack-protector -fno-asynchronous-unwind-tables \
         -fno-tree-loop-distribute-patterns -fvisibility=hidden \
         -Wl,-soname,libvoidstar.so \

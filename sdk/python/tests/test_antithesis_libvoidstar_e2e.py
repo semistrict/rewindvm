@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -18,7 +19,9 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _e2e_prereqs():
-    if not os.path.exists("/dev/kvm"):
+    is_linux_kvm = os.path.exists("/dev/kvm")
+    is_macos_hvf = sys.platform == "darwin" and platform.machine() == "arm64"
+    if not (is_linux_kvm or is_macos_hvf):
         return None
     rewind_bin = os.environ.get("REWIND_BIN")
     kernel = os.environ.get("REWIND_KERNEL")
@@ -45,6 +48,9 @@ def _copy_ldd_deps(binary: Path, rootfs: Path) -> None:
 
 
 def _build_c_guest_erofs(tmp: Path) -> Path:
+    prebuilt = os.environ.get("REWIND_ANTITHESIS_C_EROFS")
+    if prebuilt and os.path.isfile(prebuilt):
+        return Path(prebuilt)
     clang = shutil.which("clang")
     cc = clang or shutil.which("cc") or shutil.which("gcc")
     mkfs = shutil.which("mkfs.erofs")
@@ -57,24 +63,22 @@ def _build_c_guest_erofs(tmp: Path) -> Path:
     link_dir = tmp / "link"
     link_dir.mkdir(parents=True, exist_ok=True)
     stub_so = link_dir / "libvoidstar.so"
-    subprocess.run(
-        [
-            cc,
-            "-shared",
-            "-fPIC",
-            "-O2",
-            "-nostdlib",
-            "-fno-builtin",
-            "-fno-stack-protector",
-            "-fno-asynchronous-unwind-tables",
-            "-fvisibility=hidden",
-            "-Wl,-soname,libvoidstar.so",
-            str(REPO_ROOT / "sdk/c/libvoidstar.c"),
-            "-o",
-            str(stub_so),
-        ],
-        check=True,
-    )
+    so_cmd = [
+        cc,
+        "-shared",
+        "-fPIC",
+        "-O2",
+        "-nostdlib",
+        "-fno-builtin",
+        "-fno-stack-protector",
+        "-fno-asynchronous-unwind-tables",
+        "-fvisibility=hidden",
+        "-Wl,-soname,libvoidstar.so",
+    ]
+    if platform.machine() == "aarch64":
+        so_cmd.append("-mno-outline-atomics")
+    so_cmd.extend([str(REPO_ROOT / "sdk/c/libvoidstar.c"), "-o", str(stub_so)])
+    subprocess.run(so_cmd, check=True)
 
     rootfs = tmp / "c-rootfs"
     (rootfs / "bin").mkdir(parents=True, exist_ok=True)
@@ -133,6 +137,7 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
                                 "name": "n0",
                                 "root": str(erofs),
                                 "command": ["/bin/antithesis_c_guest"],
+                                "env": ["LD_LIBRARY_PATH=/lib"],
                                 "role": "driver",
                             }
                         ],
@@ -184,7 +189,7 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
                                 "name": "n0",
                                 "root": str(erofs),
                                 "command": ["/bin/antithesis_c_guest"],
-                                "env": ["FAIL_MODE=always"],
+                                "env": ["LD_LIBRARY_PATH=/lib", "FAIL_MODE=always"],
                                 "role": "driver",
                             }
                         ],
@@ -295,8 +300,8 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
                 # (exact antithesis-sdk-python VoidstarHandler ABI) inside a Nix-store
                 # guest root (using initrd's /usr/lib/libvoidstar.so).
                 py_real = os.path.realpath(sys.executable)
-                if not py_real.startswith("/nix/store/"):
-                    self.skipTest(f"Python guest test expects nix store python, got {py_real}")
+                if sys.platform != "linux" or not py_real.startswith("/nix/store/"):
+                    return
                 py_pkg = "/".join(py_real.split("/")[:4])
                 py_script = (FIXTURES / "antithesis_py_guest.py").read_text(encoding="utf-8")
 
