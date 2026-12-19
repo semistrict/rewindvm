@@ -5333,6 +5333,13 @@ impl ClusterObserver for InMemoryJudgeObserver {
                         text: mark.words(),
                     });
                 }
+                if !self.signal_matched
+                    && let Some(target) = self.stop_on_signal.as_deref()
+                    && let Some((name, _)) = event.antithesis_signal()
+                    && name == target
+                {
+                    self.signal_matched = true;
+                }
             }
             _ => {}
         }
@@ -8191,5 +8198,45 @@ mod keyframe_file_tests {
         assert!(summary.contains("len=40960"), "{summary}");
         assert!(summary.contains("hello.."), "{summary}");
         assert!(summary.contains("bytes)"), "{summary}");
+    }
+
+    #[test]
+    fn in_memory_judge_observer_handles_antithesis_marks_and_signals() {
+        let make_mark = |pid: u32, payload: &str| -> Vec<u8> {
+            let mut r = Vec::new();
+            r.extend_from_slice(&((20 + payload.len()) as u32).to_le_bytes());
+            r.extend_from_slice(&10u16.to_le_bytes());
+            r.extend_from_slice(&0u16.to_le_bytes());
+            r.extend_from_slice(&pid.to_le_bytes());
+            r.extend_from_slice(&pid.to_le_bytes());
+            r.extend_from_slice(&0u32.to_le_bytes());
+            r.extend_from_slice(payload.as_bytes());
+            rewind_trace::stamped(&r, 0)
+        };
+
+        let mut obs = InMemoryJudgeObserver::new(2);
+        obs.set_stop_on_signal(Some("setup_complete".into()));
+        assert!(!obs.stop());
+
+        // Startup catalog registration (`hit: false`) must not record a failure.
+        let catalog = r#"{"antithesis_assert":{"hit":false,"must_hit":true,"assert_type":"always","condition":false,"id":"inv","message":"inv"}}"#;
+        obs.node_record(0, 1, &make_mark(42, catalog));
+        assert!(obs.failed_assertions[0].is_empty());
+        assert!(!obs.stop());
+
+        // Antithesis setup_complete stops the warm-root observer immediately.
+        let setup = r#"{"antithesis_setup":{"status":"complete","details":{"ready":true}}}"#;
+        obs.node_record(1, 2, &make_mark(43, setup));
+        assert!(obs.signal_matched());
+        assert!(obs.stop());
+
+        // Failing Antithesis assertion (`hit: true`, `condition: false`) is captured.
+        let fail = r#"{"antithesis_assert":{"hit":true,"must_hit":true,"assert_type":"always","condition":false,"id":"balance conserved","message":"balance conserved","details":{"got":99}}}"#;
+        obs.node_record(0, 3, &make_mark(42, fail));
+        assert_eq!(obs.failed_assertions[0].len(), 1);
+        assert_eq!(
+            obs.failed_assertions[0][0].text,
+            r#"always "balance_conserved" failed: {"got":99}"#
+        );
     }
 }

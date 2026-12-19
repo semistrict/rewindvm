@@ -141,9 +141,10 @@
           # the same kernel's DWARF, by build ID, for `rewind gdb`
           kernel-debug = p.kernel.debug;
 
-          # the guest's init and initramfs (nix/guest.nix)
+          # the guest's init, initramfs, and universal libvoidstar.so shim (nix/guest.nix)
           init = p.guest.init;
           initrd = p.guest.initrd;
+          libvoidstar = p.guest.libvoidstar;
 
           # the marketing site the pages workflow deploys (nix/site.nix)
           site = p.site;

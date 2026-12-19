@@ -8186,6 +8186,8 @@ fn record_failing_lineage(
                 return Ok(None);
             }
             stopped = true;
+        } else if session.is_completed() {
+            stopped = true;
         }
     } else if root_until_ns > 0 {
         session.advance(None, Some(root_until_ns), None)?;

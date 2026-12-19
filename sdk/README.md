@@ -119,21 +119,52 @@ reading Go's live basic-block counters via `runtime/coverage.WriteCounters`
 and writing them straight into `/dev/rewind-cov` with no VM exits. Outside
 Rewind or without `-cover -covermode=atomic`, it is a no-op.
 
-### Antithesis Go SDK bridge
+### Universal Antithesis SDK runtime (`libvoidstar.so` & JSONL)
 
-Go services that already embed `github.com/antithesishq/antithesis-sdk-go`
-assertions (`assert`, `lifecycle`, `random`) can route them straight into
-Rewind with a single `go.mod` `replace` directive and zero edits to target
-source files:
+Rewind VM runs unmodified binaries instrumented with **any** official Antithesis
+SDK (Rust, C, C++, Go, Python, Java, JS/TS, .NET) or the Antithesis JSONL
+Fallback API:
+
+- **Automatic `/usr/lib/libvoidstar.so` shim**: Every Rewind VM exposes a
+  zero-dependency ELF shared library built from [`c/libvoidstar.c`](c/libvoidstar.c)
+  at `/usr/lib/libvoidstar.so` (unless the guest image ships its own). It
+  implements the Antithesis `libvoidstar` C ABI (`fuzz_json_data`,
+  `fuzz_flush`, `fuzz_get_random`, `init_coverage_module`, `notify_coverage`,
+  and `__sanitizer_cov_trace_pc_guard*`), routing assertions and lifecycle
+  events directly into `/dev/rewind`, randomness into Linux's deterministic
+  `getrandom()`, and edge coverage directly into `/dev/rewind-cov` with zero
+  VM exits. Because it uses direct Linux syscalls and links with `-nostdlib`,
+  the same `.so` loads inside glibc, musl, distroless, and NixOS containers.
+  Set `REWIND_NO_LIBVOIDSTAR=1` (or point `ANTITHESIS_SDK_LOCAL_OUTPUT` at a
+  file path other than `/dev/rewind`) to skip injecting `/usr/lib/libvoidstar.so`.
+- **Native JSONL parsing in `/dev/rewind`**: Rewind decodes Antithesis JSONL
+  marks directly:
+  - `antithesis_assert` (`hit: true`) maps `always`, `sometimes`, `reachable`,
+    and `unreachable` assertions into Rewind's judge and failure reports
+    (ignoring startup `hit: false` catalog entries).
+  - `antithesis_setup` (`status: "complete"`) emits the `setup_complete` signal
+    so `rewind cluster explore --warm-until-signal setup_complete` and
+    `Cluster.wait_signal("setup_complete")` work in every language without code
+    changes. Custom single-key `send_event` payloads emit named signals too.
+- **Static `CGO_ENABLED=0` Go binaries, ARM64 Go binaries & Fallback JSONL API**:
+  Set `ANTITHESIS_SDK_LOCAL_OUTPUT=/dev/rewind` in the node's `env` so binaries
+  that cannot `dlopen` `/usr/lib/libvoidstar.so` (including upstream
+  `antithesis-sdk-go`, whose `VoidstarHandler` build tag is `linux && amd64`)
+  write JSONL straight to `/dev/rewind`. All other SDKs (Rust, C, C++, Python,
+  Java, JS/TS, .NET) load `/usr/lib/libvoidstar.so` natively on both `x86_64`
+  and `aarch64` Linux guests (including Apple Silicon HVF).
+- **Standalone build**: Run `nix build .#libvoidstar` (or compile
+  [`c/libvoidstar.c`](c/libvoidstar.c) directly with `cc -shared -fPIC -O2`,
+  adding `-mno-outline-atomics` when using `-nostdlib` on `aarch64`) if you
+  need the shared object outside a Rewind guest.
+
+For Go repositories that prefer compile-time substitution without CGO or
+`libvoidstar.so`, Rewind also provides a zero-dependency drop-in module at
+[`go/antithesis-sdk-go`](go/antithesis-sdk-go):
 
 ```go
 replace github.com/antithesishq/antithesis-sdk-go => /path/to/rewindvm/sdk/go/antithesis-sdk-go
 ```
-
-`assert.Always`, `AlwaysOrUnreachable`, `Sometimes`, `Reachable`, and
-`Unreachable` forward to `/dev/rewind` with zero external module dependencies.
-`lifecycle.SetupComplete` emits the `setup_complete` control signal, pairing
-directly with `rewind cluster explore --warm-until-signal setup_complete`.
 
 ## The region's layout
 
