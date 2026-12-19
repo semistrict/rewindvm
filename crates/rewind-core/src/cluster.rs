@@ -2347,6 +2347,7 @@ pub fn prepare_cluster(
         trace_hash: None,
         probes: BTreeMap::new(),
         buggify_sites: BTreeMap::new(),
+        explore_branch: None,
         recorded_by: crate::VERSION.to_string(),
     };
 
@@ -3174,6 +3175,26 @@ impl ClusterRun {
         crate::forward::HostTcpBridge,
         crate::forward::ForwardReady,
     )> {
+        self.prepare_forward_with_options(home, at_ms, incoming_channels, bind_ip, specs, false)
+    }
+
+    /// Like [`ClusterRun::prepare_forward`], with `keep_alive` switching the
+    /// read-only inspection fork's stop condition to [`StopWhen::All`] so
+    /// service nodes remain reachable on forwarded ports even if driver nodes
+    /// exit shortly after `at_ms`.
+    pub fn prepare_forward_with_options(
+        &self,
+        home: &Home,
+        at_ms: u64,
+        incoming_channels: Option<mpsc::Receiver<crate::forward::IncomingChannel>>,
+        bind_ip: std::net::IpAddr,
+        specs: &[crate::forward::ForwardSpec],
+        keep_alive: bool,
+    ) -> Result<(
+        Cluster,
+        crate::forward::HostTcpBridge,
+        crate::forward::ForwardReady,
+    )> {
         let mut all_nodes = Vec::with_capacity(self.manifest.nodes.len());
         for (idx, node) in self.manifest.nodes.iter().enumerate() {
             let guest_ip: Ipv4Addr = node.ip.parse().with_context(|| {
@@ -3218,6 +3239,9 @@ impl ClusterRun {
             cluster.run(&mut noop, Some(at_ns), None)?;
         }
         cluster.disarm_future_faults();
+        if keep_alive {
+            cluster.set_stop_when(StopWhen::All);
+        }
 
         // Derive gateway fallback IP (.254 of first guest IP) if control_ip wasn't configured.
         let fallback_ip = all_nodes
@@ -3613,16 +3637,20 @@ impl ClusterRun {
                     .zip(act.iter())
                     .position(|(a, b)| a != b)
                     .unwrap_or_else(|| exp.len().min(act.len()));
-                let exp_rec = exp.get(first).map(|(s, r)| (*s, r.len(), String::from_utf8_lossy(&r[20.min(r.len())..]).into_owned()));
-                let act_rec = act.get(first).map(|(s, r)| (*s, r.len(), String::from_utf8_lossy(&r[20.min(r.len())..]).into_owned()));
+                let exp_rec = exp
+                    .get(first)
+                    .map(|(s, r)| summarize_trace_record_for_diff(*s, r));
+                let act_rec = act
+                    .get(first)
+                    .map(|(s, r)| summarize_trace_record_for_diff(*s, r));
                 node_diffs.push(format!(
-                    "node {} diverged at record {} (expected {} records, got {}): expected {:?}, got {:?}",
+                    "node {} diverged at record {} (expected {} records, got {}): expected {}, got {}",
                     n.name,
                     first,
                     exp.len(),
                     act.len(),
-                    exp_rec,
-                    act_rec,
+                    exp_rec.as_deref().unwrap_or("<none>"),
+                    act_rec.as_deref().unwrap_or("<none>"),
                 ));
             }
         }
@@ -6322,6 +6350,39 @@ pub fn format_net_event(event: &NetEvent, names: &[String]) -> String {
     }
 }
 
+/// Formats a compact, printable summary of one diverged guest trace record
+/// without dumping raw multi-kilobyte binary payloads onto stderr.
+fn summarize_trace_record_for_diff(step: u64, raw: &[u8]) -> String {
+    const MAX_PREVIEW_BYTES: usize = 64;
+    let kind = if raw.len() >= 6 {
+        u16::from_le_bytes([raw[4], raw[5]])
+    } else {
+        0
+    };
+    let payload = &raw[20.min(raw.len())..];
+    let shown = payload.len().min(MAX_PREVIEW_BYTES);
+    let mut preview = String::with_capacity(shown);
+    for &b in &payload[..shown] {
+        if b.is_ascii_graphic() || b == b' ' {
+            preview.push(b as char);
+        } else {
+            preview.push('.');
+        }
+    }
+    if payload.len() > shown {
+        let extra = payload.len() - shown;
+        format!(
+            "step={step} kind={kind} len={} preview={preview:?} (+{extra} bytes)",
+            raw.len()
+        )
+    } else {
+        format!(
+            "step={step} kind={kind} len={} preview={preview:?}",
+            raw.len()
+        )
+    }
+}
+
 /// Summary map of node names -> node indices for filtering.
 pub fn node_index_map(manifest: &ClusterManifest) -> BTreeMap<String, usize> {
     manifest
@@ -8114,5 +8175,21 @@ mod keyframe_file_tests {
                 .unwrap()
                 .expect("coordinate diff must be detected");
         assert!(coord_diff.contains("coordinate mismatch"), "{coord_diff}");
+    }
+
+    #[test]
+    fn summarize_trace_record_for_diff_truncates_large_binary_payloads() {
+        let mut raw = vec![0u8; 40_960];
+        raw[4..6].copy_from_slice(&12u16.to_le_bytes());
+        raw[20..25].copy_from_slice(b"hello");
+        raw[25] = 0x00;
+        raw[26] = 0xff;
+        let summary = summarize_trace_record_for_diff(42, &raw);
+        assert!(summary.len() < 200, "summary too large: {}", summary.len());
+        assert!(summary.contains("step=42"), "{summary}");
+        assert!(summary.contains("kind=12"), "{summary}");
+        assert!(summary.contains("len=40960"), "{summary}");
+        assert!(summary.contains("hello.."), "{summary}");
+        assert!(summary.contains("bytes)"), "{summary}");
     }
 }

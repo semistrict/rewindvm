@@ -9823,6 +9823,13 @@ impl Cluster {
         self.config.stop_at_step = None;
     }
 
+    /// Overrides the cluster stop condition on an interactive read-only fork
+    /// (for example switching `StopWhen::Driver` to `StopWhen::All` so service
+    /// nodes stay reachable after the driver exits).
+    pub fn set_stop_when(&mut self, stop_when: StopWhen) {
+        self.config.stop_when = stop_when;
+    }
+
     fn advance_cluster_ns_after_round(&mut self) {
         let min_runnable = self
             .nodes

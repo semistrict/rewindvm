@@ -32,6 +32,9 @@ def _import_cluster():
                     setattr(self, k, v)
 
         pb2.ExploreRequest = _Msg
+        pb2.ReplayReproducerRequest = _Msg
+        pb2.MinimizeReproducerRequest = _Msg
+        pb2.OpenInspectionRequest = _Msg
         pb2.ForwardSpecMsg = _Msg
         proto_pkg.cluster_pb2 = pb2
 

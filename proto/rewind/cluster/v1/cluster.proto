@@ -67,6 +67,8 @@ service ClusterService {
   // Recorded cluster management, replay, fork, exploration, and file-path bulk exports.
   rpc RunSpec(RunSpecRequest) returns (JsonResponse);
   rpc Explore(ExploreRequest) returns (JsonResponse);
+  rpc ReplayReproducer(ReplayReproducerRequest) returns (JsonResponse);
+  rpc MinimizeReproducer(MinimizeReproducerRequest) returns (JsonResponse);
   rpc ListClusters(Empty) returns (JsonResponse);
   rpc ShowCluster(OptionalClusterRequest) returns (JsonResponse);
   rpc RemoveClusters(RemoveClustersRequest) returns (RemoveClustersResponse);
@@ -513,8 +515,30 @@ message ExploreRequest {
   // `nodes`/`network` spec, plus `branches`, `warm_ms`, `warm_until_signal`,
   // `quiesce_ms`, `warm_cache`, `seed`, `jobs`, `nemesis`, `buggify`,
   // `jitter_ms`/`jitter_us`, `disk_faults`, `all`, `max_failure_groups`,
-  // `abort_on_systematic_failure`, `record_failure`, `minimize`, etc.
+  // `abort_on_systematic_failure`, `record_failure`, `minimize`,
+  // `minimize_out`, `repro_out`, etc.
   string params_json = 1;
+}
+
+message ReplayReproducerRequest {
+  // Host path to an exported MinimizedReproducer JSON file.
+  string path = 1;
+  // When true, record full keyframes into `$REWIND_HOME/clusters/` if the
+  // expected failure reproduces.
+  bool record = 2;
+  optional uint64 wall_timeout_ms = 3;
+}
+
+message MinimizeReproducerRequest {
+  // Host path to an exported MinimizedReproducer JSON file.
+  string path = 1;
+  // Optional host path to atomically write the minimized reproducer JSON.
+  optional string out_path = 2;
+  optional uint32 jobs = 3;
+  optional uint32 max_trials = 4;
+  optional uint64 wall_timeout_ms = 5;
+  // When true, record full keyframes for the minimized failing lineage.
+  bool record = 6;
 }
 
 message FinishRequest {
@@ -544,6 +568,9 @@ message OpenInspectionRequest {
   // streams. May be empty when connecting purely over `Tunnel`.
   repeated ForwardSpecMsg forwards = 3;
   optional string bind = 4;
+  // Keep service nodes running on forwarded ports even if driver nodes exit
+  // shortly after `at_ms`.
+  bool keep_alive = 5;
 }
 
 message OpenInspectionResponse {
