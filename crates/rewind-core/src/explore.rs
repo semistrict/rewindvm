@@ -7261,7 +7261,9 @@ fn record_failing_lineage(
     fail: &BranchOutcome,
 ) -> Result<Option<String>> {
     let mut base_prep = template.materialize(seed, 0, 0..u64::MAX, false, false, false)?;
-    apply_quiesce_faults(&mut base_prep.cluster_config, root_until_ns, quiesce_ms)?;
+    if apply_quiesce_faults(&mut base_prep.cluster_config, root_until_ns, quiesce_ms)?.is_some() {
+        base_prep.manifest.network_json = serde_json::to_value(&base_prep.cluster_config.network)?;
+    }
     let mut session = crate::cluster_session::ClusterSession::start_prepared(
         home.clone(),
         base_prep,

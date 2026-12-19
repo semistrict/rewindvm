@@ -182,6 +182,76 @@ class NemesisAndQuiesceE2ETest(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_recorded_quiesce_failure_replays_bit_for_bit(self) -> None:
+        rewind_bin = _e2e_prereqs()
+        if rewind_bin is None:
+            self.skipTest("requires /dev/kvm, REWIND_BIN, REWIND_KERNEL, REWIND_INITRD")
+
+        from rewind import Cluster
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory(prefix="rewind-sdk-quiesce-replay-") as tmp:
+                prev_home = os.environ.get("REWIND_HOME")
+                os.environ["REWIND_HOME"] = tmp
+                try:
+                    nem = Nemesis(
+                        tick_ms=50,
+                        partition_prob_ppm=500_000,
+                        heal_prob_ppm=0,
+                        crash_prob_ppm=500_000,
+                        restart_prob_ppm=0,
+                        max_crashed=1,
+                        protect_nodes=["drv"],
+                    )
+                    c = Cluster(
+                        "sdk-quiesce-replay-e2e",
+                        mem_mib=128,
+                        cores=1,
+                        stop_when="driver",
+                        max_virtual_ms=2_000,
+                        nemesis=nem,
+                        seed=9,
+                        epoch=1_700_000_000,
+                        rewind_bin=rewind_bin,
+                    )
+                    c.add_node("n0", ip="10.0.0.1", role="service", command=["/bin/sh", "-c", "sleep 10"])
+                    # Fail deterministically AFTER quiesce_at_ns (1200ms) so the
+                    # recorded cluster spans the quiesce fault transition.
+                    c.add_node(
+                        "drv",
+                        ip="10.0.0.2",
+                        role="driver",
+                        command=["/bin/sh", "-c", "sleep 1.5 && exit 1"],
+                    )
+                    async with c:
+                        report = await c.explore(
+                            mode="flat",
+                            branches=2,
+                            warm_ms=200,
+                            quiesce_ms=800,
+                            warm_cache=False,
+                            sample_ms=100,
+                            nemesis=True,
+                            record_failure=True,
+                            seed=9,
+                            jobs=1,
+                        )
+                        rec_id = report.get("recorded_run_id")
+                        self.assertIsNotNone(rec_id, f"expected recorded_run_id: {report}")
+                        rep = await c.replay(rec_id, machine="every")
+                        self.assertTrue(
+                            rep["identical"],
+                            f"recorded quiesce failure diverged on replay: {rep}",
+                        )
+                        self.assertGreaterEqual(rep["keyframes_compared"], 1)
+                finally:
+                    if prev_home is None:
+                        os.environ.pop("REWIND_HOME", None)
+                    else:
+                        os.environ["REWIND_HOME"] = prev_home
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
