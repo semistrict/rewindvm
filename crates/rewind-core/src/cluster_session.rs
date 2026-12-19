@@ -138,6 +138,20 @@ fn push_bytes_as_lines(bytes: &[u8], partial: &mut String, lines: &mut Vec<Strin
     }
 }
 
+/// Base sequence number for synthetic non-barrier [`ControlSignal`]s decoded
+/// from guest `/dev/rewind` Antithesis lifecycle/event marks, disjoint from
+/// switch-emitted `http://rewind` signal sequences (which start at 1).
+const MARK_SIGNAL_SEQ_BASE: u64 = 1u64 << 62;
+
+fn next_mark_signal_seq(signals: &[ControlSignal]) -> u64 {
+    signals
+        .iter()
+        .filter(|s| s.seq >= MARK_SIGNAL_SEQ_BASE)
+        .map(|s| s.seq.saturating_add(1))
+        .max()
+        .unwrap_or(MARK_SIGNAL_SEQ_BASE)
+}
+
 /// In-memory session recorder that captures all node trace records, network
 /// events, exit statuses, and live line buffers so snapshots/restores can
 /// rewind cleanly without corrupting files on disk.
@@ -148,6 +162,7 @@ struct SessionRecorder {
     net_events: Vec<NetEvent>,
     statuses: Vec<Option<i32>>,
     init_marks: Vec<rewind_trace::InitMarks>,
+    node_slice_ns: Vec<u64>,
     buffers: Vec<NodeBuffers>,
     signals: Vec<ControlSignal>,
     consumed_signals: BTreeSet<u64>,
@@ -163,10 +178,17 @@ impl SessionRecorder {
             net_events: Vec::new(),
             statuses: vec![None; n],
             init_marks: vec![rewind_trace::InitMarks::default(); n],
+            node_slice_ns: vec![0; n],
             buffers: vec![NodeBuffers::default(); n],
             signals: Vec::new(),
             consumed_signals: BTreeSet::new(),
             echo,
+        }
+    }
+
+    fn note_slice_time(&mut self, node: usize, cluster_ns: u64) {
+        if let Some(slot) = self.node_slice_ns.get_mut(node) {
+            *slot = (*slot).max(cluster_ns);
         }
     }
 
@@ -212,6 +234,19 @@ impl SessionRecorder {
                     self.init_marks[node].mark(&event)
                 {
                     self.statuses[node] = Some(status);
+                }
+                if let Some((name, payload)) = event.antithesis_signal() {
+                    let seq = next_mark_signal_seq(&self.signals);
+                    let ns = self.node_slice_ns.get(node).copied().unwrap_or(0);
+                    self.record_signal(&ControlSignal {
+                        seq,
+                        ns,
+                        node,
+                        name,
+                        payload,
+                        barrier: false,
+                        conn_id: None,
+                    });
                 }
             }
             _ => {}
@@ -272,6 +307,10 @@ impl SessionRecorder {
 }
 
 impl ClusterObserver for SessionRecorder {
+    fn node_slice_time(&mut self, node: usize, cluster_ns: u64) {
+        self.note_slice_time(node, cluster_ns);
+    }
+
     fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
         self.record_event(node, step, record);
     }
@@ -414,9 +453,21 @@ struct WaitSignalObserver<'a> {
 }
 
 impl ClusterObserver for WaitSignalObserver<'_> {
+    fn node_slice_time(&mut self, node: usize, cluster_ns: u64) {
+        self.last_ns = self.last_ns.max(cluster_ns);
+        self.rec.note_slice_time(node, cluster_ns);
+    }
+
     fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
         self.rec.record_event(node, step, record);
         self.deadlock.note_progress(self.last_ns);
+        if self.matched.is_none()
+            && let Some(found) =
+                self.rec
+                    .try_match_signal(self.names, self.nodes, self.barrier, false)
+        {
+            self.matched = Some(found);
+        }
     }
 
     fn node_serial(&mut self, node: usize, _step: u64, byte: u8) {
@@ -542,6 +593,11 @@ struct WaitProbeObserver<'a> {
 }
 
 impl ClusterObserver for WaitProbeObserver<'_> {
+    fn node_slice_time(&mut self, node: usize, cluster_ns: u64) {
+        self.last_ns = self.last_ns.max(cluster_ns);
+        self.rec.note_slice_time(node, cluster_ns);
+    }
+
     fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
         self.rec.record_event(node, step, record);
         self.deadlock.note_progress(self.last_ns);
@@ -631,6 +687,11 @@ struct WaitExitObserver<'a> {
 }
 
 impl ClusterObserver for WaitExitObserver<'_> {
+    fn node_slice_time(&mut self, node: usize, cluster_ns: u64) {
+        self.last_ns = self.last_ns.max(cluster_ns);
+        self.rec.note_slice_time(node, cluster_ns);
+    }
+
     fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
         self.rec.record_event(node, step, record);
         self.deadlock.note_progress(self.last_ns);
@@ -1658,6 +1719,11 @@ impl ClusterSession {
         self.last_stop
     }
 
+    /// Returns `true` when the cluster's `stop_when` exit condition has been met.
+    pub(crate) fn is_completed(&self) -> bool {
+        self.cluster.stop_condition_met()
+    }
+
     /// Applies a fresh [`BranchConfig`] to the live cluster in place without
     /// rewinding, matching `WarmCluster::run`'s multi-step lineage replay, and
     /// records a step-pinned [`FaultKind::ApplyBranch`] so standalone replay
@@ -1721,12 +1787,14 @@ impl ClusterSession {
             .map(|(i, n)| (n.clone(), i))
             .collect();
         let init_marks = SessionRecorder::rebuild_init_marks(&saved.node_records);
+        let node_slice_ns = vec![cluster.cluster_ns(); node_names.len()];
         let recorder = SessionRecorder {
             node_names: node_names.clone(),
             node_records: saved.node_records,
             net_events,
             statuses: saved.statuses,
             init_marks,
+            node_slice_ns,
             buffers: saved.buffers,
             signals: saved.signals,
             consumed_signals: saved.consumed_signals,
@@ -3128,6 +3196,7 @@ impl ClusterSession {
 
     fn apply_branch_state(&mut self, branch: SessionBranchState) {
         self.recorder.init_marks = SessionRecorder::rebuild_init_marks(&branch.node_records);
+        self.recorder.node_slice_ns = vec![branch.cluster_ns; self.recorder.node_names.len()];
         self.recorder.node_records = branch.node_records;
         self.recorder.net_events = branch.net_events;
         self.recorder.statuses = branch.statuses;
@@ -5404,5 +5473,66 @@ mod saved_snapshot_tests {
         assert_eq!(legacy_hit.node, None);
         assert_eq!(legacy_hit.hits, 1);
         assert!(legacy_hit.node_hits.is_empty());
+    }
+
+    #[test]
+    fn wait_signal_observer_matches_antithesis_mark_signals() {
+        let make_mark = |pid: u32, payload: &str| -> Vec<u8> {
+            let mut r = Vec::new();
+            r.extend_from_slice(&((20 + payload.len()) as u32).to_le_bytes());
+            r.extend_from_slice(&10u16.to_le_bytes());
+            r.extend_from_slice(&0u16.to_le_bytes());
+            r.extend_from_slice(&pid.to_le_bytes());
+            r.extend_from_slice(&pid.to_le_bytes());
+            r.extend_from_slice(&0u32.to_le_bytes());
+            r.extend_from_slice(payload.as_bytes());
+            rewind_trace::stamped(&r, 0)
+        };
+
+        let mut rec = SessionRecorder::new(vec!["n0".into(), "n1".into()], false);
+        let names = vec!["setup_complete".to_string()];
+        let mut deadlock = DeadlockTracker {
+            enabled: false,
+            target_nodes: vec![0, 1],
+            driver_nodes: Vec::new(),
+            last_progress_ns: 0,
+            quiescent_window_ns: DEFAULT_QUIESCENT_DEADLOCK_NS,
+            waiting_desc: "setup_complete".into(),
+            detected: None,
+        };
+        let mut obs = WaitSignalObserver {
+            rec: &mut rec,
+            names: Some(&names),
+            nodes: None,
+            barrier: Some(false),
+            matched: None,
+            deadlock: &mut deadlock,
+            last_ns: 0,
+        };
+
+        obs.node_slice_time(1, 123_000_000);
+        // Unrelated custom event is recorded but does not satisfy wait for setup_complete.
+        obs.node_record(1, 10, &make_mark(77, r#"{"boot_phase":{"step":1}}"#));
+        assert!(!obs.stop());
+        assert!(obs.matched.is_none());
+
+        // setup_complete wakes WaitSignalObserver immediately with canonical virtual time.
+        obs.node_slice_time(1, 456_000_000);
+        obs.node_record(
+            1,
+            11,
+            &make_mark(
+                77,
+                r#"{"antithesis_setup":{"status":"complete","details":{"nodes":2}}}"#,
+            ),
+        );
+        assert!(obs.stop());
+        let matched = obs.matched.expect("setup_complete must match");
+        assert_eq!(matched.name, "setup_complete");
+        assert_eq!(matched.node, 1);
+        assert_eq!(matched.ns, 456_000_000);
+        assert_eq!(matched.payload, r#"{"nodes":2}"#);
+        assert!(!matched.barrier);
+        assert!(matched.seq >= MARK_SIGNAL_SEQ_BASE);
     }
 }

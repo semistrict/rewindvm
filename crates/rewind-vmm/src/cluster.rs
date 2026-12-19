@@ -10135,7 +10135,8 @@ impl Cluster {
         }
     }
 
-    fn stop_condition_met(&self) -> bool {
+    /// Returns `true` when the cluster's `stop_when` exit condition has been met.
+    pub fn stop_condition_met(&self) -> bool {
         match self.config.stop_when {
             StopWhen::All => self.nodes.iter().all(|n| n.exited),
             StopWhen::Any => self.nodes.iter().any(|n| n.exited),

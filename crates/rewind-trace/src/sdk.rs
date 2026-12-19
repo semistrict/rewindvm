@@ -1,10 +1,9 @@
-//! The marks the Rewind SDK writes from inside a job.
+//! The marks the Rewind SDK (and Antithesis SDKs) write from inside a job.
 //!
 //! A program asserts what must hold, and marks where its tests start and
-//! end, by writing a line to /dev/rewind, which the trace keeps as a mark
-//! with the process, thread and step that wrote it. The SDK's libraries,
-//! one file per language under sdk/ at the repository's root, write these
-//! lines; this module reads them back. A line is
+//! end, by writing a line to `/dev/rewind`, which the trace keeps as a mark
+//! with the process, thread and step that wrote it. Native Rewind SDK
+//! libraries under `sdk/` write lines of the form:
 //!
 //! ```text
 //! rewind-sdk 1 always pass <id>
@@ -18,8 +17,17 @@
 //!
 //! where an id has no spaces and a message or a test's name is the rest
 //! of the line.
+//!
+//! Programs instrumented with any official Antithesis SDK (Rust, C, C++, Go,
+//! Python, Java, JS/TS, .NET) or the Antithesis JSONL Fallback API also write
+//! single-line JSON objects to `/dev/rewind` (via Rewind's `libvoidstar.so`
+//! shim or `ANTITHESIS_SDK_LOCAL_OUTPUT=/dev/rewind`). This module decodes
+//! `antithesis_assert` records into [`SdkMark`] values and decodes
+//! `antithesis_setup` / custom event records via [`parse_antithesis_signal`].
 
 use std::fmt;
+
+use serde_json::Value;
 
 use crate::Event;
 
@@ -81,10 +89,155 @@ impl fmt::Display for TestResult {
     }
 }
 
+/// Antithesis Go SDK degraded-mode synthetic assertion emitted whenever a Go
+/// binary is built with `CGO_ENABLED=0` and uses local JSONL output. Ignoring
+/// it keeps static Go binaries usable without spurious assertion failures.
+const GO_CGO_DEGRADED_ASSERT_ID: &str = "Go application under test compiled with CGO enabled";
+
+fn sanitize_antithesis_id(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return fallback.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        if ch.is_ascii_whitespace() || ch.is_control() {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn format_antithesis_value(value: Option<&Value>) -> String {
+    let Some(v) = value else {
+        return String::new();
+    };
+    let raw = match v {
+        Value::Null => return String::new(),
+        Value::Object(map) if map.is_empty() => return String::new(),
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
+    raw.chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn parse_antithesis_mark(text: &str) -> Option<SdkMark> {
+    let root: Value = serde_json::from_str(text).ok()?;
+    let assert_obj = root.as_object()?.get("antithesis_assert")?.as_object()?;
+
+    // Startup catalog entries register assertions with `hit: false`; only
+    // evaluate assertions that actually fired during execution.
+    if assert_obj.get("hit").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+
+    let raw_id = assert_obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            assert_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })?;
+    let raw_message = assert_obj
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if raw_id == GO_CGO_DEGRADED_ASSERT_ID || raw_message == GO_CGO_DEGRADED_ASSERT_ID {
+        return None;
+    }
+
+    let id = sanitize_antithesis_id(raw_id, "antithesis");
+    let condition = assert_obj.get("condition").and_then(Value::as_bool)?;
+    let assert_type = assert_obj.get("assert_type").and_then(Value::as_str)?;
+    let must_hit = assert_obj
+        .get("must_hit")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let details = format_antithesis_value(assert_obj.get("details"));
+    let message = if !raw_message.is_empty() && raw_message != raw_id {
+        if details.is_empty() {
+            raw_message.to_string()
+        } else {
+            format!("{raw_message} {details}")
+        }
+    } else {
+        details
+    };
+
+    match assert_type {
+        "always" => Some(SdkMark::Always {
+            id,
+            held: condition,
+            message,
+        }),
+        "sometimes" => Some(SdkMark::Sometimes { id, hit: condition }),
+        "reachability" => {
+            if !must_hit && !condition {
+                Some(SdkMark::Unreachable { id, message })
+            } else {
+                Some(SdkMark::Sometimes { id, hit: condition })
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Parses an Antithesis lifecycle or custom event JSONL line into
+/// `(signal_name, payload)`.
+///
+/// - `{"antithesis_setup": {"status": "complete", "details": ...}}` maps to
+///   `("setup_complete", payload)` so `--warm-until-signal setup_complete` and
+///   `Cluster.wait_signal("setup_complete")` work across all Antithesis SDKs.
+/// - Single-key custom events (`{"<event_name>": ...}` where the key does not
+///   start with `"antithesis_"`) map to `(sanitized_name, payload)`.
+pub fn parse_antithesis_signal(text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let root: Value = serde_json::from_str(trimmed).ok()?;
+    let map = root.as_object()?;
+    if let Some(setup) = map.get("antithesis_setup").and_then(Value::as_object) {
+        if setup.get("status").and_then(Value::as_str) == Some("complete") {
+            let payload = format_antithesis_value(setup.get("details"));
+            return Some(("setup_complete".to_string(), payload));
+        }
+        return None;
+    }
+    if map.len() == 1 {
+        let (key, val) = map.iter().next()?;
+        if key.starts_with("antithesis_") {
+            return None;
+        }
+        let name = sanitize_antithesis_id(key, "");
+        if name.is_empty() {
+            return None;
+        }
+        let payload = format_antithesis_value(Some(val));
+        return Some((name, payload));
+    }
+    None
+}
+
 impl SdkMark {
     /// The mark a line of text is, or None when it is not an SDK mark of
     /// this version or is not well formed.
     pub fn parse(text: &str) -> Option<SdkMark> {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('{') {
+            return parse_antithesis_mark(trimmed);
+        }
         let rest = text.strip_prefix(PREFIX)?.strip_prefix(' ')?;
         let rest = rest.strip_prefix(VERSION)?.strip_prefix(' ')?;
         let (verb, rest) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -195,6 +348,17 @@ impl Event {
         match &self.kind {
             crate::EventKind::Mark { text } if self.pid != rewind_init::INIT_PID => {
                 SdkMark::parse(text)
+            }
+            _ => None,
+        }
+    }
+
+    /// The Antithesis lifecycle or custom event signal `(name, payload)` this
+    /// event is, if a process other than init wrote one to `/dev/rewind`.
+    pub fn antithesis_signal(&self) -> Option<(String, String)> {
+        match &self.kind {
+            crate::EventKind::Mark { text } if self.pid != rewind_init::INIT_PID => {
+                parse_antithesis_signal(text)
             }
             _ => None,
         }
@@ -320,8 +484,110 @@ mod tests {
             "rewind-sdk 1 test-end pass",
             "rewind-sdkx 1 always pass x",
             "phase: compile",
+            "{not valid json",
+            r#"{"antithesis_sdk":{"sdk_version":"0.3.0"}}"#,
         ] {
             assert_eq!(SdkMark::parse(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn antithesis_assertions_parse() {
+        // Always failing assertion with details.
+        let always_fail = r#"{"antithesis_assert":{"hit":true,"must_hit":true,"assert_type":"always","display_type":"Always","condition":false,"message":"balance conserved","id":"balance conserved","details":{"got":99,"want":100}}}"#;
+        assert_eq!(
+            SdkMark::parse(always_fail),
+            Some(SdkMark::Always {
+                id: "balance_conserved".into(),
+                held: false,
+                message: r#"{"got":99,"want":100}"#.into(),
+            })
+        );
+
+        // AlwaysOrUnreachable passing with empty details.
+        let always_pass = r#"{"antithesis_assert":{"hit":true,"must_hit":false,"assert_type":"always","display_type":"AlwaysOrUnreachable","condition":true,"message":"monotonic","id":"monotonic","details":{}}}"#;
+        assert_eq!(
+            SdkMark::parse(always_pass),
+            Some(SdkMark::Always {
+                id: "monotonic".into(),
+                held: true,
+                message: String::new(),
+            })
+        );
+
+        // Sometimes hit & miss.
+        let sometimes_hit = r#"{"antithesis_assert":{"hit":true,"must_hit":true,"assert_type":"sometimes","display_type":"Sometimes","condition":true,"id":"leader_elected","message":"leader_elected"}}"#;
+        assert_eq!(
+            SdkMark::parse(sometimes_hit),
+            Some(SdkMark::Sometimes {
+                id: "leader_elected".into(),
+                hit: true,
+            })
+        );
+
+        // Reachable maps to Sometimes.
+        let reachable = r#"{"antithesis_assert":{"hit":true,"must_hit":true,"assert_type":"reachability","display_type":"Reachable","condition":true,"id":"recovery_path","message":"recovery_path"}}"#;
+        assert_eq!(
+            SdkMark::parse(reachable),
+            Some(SdkMark::Sometimes {
+                id: "recovery_path".into(),
+                hit: true,
+            })
+        );
+
+        // Unreachable hit maps to SdkMark::Unreachable.
+        let unreachable = r#"{"antithesis_assert":{"hit":true,"must_hit":false,"assert_type":"reachability","display_type":"Unreachable","condition":false,"id":"split brain","message":"split brain","details":{"term":4}}}"#;
+        assert_eq!(
+            SdkMark::parse(unreachable),
+            Some(SdkMark::Unreachable {
+                id: "split_brain".into(),
+                message: r#"{"term":4}"#.into(),
+            })
+        );
+
+        // Startup catalog registration (`hit: false`) MUST be ignored.
+        let catalog = r#"{"antithesis_assert":{"hit":false,"must_hit":true,"assert_type":"always","display_type":"Always","condition":false,"id":"balance conserved","message":"balance conserved"}}"#;
+        assert_eq!(SdkMark::parse(catalog), None);
+
+        // Go no-CGO synthetic degraded-mode property MUST be ignored.
+        let go_degraded = r#"{"antithesis_assert":{"hit":true,"must_hit":true,"assert_type":"always","display_type":"Always","condition":false,"id":"Go application under test compiled with CGO enabled","message":"Go application under test compiled with CGO enabled"}}"#;
+        assert_eq!(SdkMark::parse(go_degraded), None);
+    }
+
+    #[test]
+    fn antithesis_signals_parse() {
+        assert_eq!(
+            parse_antithesis_signal(
+                r#"{"antithesis_setup":{"status":"complete","details":{"nodes":3}}}"#
+            ),
+            Some(("setup_complete".into(), r#"{"nodes":3}"#.into()))
+        );
+        assert_eq!(
+            parse_antithesis_signal(r#"{"antithesis_setup":{"status":"complete"}}"#),
+            Some(("setup_complete".into(), String::new()))
+        );
+        assert_eq!(
+            parse_antithesis_signal(r#"{"antithesis_setup":{"status":"starting"}}"#),
+            None
+        );
+        assert_eq!(
+            parse_antithesis_signal(r#"{"quorum ready":{"term":2}}"#),
+            Some(("quorum_ready".into(), r#"{"term":2}"#.into()))
+        );
+        // Reserved antithesis_* namespaces are not custom signals.
+        assert_eq!(
+            parse_antithesis_signal(r#"{"antithesis_sdk":{"sdk_version":"0.3.0"}}"#),
+            None
+        );
+        assert_eq!(
+            parse_antithesis_signal(r#"{"antithesis_assert":{"hit":true,"condition":true}}"#),
+            None
+        );
+        assert_eq!(
+            parse_antithesis_signal(r#"{"antithesis_guidance":{"id":"x"}}"#),
+            None
+        );
+        assert_eq!(parse_antithesis_signal(r#"{"a":1,"b":2}"#), None);
+        assert_eq!(parse_antithesis_signal("rewind-sdk 1 always pass x"), None);
     }
 }

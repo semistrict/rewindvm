@@ -32,6 +32,10 @@ const VIRTIO_DISK_DEVICE: &str = "/dev/vda";
 const DISK_DEVICE: &str = "/dev/rwd0";
 /// Static `mke2fs` bundled in the initramfs to format blank virtual disks as ext4.
 const MKE2FS_BIN: &str = "/rewind/tools/mke2fs";
+/// Universal zero-dependency Antithesis `libvoidstar.so` shim bundled in the
+/// initramfs and exposed at `/usr/lib/libvoidstar.so` inside image roots when
+/// the image does not ship its own.
+const LIBVOIDSTAR_SRC: &str = "/rewind/lib/libvoidstar.so";
 
 /// How long to wait for the image device, in virtual time. The nvdimm bus
 /// registers its devices from an async domain the kernel does not wait on
@@ -485,6 +489,7 @@ fn image_root(job: &Job) -> Result<()> {
         &format!("lowerdir={lower},upperdir=/rw/upper,workdir=/rw/work"),
     )?;
     default_hosts(Path::new(IMAGE_LOWER), Path::new(IMAGE_ROOT))?;
+    default_libvoidstar(Path::new(IMAGE_ROOT))?;
     for dir in ["/dev", "/proc", "/sys"] {
         let target = format!("{IMAGE_ROOT}{dir}");
         mkdir(&target)?;
@@ -516,6 +521,88 @@ fn default_hosts(image: &Path, root: &Path) -> Result<()> {
         mkdir(&etc.to_string_lossy())?;
     }
     fs::write(&hosts, LOCALHOST_HOSTS).map_err(|e| format!("writing {}: {e}", hosts.display()))
+}
+
+/// Resolves a relative directory path inside `root` before `chroot`, following
+/// any in-image symlinks without escaping `root`, and creating missing
+/// directories in the overlay's writable layer. Returns `None` if an existing
+/// path component is not a directory.
+fn resolve_dir_in_root(root: &Path, components: &[&str]) -> Result<Option<PathBuf>> {
+    let mut pending: Vec<String> = components.iter().map(|s| (*s).to_string()).collect();
+    let mut parts: Vec<String> = Vec::new();
+    let mut hops = 0usize;
+
+    while !pending.is_empty() {
+        let comp = pending.remove(0);
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            parts.pop();
+            continue;
+        }
+        parts.push(comp);
+        let mut path = root.to_path_buf();
+        for p in &parts {
+            path.push(p);
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hops += 1;
+                if hops > 8 {
+                    return Ok(None);
+                }
+                let target = fs::read_link(&path)
+                    .map_err(|e| format!("reading symlink {}: {e}", path.display()))?;
+                parts.pop();
+                let target_str = target.to_string_lossy();
+                if target.is_absolute() {
+                    parts.clear();
+                }
+                let mut rest: Vec<String> = target_str
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                rest.append(&mut pending);
+                pending = rest;
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                mkdir(&path.to_string_lossy())?;
+            }
+            Err(e) => return Err(format!("stat {}: {e}", path.display())),
+        }
+    }
+
+    let mut out = root.to_path_buf();
+    for p in &parts {
+        out.push(p);
+    }
+    Ok(Some(out))
+}
+
+/// Exposes Rewind's zero-dependency `libvoidstar.so` shim at
+/// `/usr/lib/libvoidstar.so` inside an image root when the image does not
+/// already ship one, so unmodified Antithesis-instrumented binaries in any
+/// language (Rust, C, C++, Go CGO, Python, Java, JS/TS, .NET) automatically
+/// wire into `/dev/rewind` and `/dev/rewind-cov`.
+fn default_libvoidstar(root: &Path) -> Result<()> {
+    let src = Path::new(LIBVOIDSTAR_SRC);
+    if !src.exists() {
+        return Ok(());
+    }
+    let Some(lib_dir) = resolve_dir_in_root(root, &["usr", "lib"])? else {
+        return Ok(());
+    };
+    let dst = lib_dir.join("libvoidstar.so");
+    if fs::symlink_metadata(&dst).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, &dst).map_err(|e| format!("installing {}: {e}", dst.display()))?;
+    chmod(&dst.to_string_lossy(), 0o755)?;
+    Ok(())
 }
 
 /// Runs the job and reaps every process until its main process exits,

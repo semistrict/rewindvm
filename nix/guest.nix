@@ -114,6 +114,48 @@ let
     '';
   };
 
+  # Universal zero-dependency Antithesis libvoidstar.so runtime shim for the
+  # guest architecture. Built with -nostdlib and direct Linux syscalls so one
+  # ELF shared object loads inside glibc, musl, distroless, and NixOS guest
+  # containers with zero DT_NEEDED dependencies.
+  libvoidstar = linuxPkgs.stdenv.mkDerivation {
+    pname = "rewind-libvoidstar";
+    version = "0.1.0";
+    src = lib.fileset.toSource {
+      root = ../sdk/c;
+      fileset = ../sdk/c/libvoidstar.c;
+    };
+    hardeningDisable = [ "all" ];
+    buildPhase = ''
+      runHook preBuild
+      $CC -shared -fPIC -O2 -Wall -Wextra -Werror \
+        -nostdlib -fno-stack-protector -fno-asynchronous-unwind-tables \
+        -fno-tree-loop-distribute-patterns -fvisibility=hidden \
+        -Wl,-soname,libvoidstar.so \
+        libvoidstar.c -o libvoidstar.so
+      undef=$($NM -u libvoidstar.so)
+      if [ -n "$undef" ]; then
+        echo "libvoidstar.so has unexpected undefined symbols:" >&2
+        echo "$undef" >&2
+        exit 1
+      fi
+      needed=$($READELF -d libvoidstar.so)
+      case "$needed" in
+        *"(NEEDED)"*)
+          echo "libvoidstar.so has unexpected DT_NEEDED entries:" >&2
+          echo "$needed" >&2
+          exit 1
+          ;;
+      esac
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 libvoidstar.so $out/lib/libvoidstar.so
+      runHook postInstall
+    '';
+  };
+
   # Host-runnable busybox for listing applets when cross-building initrd on darwin.
   hostBusybox = if pkgs.stdenv.hostPlatform.isLinux then tools else pkgs.busybox;
 
@@ -138,11 +180,13 @@ let
         nativeBuildInputs = [ pkgs.cpio ];
       }
       ''
-        mkdir -p root/{dev,proc,sys,tmp,build,etc,bin,nix,rewind}
+        mkdir -p root/{dev,proc,sys,tmp,build,etc,bin,nix,rewind,usr/lib}
         cp ${init}/bin/rewind-init root/init
-        mkdir -p root/rewind/tools/bin
+        mkdir -p root/rewind/tools/bin root/rewind/lib
         cp ${tools}/bin/busybox root/rewind/tools/busybox
         cp ${mke2fs}/bin/mke2fs root/rewind/tools/mke2fs
+        cp ${libvoidstar}/lib/libvoidstar.so root/rewind/lib/libvoidstar.so
+        ln -s /rewind/lib/libvoidstar.so root/usr/lib/libvoidstar.so
         for applet in $(${hostBusybox}/bin/busybox --list); do
           ln -s ../busybox root/rewind/tools/bin/$applet
         done
@@ -159,5 +203,10 @@ let
       '';
 in
 {
-  inherit init initrd clippy;
+  inherit
+    init
+    initrd
+    libvoidstar
+    clippy
+    ;
 }
