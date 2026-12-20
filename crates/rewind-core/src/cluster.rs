@@ -2128,6 +2128,7 @@ pub fn prepare_cluster(
         control_ip,
         control_nodes,
         buggify_enabled: opts.buggify_enabled,
+        edge_pause_ppm: 0,
     };
 
     // 3. Build each node's Spec + Config.
