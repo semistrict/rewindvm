@@ -180,11 +180,12 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
                 )
                 return spec_path
 
-            pass_spec = _write_spec("v2-pass")
+            pass_spec = _write_spec("v2-pass", extra_env=["EXPECT_LEASE_CACHE=1"])
+            eps_spec = _write_spec("v2-eps", extra_env=["REWIND_EDGE_PAUSE_PPM=0"])
             fail_spec = _write_spec("v2-fail", extra_env=["FAIL_AFTER_PAUSE=1"])
 
             # 1. Default (edge-pause-ppm=0): v2 ABI negotiated, hot loop cached,
-            #    lease revoked on branch reset, zero edge pauses injected.
+            #    AFL bucket 3 preserved, lease revoked on branch reset, zero pauses.
             res = subprocess.run(
                 [
                     rewind_bin,
@@ -217,14 +218,15 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
             self.assertGreaterEqual(report["sancov"]["sancov_modules"], 1, report)
             self.assertEqual(report.get("edge_pauses", 0), 0, report)
 
-            # 2. EPS-lite enabled (--edge-pause-ppm 1000000): deterministic pauses
-            #    fire on every edge hit and surface in ExploreReport.edge_pauses.
+            # 2. EPS-lite enabled (--edge-pause-ppm 1000000): host HDR_EDGE_PAUSE_PPM
+            #    overrides guest env REWIND_EDGE_PAUSE_PPM=0, and warm-up pauses (303)
+            #    are counted once + 37 per branch across 2 branches == 377 exact!
             eps_res = subprocess.run(
                 [
                     rewind_bin,
                     "cluster",
                     "explore",
-                    str(pass_spec),
+                    str(eps_spec),
                     "--mode",
                     "flat",
                     "--branches",
@@ -250,7 +252,7 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
             eps_report = json.loads(eps_res.stdout)
             self.assertEqual(eps_report["passed"], 2, eps_report)
             self.assertEqual(eps_report["failed"], 0, eps_report)
-            self.assertGreaterEqual(eps_report.get("edge_pauses", 0), 20, eps_report)
+            self.assertEqual(eps_report.get("edge_pauses", 0), 377, eps_report)
 
             # 3. Record failure with active EPS-lite (--edge-pause-ppm 500000)
             #    and verify bit-for-bit deterministic replay (`--machine every`).

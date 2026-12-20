@@ -819,6 +819,8 @@ VS_NO_COV static inline uint64_t vs_bucket_grant(uint8_t count)
 
 	if (count < 2u)
 		next = 2u;
+	else if (count < 3u)
+		next = 3u;
 	else if (count < 4u)
 		next = 4u;
 	else if (count < 8u)

@@ -1133,6 +1133,15 @@ pub fn next_lease_generation(current: u64) -> u64 {
     if next == 0 { 1 } else { next }
 }
 
+/// Returns the next lease generation for `region` only when a guest has
+/// already negotiated Antithesis v2 leases (`HDR_LEASE_GENERATION > 0`),
+/// leaving non-v2 guests untouched (`None`).
+pub fn active_next_lease_generation(region: &[u8]) -> Option<u64> {
+    lease_generation(region)
+        .filter(|&cur| cur > 0)
+        .map(next_lease_generation)
+}
+
 /// Reads the cumulative count of deterministic edge pauses injected by
 /// `libvoidstar.so` from an initialized coverage `region`.
 pub fn edge_pauses(region: &[u8]) -> u64 {
@@ -2091,12 +2100,14 @@ mod tests {
         region[HDR_MAGIC..HDR_MAGIC + 4].copy_from_slice(&MAGIC.to_le_bytes());
         region[HDR_VERSION..HDR_VERSION + 4].copy_from_slice(&VERSION.to_le_bytes());
         assert_eq!(lease_generation(&region), Some(0));
+        assert_eq!(active_next_lease_generation(&region), None);
         assert_eq!(edge_pauses(&region), 0);
 
         region[HDR_LEASE_GENERATION..HDR_LEASE_GENERATION + 8]
             .copy_from_slice(&42u64.to_le_bytes());
         region[HDR_EDGE_PAUSES..HDR_EDGE_PAUSES + 8].copy_from_slice(&17u64.to_le_bytes());
         assert_eq!(lease_generation(&region), Some(42));
+        assert_eq!(active_next_lease_generation(&region), Some(43));
         assert_eq!(edge_pauses(&region), 17);
 
         assert_eq!(next_lease_generation(0), 1);

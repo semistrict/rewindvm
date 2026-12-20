@@ -87,18 +87,29 @@ int main(void)
 	/*
 	 * Hit edge 1 300 times before setup_complete. When EPS-lite is off
 	 * (default), bucket-aware leases cache hits locally so 300 hits take
-	 * far fewer than 300 FFI calls (specifically ~9 calls to saturate at 255,
-	 * then 0 FFI calls for the rest).
+	 * far fewer than 300 FFI calls (10 calls across AFL buckets 1, 2, 3, 4,
+	 * 8, 16, 32, 64, 128, 255, then 0 FFI calls for hits 256..300).
 	 */
 	uint64_t boot_ffi_calls = 0;
 
 	for (int i = 0; i < 300; i++)
 		(void)lease_hit(&leases[1], gen_addr, base_off + 1u, &boot_ffi_calls);
 
-	const char *eps_env = getenv("REWIND_EDGE_PAUSE_PPM");
-	int eps_on = eps_env != NULL && atoi(eps_env) > 0;
+	/*
+	 * Hit edge 12 exactly 3 times: AFL bucket 3 (1 << 2) must not be skipped
+	 * by a cached lease after count 2, so all 3 hits must call into
+	 * notify_coverage_v2 and update the shared counter to 3.
+	 */
+	uint64_t edge12_calls = 0;
 
-	if (!eps_on) {
+	for (int i = 0; i < 3; i++)
+		(void)lease_hit(&leases[12], gen_addr, base_off + 12u, &edge12_calls);
+	assert_always("v2_lease_preserves_bucket_3", edge12_calls == 3,
+		      "3 hits must each cross AFL buckets 1, 2, 3");
+
+	const char *check_cache = getenv("EXPECT_LEASE_CACHE");
+
+	if (check_cache != NULL && strcmp(check_cache, "1") == 0) {
 		char info[64];
 
 		snprintf(info, sizeof info, "boot_ffi_calls=%llu",
