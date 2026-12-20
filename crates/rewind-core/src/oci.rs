@@ -419,12 +419,27 @@ fn lookup_cached_ref(
     load_cached_oci(home, arch, &ptr.digest, &ptr.key_hex)
 }
 
-/// Collects stale OCI staging directories and orphaned OCI config/ref metadata
-/// files under `$REWIND_HOME/cache/oci/` for `rewind gc` (called while holding
-/// `home.alone()`).
+/// Extracts the owning PID from a staging directory name shaped
+/// `<prefix>-<pid>-<seq>` (for example `pull-12345-0` or `docker-save-12345-1`).
+fn oci_staging_pid(name: &str) -> Option<u32> {
+    let mut rev = name.rsplit('-');
+    let _seq = rev.next()?.parse::<u64>().ok()?;
+    let pid = rev.next()?.parse::<u32>().ok()?;
+    // Must still have a non-empty prefix before `-<pid>-<seq>`.
+    let prefix = rev.next()?;
+    if prefix.is_empty() {
+        return None;
+    }
+    Some(pid)
+}
+
+/// Collects stale OCI staging directories (from dead processes) and orphaned
+/// OCI config/ref metadata files under `$REWIND_HOME/cache/oci/` for
+/// `rewind gc`.
 pub(crate) fn collect_oci_leftovers(
     home: &Home,
     used_images: &HashSet<(u64, u64)>,
+    is_pid_alive: impl Fn(u32) -> bool,
 ) -> Result<Vec<(PathBuf, u64)>> {
     let mut found = Vec::new();
     let oci_root = home.oci_cache();
@@ -432,13 +447,20 @@ pub(crate) fn collect_oci_leftovers(
         return Ok(found);
     }
 
-    // 1. Any leftover staging directories from crashed/killed pulls.
+    // 1. Leftover staging directories from crashed/killed pulls only (never
+    //    sweep a directory whose owning PID is still alive).
     let staging_dir = oci_root.join("staging");
     match fs::read_dir(&staging_dir) {
         Ok(entries) => {
             for entry in entries {
                 let entry = entry?;
                 let path = entry.path();
+                let name = entry.file_name();
+                if let Some(pid) = oci_staging_pid(&name.to_string_lossy())
+                    && is_pid_alive(pid)
+                {
+                    continue;
+                }
                 let bytes = if entry.file_type()?.is_dir() {
                     crate::home::bytes_under(&path)
                 } else {
@@ -2051,15 +2073,20 @@ fn unpack_tar_reader<R: Read>(
                 continue;
             }
             if let Some(target_name) = fname.strip_prefix(".wh.") {
-                if !target_name.is_empty() && !target_name.contains('/') {
-                    let parent_raw = clean_rel.parent().unwrap_or_else(|| Path::new(""));
-                    let parent_rel = resolve_in_rootfs(rootfs, parent_raw, true)?;
-                    let target_rel = parent_rel.join(target_name);
-                    verify_no_symlink_ancestors(rootfs, &target_rel)?;
-                    let target_abs = rootfs.join(&target_rel);
-                    remove_path_force(&target_abs)?;
-                    remove_meta_subtree(meta_map, &target_rel);
+                if target_name.is_empty()
+                    || target_name == "."
+                    || target_name == ".."
+                    || target_name.contains('/')
+                {
+                    bail!("invalid OCI whiteout entry {fname:?}");
                 }
+                let parent_raw = clean_rel.parent().unwrap_or_else(|| Path::new(""));
+                let parent_rel = resolve_in_rootfs(rootfs, parent_raw, true)?;
+                let target_rel = parent_rel.join(target_name);
+                verify_no_symlink_ancestors(rootfs, &target_rel)?;
+                let target_abs = rootfs.join(&target_rel);
+                remove_path_force(&target_abs)?;
+                remove_meta_subtree(meta_map, &target_rel);
                 continue;
             }
         }
@@ -2491,6 +2518,26 @@ mod tests {
         assert!(unpack_layer_file(&hardlink_tar, &rootfs, &mut meta_map, None).is_err());
         assert!(!rootfs.join("loot.txt").exists());
 
+        // Malicious whiteout names `.wh...` (`..`) and `.wh..` (`.`) must fail closed.
+        for bad_wh in [".wh...", "sub/.wh...", ".wh.."] {
+            let wh_tar = tmp.join("evil-wh.tar");
+            {
+                let f = File::create(&wh_tar).unwrap();
+                let mut b = tar::Builder::new(f);
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(0);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                b.append_data(&mut hdr, bad_wh, &b""[..]).unwrap();
+                b.finish().unwrap();
+            }
+            assert!(
+                unpack_layer_file(&wh_tar, &rootfs, &mut meta_map, None).is_err(),
+                "expected {bad_wh} to be rejected"
+            );
+            assert!(rootfs.is_dir());
+        }
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -2631,6 +2678,7 @@ mod tests {
         let home = Home::at(tmp.join("home")).unwrap();
         fs::create_dir_all(home.images()).unwrap();
         fs::create_dir_all(home.oci_cache().join("staging/pull-999-1")).unwrap();
+        fs::create_dir_all(home.oci_cache().join("staging/pull-4242-0")).unwrap();
         fs::create_dir_all(home.oci_cache().join("configs")).unwrap();
         fs::create_dir_all(home.oci_cache().join("refs")).unwrap();
 
@@ -2668,12 +2716,13 @@ mod tests {
         )
         .unwrap();
 
-        let leftovers: HashSet<PathBuf> = collect_oci_leftovers(&home, &used)
+        let leftovers: HashSet<PathBuf> = collect_oci_leftovers(&home, &used, |pid| pid == 4242)
             .unwrap()
             .into_iter()
             .map(|(p, _)| p)
             .collect();
         assert!(leftovers.contains(&home.oci_cache().join("staging/pull-999-1")));
+        assert!(!leftovers.contains(&home.oci_cache().join("staging/pull-4242-0")));
         assert!(leftovers.contains(&orphan_cfg));
         assert!(leftovers.contains(&orphan_ref));
         assert!(!leftovers.contains(&keep_cfg));

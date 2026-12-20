@@ -662,7 +662,7 @@ fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Lefto
 
     // Stale OCI staging directories and orphaned OCI metadata under
     // `$REWIND_HOME/cache/oci/`.
-    for (path, bytes) in crate::oci::collect_oci_leftovers(home, used_images)? {
+    for (path, bytes) in crate::oci::collect_oci_leftovers(home, used_images, alive)? {
         found.push(Leftover { path, bytes });
     }
 

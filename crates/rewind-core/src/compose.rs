@@ -1010,12 +1010,22 @@ fn expand_compose_vars(input: &str, dotenv: &HashMap<String, String>) -> Result<
                 bail!("unterminated variable substitution in {input:?}");
             };
             let expr = &input[i + 2..i + 2 + rel_end];
-            if let Some((var, default)) = expr.split_once(":-") {
+            let name_len = expr
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            let var = &expr[..name_len];
+            let rest = &expr[name_len..];
+            if rest.is_empty() {
+                if let Some(v) = lookup_compose_var(var, dotenv) {
+                    out.push_str(&v);
+                }
+            } else if let Some(default) = rest.strip_prefix(":-") {
                 match lookup_compose_var(var, dotenv) {
                     Some(v) if !v.is_empty() => out.push_str(&v),
                     _ => out.push_str(default),
                 }
-            } else if let Some((var, msg)) = expr.split_once(":?") {
+            } else if let Some(msg) = rest.strip_prefix(":?") {
                 match lookup_compose_var(var, dotenv) {
                     Some(v) if !v.is_empty() => out.push_str(&v),
                     _ => bail!(
@@ -1023,12 +1033,12 @@ fn expand_compose_vars(input: &str, dotenv: &HashMap<String, String>) -> Result<
                         if msg.is_empty() { "required" } else { msg }
                     ),
                 }
-            } else if let Some((var, default)) = expr.split_once('-') {
+            } else if let Some(default) = rest.strip_prefix('-') {
                 match lookup_compose_var(var, dotenv) {
                     Some(v) => out.push_str(&v),
                     None => out.push_str(default),
                 }
-            } else if let Some((var, msg)) = expr.split_once('?') {
+            } else if let Some(msg) = rest.strip_prefix('?') {
                 match lookup_compose_var(var, dotenv) {
                     Some(v) => out.push_str(&v),
                     None => bail!(
@@ -1036,8 +1046,8 @@ fn expand_compose_vars(input: &str, dotenv: &HashMap<String, String>) -> Result<
                         if msg.is_empty() { "required" } else { msg }
                     ),
                 }
-            } else if let Some(v) = lookup_compose_var(expr, dotenv) {
-                out.push_str(&v);
+            } else {
+                bail!("unsupported Compose variable substitution `${{{expr}}}`");
             }
             i += 2 + rel_end + 1;
             continue;
@@ -1274,5 +1284,12 @@ mod tests {
         let err = expand_compose_vars("${REWIND_TEST_UNSET_REQ:?must set this}", &dotenv)
             .unwrap_err();
         assert!(err.to_string().contains("must set this"));
+        let err_dash = expand_compose_vars("${REWIND_TEST_UNSET_REQ?msg-with-dash}", &dotenv)
+            .unwrap_err();
+        assert!(err_dash.to_string().contains("msg-with-dash"));
+        assert_eq!(
+            expand_compose_vars("${REWIND_TEST_UNSET_REQ:-a?b}", &dotenv).unwrap(),
+            "a?b"
+        );
     }
 }

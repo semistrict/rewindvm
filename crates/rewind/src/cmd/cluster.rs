@@ -681,6 +681,7 @@ impl ClusterArgs {
             self.action,
             ClusterAction::Serve(_)
                 | ClusterAction::Run(_)
+                | ClusterAction::Pull(_)
                 | ClusterAction::Check(_)
                 | ClusterAction::Explore(_)
                 | ClusterAction::Replay(_)
