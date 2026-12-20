@@ -45,9 +45,9 @@ use rewind_vmm::{ClockSource, CpuModel, DirtyLog};
 use serde::{Deserialize, Serialize};
 
 use crate::cluster::{
-    ClusterRunOptions, InMemoryJudgeObserver, LifecycleResetKind, PreparedClusterTemplate,
-    TracedLogLine, TracedNetEvent, append_cluster_stop_failure, format_reason,
-    judge_cluster_node_with_assertions,
+    ClusterRunOptions, GuidanceBranchObs, InMemoryJudgeObserver, LifecycleResetKind,
+    PreparedClusterTemplate, PropertyBranchObs, TracedLogLine, TracedNetEvent,
+    append_cluster_stop_failure, format_reason, judge_cluster_node_with_assertions,
 };
 pub use crate::coverage::EdgeBuckets;
 use crate::coverage::{Feature, Point, Virgin, cluster_features_with};
@@ -289,8 +289,23 @@ struct RunCoverage {
     /// Total L1 + L2 guest syscall insertions dropped when a node's table filled.
     #[serde(default)]
     syscalls_dropped: u64,
+    /// Best live Antithesis guidance observations recorded during this branch.
+    #[serde(default)]
+    guidance: Vec<GuidanceBranchObs>,
+    /// Per-property catalog declarations and live evaluations observed in this branch.
+    #[serde(default)]
+    properties: Vec<(String, PropertyBranchObs)>,
     /// The region stats, summed over nodes.
     stats: RegionStats,
+}
+
+/// Domain separation salt XORed onto [`rewind_vmm::coverage::name_hash`] so
+/// Antithesis guidance frontier keys never collide with `probe_max` hashes.
+const GUIDANCE_HASH_SALT: u64 = 0x414e_5449_4755_4944;
+
+fn guidance_hash(id: &str) -> u64 {
+    let h = rewind_vmm::coverage::name_hash(id.as_bytes()) ^ GUIDANCE_HASH_SALT;
+    if h == 0 { 1 } else { h }
 }
 
 /// Virtual-time window within which probe crossings on two different nodes
@@ -564,6 +579,8 @@ enum ExploreResp {
         root_ns: u64,
         root_step: u64,
         boot_ms: u64,
+        root_guidance: Vec<GuidanceBranchObs>,
+        root_properties: Vec<(String, PropertyBranchObs)>,
     },
     Run(Box<std::result::Result<RunResult, String>>),
     /// Warm-root cache restoration failed (missing, corrupt, mismatched key/digest,
@@ -1150,6 +1167,8 @@ impl Sampler {
             buggify_sites,
             syscall_arches,
             syscalls_dropped,
+            guidance: Vec::new(),
+            properties: Vec::new(),
             stats,
         })
     }
@@ -1631,7 +1650,7 @@ impl WarmCluster {
             }
             None => (
                 self.cluster.rewind(self.root)?,
-                self.root_observer.clone(),
+                self.root_observer.clone_for_branch(),
                 Sampler::new(self.edge_buckets, self.edge_node_mask.clone()),
                 0,
             ),
@@ -1823,7 +1842,16 @@ impl WarmCluster {
             None => None,
         };
         let t_finish = rewind_vmm::profile_stats::enabled().then(Instant::now);
-        let coverage = sampler.finish(&self.cluster, &observer.lifecycle_resets)?;
+        let mut coverage = sampler.finish(&self.cluster, &observer.lifecycle_resets)?;
+        for g in observer.guidance.values() {
+            coverage
+                .max_values
+                .push((g.node, guidance_hash(&g.id), g.best_score, g.at_ns));
+            coverage.guidance.push(g.clone());
+        }
+        coverage
+            .properties
+            .extend(observer.properties.iter().map(|(k, v)| (k.clone(), v.clone())));
         if let Some(t) = t_finish {
             rewind_vmm::profile_stats::add(
                 &rewind_vmm::profile_stats::STATS.finish_ns,
@@ -1879,6 +1907,10 @@ struct WarmRootMeta {
     failed_assertions: Vec<Vec<rewind_trace::verdict::FailedAssertion>>,
     lifecycle_resets: Vec<(u64, usize, LifecycleResetKind)>,
     node_slice_ns: Vec<u64>,
+    #[serde(default)]
+    guidance: Vec<GuidanceBranchObs>,
+    #[serde(default)]
+    properties: BTreeMap<String, PropertyBranchObs>,
 }
 
 /// On-disk envelope for `meta.json`, verifying that observer metadata was not
@@ -2308,6 +2340,8 @@ fn save_warm_root(
             failed_assertions: root_observer.failed_assertions.clone(),
             lifecycle_resets: root_observer.lifecycle_resets.clone(),
             node_slice_ns: root_observer.node_slice_ns().to_vec(),
+            guidance: root_observer.guidance.values().cloned().collect(),
+            properties: root_observer.properties.clone(),
         };
         let meta_bytes = WarmRootEnvelope::seal(&meta)?;
         std::fs::write(tmp_dir.join(WARM_ROOT_META_FILE), &meta_bytes)
@@ -2598,6 +2632,8 @@ fn load_warm_root(
         meta.failed_assertions,
         meta.lifecycle_resets,
         meta.node_slice_ns,
+        meta.guidance,
+        meta.properties,
     );
     let boot_ms = boot_started.elapsed().as_millis() as u64;
     if rewind_vmm::profile_stats::enabled() {
@@ -2859,6 +2895,13 @@ pub fn run_explore_worker_stdio() -> Result<()> {
             root_ns: warm.root_ns,
             root_step: warm.cluster.cluster_step(),
             boot_ms,
+            root_guidance: warm.root_observer.guidance.values().cloned().collect(),
+            root_properties: warm
+                .root_observer
+                .properties
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
         },
     )?;
 
@@ -2924,6 +2967,8 @@ struct WorkerHandle {
     ready: bool,
     boot_ms: u64,
     root_ns: u64,
+    root_guidance: Vec<GuidanceBranchObs>,
+    root_properties: Vec<(String, PropertyBranchObs)>,
 }
 
 enum WorkerInitError {
@@ -2998,6 +3043,8 @@ impl WorkerHandle {
             ready: false,
             boot_ms: 0,
             root_ns: 0,
+            root_guidance: Vec::new(),
+            root_properties: Vec::new(),
         };
         let network_json = serde_json::to_string(&base_config.network)
             .context("encoding explore network config")
@@ -3022,11 +3069,17 @@ impl WorkerHandle {
         .map_err(WorkerInitError::Fatal)?;
         match read_frame::<_, ExploreResp>(&mut handle.stdout).map_err(WorkerInitError::Fatal)? {
             Some(ExploreResp::Ready {
-                boot_ms, root_ns, ..
+                boot_ms,
+                root_ns,
+                root_guidance,
+                root_properties,
+                ..
             }) => {
                 handle.ready = true;
                 handle.boot_ms = boot_ms;
                 handle.root_ns = root_ns;
+                handle.root_guidance = root_guidance;
+                handle.root_properties = root_properties;
                 Ok(handle)
             }
             Some(ExploreResp::WarmRootError(e)) => Err(WorkerInitError::WarmRootCorrupt(anyhow!(
@@ -3224,6 +3277,59 @@ pub struct CorpusEntry {
     pub picks: u32,
 }
 
+/// Campaign-level best guidance observation for one Antithesis guided assertion.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GuidanceSummary {
+    pub kind: rewind_trace::sdk::GuidanceKind,
+    pub maximize: bool,
+    pub best_value: f64,
+    pub hits: u64,
+}
+
+/// Campaign-level property catalog & evaluation summary aggregated across all
+/// explored branches (covering both native Rewind SDK and Antithesis SDKs).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PropertySummary {
+    pub kind: rewind_trace::sdk::PropertyKind,
+    pub must_hit: bool,
+    pub registered: bool,
+    pub hits: u64,
+    pub true_hits: u64,
+    pub false_hits: u64,
+    pub branches_hit: usize,
+    pub branches_true: usize,
+    pub branches_false: usize,
+}
+
+/// Returns human-readable descriptions of every campaign-level property whose
+/// reachability/sometimes goal was not met across the exploration campaign:
+/// - `Sometimes` / `Reachable` properties that were never true (`true_hits == 0`)
+/// - `Always` properties (`must_hit == true`) that were never evaluated (`hits == 0`)
+fn compute_unmet_properties(properties: &BTreeMap<String, PropertySummary>) -> Vec<String> {
+    let mut unmet = Vec::new();
+    for (id, p) in properties {
+        match p.kind {
+            rewind_trace::sdk::PropertyKind::Sometimes if p.true_hits == 0 => {
+                unmet.push(format!(
+                    "sometimes \"{id}\" was never true (hits={})",
+                    p.hits
+                ));
+            }
+            rewind_trace::sdk::PropertyKind::Reachable if p.true_hits == 0 => {
+                unmet.push(format!(
+                    "reachable \"{id}\" was never reached (hits={})",
+                    p.hits
+                ));
+            }
+            rewind_trace::sdk::PropertyKind::Always if p.must_hit && p.hits == 0 => {
+                unmet.push(format!("always \"{id}\" was never reached (0 hits)"));
+            }
+            _ => {}
+        }
+    }
+    unmet
+}
+
 /// What a search found.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SearchResult {
@@ -3237,6 +3343,12 @@ pub struct SearchResult {
     /// Peak value reached for each continuous progress probe (`probe_max`).
     #[serde(default)]
     pub max_probes: BTreeMap<String, u64>,
+    /// Best live Antithesis guidance value observed per guided assertion ID.
+    #[serde(default)]
+    pub guidance: BTreeMap<String, GuidanceSummary>,
+    /// Campaign-level property catalog & evaluation summary across all branches.
+    #[serde(default)]
+    pub properties: BTreeMap<String, PropertySummary>,
     /// Distinct concurrent cross-node probe pairs observed across the search.
     #[serde(default)]
     pub cross_node_pairs: usize,
@@ -3329,6 +3441,9 @@ struct MaxPoint {
 /// falls back to earlier stepping stones automatically.
 struct MaxFrontier {
     skyline: Vec<MaxPoint>,
+    /// True when `value` holds an IEEE-754 sortable `u64` from
+    /// [`rewind_trace::sdk::f64_to_sortable_u64`] (numeric Antithesis guidance).
+    is_float: bool,
     /// Number of runs that strictly raised `best_value()`.
     improvements: u64,
     /// Number of fresh root runs that strictly raised `best_value()`: a
@@ -3372,10 +3487,27 @@ impl MaxFrontier {
     }
 
     /// Whether jumping from `old_best` to `new_val` is a major milestone
-    /// (every step below 16, or at least +25% above 16) that warrants
-    /// preempting active bursts and resetting the plateau counter.
-    fn is_milestone(old_best: u64, new_val: u64) -> bool {
-        new_val > old_best && (old_best < 16 || new_val >= old_best.saturating_add(old_best / 4))
+    /// (every step below 16, or at least +25% above 16 for integer counters;
+    /// crossing zero or moving at least 25% of `|old|` / `0.25` for float
+    /// guidance scores) that warrants preempting active bursts and resetting
+    /// the plateau counter.
+    fn is_milestone(&self, old_best: u64, new_val: u64) -> bool {
+        if new_val <= old_best {
+            return false;
+        }
+        if self.is_float {
+            let old_f = rewind_trace::sdk::sortable_u64_to_f64(old_best);
+            let new_f = rewind_trace::sdk::sortable_u64_to_f64(new_val);
+            if !old_f.is_finite() || !new_f.is_finite() {
+                return true;
+            }
+            if old_f < 0.0 && new_f >= 0.0 {
+                return true;
+            }
+            (new_f - old_f) >= (old_f.abs() * 0.25).max(0.25)
+        } else {
+            old_best < 16 || new_val >= old_best.saturating_add(old_best / 4)
+        }
     }
 
     /// Inserts `(value, entry, at_ns, node)` into the skyline and prunes any
@@ -3383,7 +3515,7 @@ impl MaxFrontier {
     fn insert(&mut self, value: u64, entry: usize, at_ns: u64, node: u16, is_root: bool) {
         let old_best = self.best_value();
         let strict = value > old_best;
-        let milestone = Self::is_milestone(old_best, value);
+        let milestone = self.is_milestone(old_best, value);
         // Micro-increments past 16 inherit half the previous peak's picks so
         // +1 ticks (40 -> 41 -> 42) cannot loop the Max pool forever.
         let init_picks = if strict && !milestone {
@@ -3535,6 +3667,9 @@ struct Search<'a> {
     /// RAM (`KEPT_FORKS` capacity), used to discount replay cost on cache hits.
     worker_cache: Vec<Vec<(usize, u64)>>,
     names: BTreeMap<u64, String>,
+    guidance_hashes: BTreeMap<u64, rewind_trace::sdk::GuidanceKind>,
+    guidance: BTreeMap<String, (u64, GuidanceSummary)>,
+    properties: BTreeMap<String, PropertySummary>,
     syscall_arches: BTreeMap<u16, u32>,
     syscalls_dropped: u64,
     outcomes: Vec<BranchOutcome>,
@@ -3583,6 +3718,9 @@ impl<'a> Search<'a> {
             op_wins: HashMap::new(),
             worker_cache: (0..first_wave.max(1)).map(|_| Vec::new()).collect(),
             names: BTreeMap::new(),
+            guidance_hashes: BTreeMap::new(),
+            guidance: BTreeMap::new(),
+            properties: BTreeMap::new(),
             syscall_arches: BTreeMap::new(),
             syscalls_dropped: 0,
             outcomes: Vec::new(),
@@ -4591,6 +4729,86 @@ impl<'a> Search<'a> {
             .collect()
     }
 
+    fn merge_guidance(&mut self, obs: &[GuidanceBranchObs]) {
+        for g in obs {
+            self.guidance_hashes.insert(guidance_hash(&g.id), g.kind);
+            self.guidance
+                .entry(g.id.clone())
+                .and_modify(|(best_score, summary)| {
+                    summary.hits = summary.hits.saturating_add(g.hits);
+                    if g.best_score > *best_score {
+                        *best_score = g.best_score;
+                        summary.best_value = g.best_value;
+                    }
+                })
+                .or_insert_with(|| {
+                    (
+                        g.best_score,
+                        GuidanceSummary {
+                            kind: g.kind,
+                            maximize: g.maximize,
+                            best_value: g.best_value,
+                            hits: g.hits,
+                        },
+                    )
+                });
+        }
+    }
+
+    fn merge_properties(&mut self, props: &[(String, PropertyBranchObs)], count_branch: bool) {
+        for (id, prop) in props {
+            let entry = self
+                .properties
+                .entry(id.clone())
+                .or_insert_with(|| PropertySummary {
+                    kind: prop.kind,
+                    must_hit: prop.must_hit,
+                    registered: prop.registered,
+                    hits: 0,
+                    true_hits: 0,
+                    false_hits: 0,
+                    branches_hit: 0,
+                    branches_true: 0,
+                    branches_false: 0,
+                });
+            if prop.must_hit {
+                entry.must_hit = true;
+                if entry.kind == rewind_trace::sdk::PropertyKind::AlwaysOrUnreachable
+                    && prop.kind == rewind_trace::sdk::PropertyKind::Always
+                {
+                    entry.kind = rewind_trace::sdk::PropertyKind::Always;
+                }
+            }
+            entry.registered |= prop.registered;
+            entry.hits = entry.hits.saturating_add(prop.hits);
+            entry.true_hits = entry.true_hits.saturating_add(prop.true_hits);
+            entry.false_hits = entry.false_hits.saturating_add(prop.false_hits);
+            if count_branch {
+                if prop.hits > 0 {
+                    entry.branches_hit += 1;
+                }
+                if prop.true_hits > 0 {
+                    entry.branches_true += 1;
+                }
+                if prop.false_hits > 0 {
+                    entry.branches_false += 1;
+                }
+            }
+        }
+    }
+
+    /// Seeds campaign-level warm-root guidance and property observations once
+    /// before branches execute, so pre-fork warm-up activity is never counted
+    /// again per branch.
+    fn seed_warm_root(
+        &mut self,
+        root_guidance: &[GuidanceBranchObs],
+        root_properties: &[(String, PropertyBranchObs)],
+    ) {
+        self.merge_guidance(root_guidance);
+        self.merge_properties(root_properties, false);
+    }
+
     /// Takes a finished run in: its features into the virgin map, and the
     /// run into the corpus if it set any new one or reached a rare feature
     /// meaningfully earlier.
@@ -4620,6 +4838,8 @@ impl<'a> Search<'a> {
                 self.syscall_arches.entry(node).or_insert(arch);
             }
         }
+        self.merge_guidance(&coverage.guidance);
+        self.merge_properties(&coverage.properties, true);
         self.syscalls_dropped = self.syscalls_dropped.max(coverage.syscalls_dropped);
         let mut organic_points = BTreeSet::new();
         let mut run_points: HashMap<(u16, Point), u64> = HashMap::new();
@@ -4707,7 +4927,7 @@ impl<'a> Search<'a> {
                     let (admits, strict) = mf.classifies(val, at_ns);
                     if admits {
                         let trivial = mf.is_trivial_counter(self.root_runs.max(1));
-                        let milestone = MaxFrontier::is_milestone(old_best, val);
+                        let milestone = mf.is_milestone(old_best, val);
                         max_updates.push((node, hash, val, at_ns, strict, milestone && !trivial));
                         if strict {
                             new_max_record = true;
@@ -4965,6 +5185,8 @@ impl<'a> Search<'a> {
                 match self.max_frontier.get_mut(&(node, hash)) {
                     Some(mf) => mf.insert(val, id, at_ns, node, is_root),
                     None => {
+                        let is_float = self.guidance_hashes.get(&hash)
+                            == Some(&rewind_trace::sdk::GuidanceKind::Numeric);
                         self.max_frontier.insert(
                             (node, hash),
                             MaxFrontier {
@@ -4975,6 +5197,7 @@ impl<'a> Search<'a> {
                                     node,
                                     picks: 0,
                                 }],
+                                is_float,
                                 improvements: 1,
                                 root_improvements: u64::from(is_root),
                                 runs_at_best: 1,
@@ -5093,6 +5316,9 @@ impl<'a> Search<'a> {
     fn finish(self) -> SearchResult {
         let mut max_probes: BTreeMap<String, u64> = BTreeMap::new();
         for ((_, hash), mf) in &self.max_frontier {
+            if self.guidance_hashes.contains_key(hash) {
+                continue;
+            }
             let name = self
                 .names
                 .get(hash)
@@ -5104,6 +5330,12 @@ impl<'a> Search<'a> {
                 .and_modify(|cur| *cur = (*cur).max(best))
                 .or_insert(best);
         }
+        let guidance: BTreeMap<String, GuidanceSummary> = self
+            .guidance
+            .into_iter()
+            .map(|(k, (_, summary))| (k, summary))
+            .collect();
+        let properties = self.properties;
         let mut cross_node_pairs = 0usize;
         let mut switch_features = 0usize;
         for key in self.secondary_runs.keys() {
@@ -5130,6 +5362,8 @@ impl<'a> Search<'a> {
                 .into_iter()
                 .collect(),
             max_probes,
+            guidance,
+            properties,
             cross_node_pairs,
             switch_features,
             syscall_features,
@@ -5617,7 +5851,10 @@ impl ExplorePool {
         mut on_outcome: impl FnMut(&BranchOutcome),
     ) -> Result<SearchResult> {
         let first_wave = self.workers.len();
-        let search_state = Search::new(cfg, self.root_ns(), first_wave, self.node_count);
+        let mut search_state = Search::new(cfg, self.root_ns(), first_wave, self.node_count);
+        if let Some(w0) = self.workers.first() {
+            search_state.seed_warm_root(&w0.root_guidance, &w0.root_properties);
+        }
         let budget_deadline_mono_ns = cfg.time_budget.map(|b| {
             rewind_vmm::monotonic_now_ns()
                 .saturating_add(b.as_nanos().min(u128::from(u64::MAX)) as u64)
@@ -7922,6 +8159,10 @@ pub struct ExploreSpecOptions {
     /// Abort early when >= 80% of initial branches (after at least 10 runs)
     /// fail with the same canonical failure signature.
     pub abort_on_systematic_failure: bool,
+    /// Fail the exploration exit status when any campaign-level `Always`
+    /// (`must_hit: true`) property was never reached or any `Sometimes` /
+    /// `Reachable` property was never true across all explored branches.
+    pub strict_properties: bool,
     pub record_failure: bool,
     /// Minimize the first failing lineage on the warm worker pool and compute
     /// its passing-sibling divergence diff.
@@ -8035,6 +8276,28 @@ pub struct ExploreReport {
     /// Peak value reached for each continuous progress probe (`probe_max`).
     #[serde(default)]
     pub max_probes: BTreeMap<String, u64>,
+    /// Best live Antithesis guidance value observed per guided assertion ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub guidance: BTreeMap<String, GuidanceSummary>,
+    /// Campaign-level property catalog & evaluation summary across all branches.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, PropertySummary>,
+    /// Unmet campaign-level properties (unhit `Always` with `must_hit: true`,
+    /// or `Sometimes` / `Reachable` that were never true).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmet_properties: Vec<String>,
+    /// Whether `--strict-properties` was enabled for this campaign.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_properties: bool,
+    /// True when `strict_properties` is enabled and `unmet_properties` is
+    /// non-empty; shared authority across CLI, gRPC, and Python SDK.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub properties_failed: bool,
+    /// Campaign-level verdict (`"passed"`, `"failed"`, or `"error"`), taking
+    /// both branch failures and `properties_failed` into account so CLI, gRPC,
+    /// and Python SDK callers share one authoritative outcome.
+    #[serde(default)]
+    pub verdict: String,
     /// Distinct concurrent cross-node probe pairs observed across the search.
     #[serde(default)]
     pub cross_node_pairs: usize,
@@ -8574,6 +8837,17 @@ pub fn explore_cluster_spec(
         .first()
         .and_then(|g| g.recorded_run_id.clone());
 
+    let failed = total_branches - passed - errors;
+    let unmet_properties = compute_unmet_properties(&found.properties);
+    let properties_failed = opts.strict_properties && !unmet_properties.is_empty();
+    let verdict = if failed > 0 || properties_failed {
+        "failed".to_string()
+    } else if errors > 0 {
+        "error".to_string()
+    } else {
+        "passed".to_string()
+    };
+
     Ok(ExploreReport {
         name: spec.name.clone(),
         mode: opts.mode.as_str().to_string(),
@@ -8587,7 +8861,7 @@ pub fn explore_cluster_spec(
         branches_per_sec,
         total_branches,
         passed,
-        failed: total_branches - passed - errors,
+        failed,
         features: found.features,
         points: found.points,
         corpus_size: found.corpus.len(),
@@ -8597,6 +8871,12 @@ pub fn explore_cluster_spec(
             .collect(),
         probes: found.probes,
         max_probes: found.max_probes,
+        guidance: found.guidance,
+        unmet_properties,
+        properties: found.properties,
+        strict_properties: opts.strict_properties,
+        properties_failed,
+        verdict,
         cross_node_pairs: found.cross_node_pairs,
         switch_features: found.switch_features,
         syscall_features: found.syscall_features,
@@ -8693,6 +8973,8 @@ mod tests {
                 root_ns: 50_000_000,
                 root_step: 42,
                 boot_ms: 120,
+                root_guidance: Vec::new(),
+                root_properties: Vec::new(),
             },
         )
         .expect("writing a frame");
@@ -8703,6 +8985,7 @@ mod tests {
                 root_ns: 50_000_000,
                 root_step: 42,
                 boot_ms: 120,
+                ..
             })
         ));
     }
@@ -10060,6 +10343,8 @@ mod tests {
             ready: false,
             boot_ms: 0,
             root_ns: 0,
+            root_guidance: Vec::new(),
+            root_properties: Vec::new(),
         };
         assert!(read_frame::<_, ExploreResp>(&mut handle_eof.stdout).unwrap().is_none());
         drop(handle_eof);
@@ -10088,6 +10373,8 @@ mod tests {
             ready: false,
             boot_ms: 0,
             root_ns: 0,
+            root_guidance: Vec::new(),
+            root_properties: Vec::new(),
         };
         let t0 = Instant::now();
         drop(handle_hung);
@@ -11938,6 +12225,8 @@ mod tests {
             failed_assertions: vec![Vec::new()],
             lifecycle_resets: Vec::new(),
             node_slice_ns: vec![0],
+            guidance: Vec::new(),
+            properties: BTreeMap::new(),
         };
         let reset_entry = |meta: &WarmRootMeta, kf: Option<&[u8]>| {
             std::fs::write(
@@ -12728,5 +13017,206 @@ mod tests {
         assert_eq!(k_fixed, k_none);
         assert_ne!(k_fixed, k_ready);
         assert_ne!(k_ready, k_init);
+    }
+
+    #[test]
+    fn antithesis_guidance_drives_max_frontier_without_polluting_max_probes() {
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.max_branches = 6;
+        cfg.stop_on_failure = false;
+        let mut s = Search::new(&cfg, 0, 1, 1);
+
+        let make_run = |diff: f64, bool_true: u64, probe_val: u64, at_ns: u64| -> RunResult {
+            let num_score = rewind_trace::sdk::f64_to_sortable_u64(diff).unwrap();
+            let mut r = result(&[], 1000);
+            r.coverage.names = vec![(42, "raft_term".to_string())];
+            r.coverage.max_values = vec![
+                (0, 42, probe_val, at_ns),
+                (0, guidance_hash("lag"), num_score, at_ns),
+                (0, guidance_hash("all_ready"), bool_true, at_ns),
+            ];
+            r.coverage.guidance = vec![
+                GuidanceBranchObs {
+                    node: 0,
+                    id: "lag".into(),
+                    kind: rewind_trace::sdk::GuidanceKind::Numeric,
+                    maximize: true,
+                    best_score: num_score,
+                    best_value: diff,
+                    at_ns,
+                    hits: 2,
+                },
+                GuidanceBranchObs {
+                    node: 0,
+                    id: "all_ready".into(),
+                    kind: rewind_trace::sdk::GuidanceKind::Boolean,
+                    maximize: true,
+                    best_score: bool_true,
+                    best_value: bool_true as f64,
+                    at_ns,
+                    hits: 1,
+                },
+            ];
+            r
+        };
+
+        let j1 = s.next_job().unwrap();
+        s.take(j1, make_run(-10.0, 1, 5, 100));
+        assert_eq!(s.corpus.len(), 1);
+        assert!(s.max_frontier[&(0, guidance_hash("lag"))].is_float);
+        assert!(!s.max_frontier[&(0, guidance_hash("all_ready"))].is_float);
+
+        // Numeric guidance improves from -10.0 -> +0.5 (crosses zero: float milestone!)
+        let j2 = s.next_job().unwrap();
+        s.take(j2, make_run(0.5, 1, 5, 100));
+        assert_eq!(s.corpus.len(), 2);
+        let mf_lag = &s.max_frontier[&(0, guidance_hash("lag"))];
+        assert!(mf_lag.is_milestone(
+            rewind_trace::sdk::f64_to_sortable_u64(-10.0).unwrap(),
+            rewind_trace::sdk::f64_to_sortable_u64(0.5).unwrap(),
+        ));
+        assert!(!mf_lag.is_milestone(
+            rewind_trace::sdk::f64_to_sortable_u64(10.0).unwrap(),
+            rewind_trace::sdk::f64_to_sortable_u64(10.5).unwrap(),
+        ));
+        assert!(mf_lag.is_milestone(
+            rewind_trace::sdk::f64_to_sortable_u64(10.0).unwrap(),
+            rewind_trace::sdk::f64_to_sortable_u64(13.0).unwrap(),
+        ));
+
+        // Boolean guidance improves from 1 -> 3.
+        let j3 = s.next_job().unwrap();
+        s.take(j3, make_run(-2.0, 3, 5, 100));
+        assert_eq!(s.corpus.len(), 3);
+
+        let res = s.finish();
+        assert_eq!(res.max_probes.len(), 1);
+        assert_eq!(res.max_probes["raft_term"], 5);
+        assert_eq!(res.guidance.len(), 2);
+        assert_eq!(res.guidance["lag"].best_value, 0.5);
+        assert_eq!(res.guidance["lag"].hits, 6);
+        assert_eq!(res.guidance["all_ready"].best_value, 3.0);
+        assert_eq!(res.guidance["all_ready"].hits, 3);
+    }
+
+    #[test]
+    fn property_catalog_aggregation_and_unmet_properties() {
+        use rewind_trace::sdk::PropertyKind;
+
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.max_branches = 2;
+        cfg.stop_on_failure = false;
+        let mut s = Search::new(&cfg, 0, 1, 1);
+
+        let make_run = |props: Vec<(String, PropertyBranchObs)>| -> RunResult {
+            let mut r = result(&[], 1000);
+            r.coverage.properties = props;
+            r
+        };
+
+        // Branch 1: catalog entries + some_hit false, always_hit true.
+        let j1 = s.next_job().unwrap();
+        s.take(
+            j1,
+            make_run(vec![
+                (
+                    "always_unhit".into(),
+                    PropertyBranchObs {
+                        kind: PropertyKind::Always,
+                        must_hit: true,
+                        registered: true,
+                        hits: 0,
+                        true_hits: 0,
+                        false_hits: 0,
+                    },
+                ),
+                (
+                    "always_optional".into(),
+                    PropertyBranchObs {
+                        kind: PropertyKind::AlwaysOrUnreachable,
+                        must_hit: false,
+                        registered: true,
+                        hits: 0,
+                        true_hits: 0,
+                        false_hits: 0,
+                    },
+                ),
+                (
+                    "sometimes_never".into(),
+                    PropertyBranchObs {
+                        kind: PropertyKind::Sometimes,
+                        must_hit: true,
+                        registered: true,
+                        hits: 2,
+                        true_hits: 0,
+                        false_hits: 2,
+                    },
+                ),
+                (
+                    "sometimes_hit".into(),
+                    PropertyBranchObs {
+                        kind: PropertyKind::Sometimes,
+                        must_hit: true,
+                        registered: true,
+                        hits: 1,
+                        true_hits: 0,
+                        false_hits: 1,
+                    },
+                ),
+                (
+                    "reachable_never".into(),
+                    PropertyBranchObs {
+                        kind: PropertyKind::Reachable,
+                        must_hit: true,
+                        registered: true,
+                        hits: 0,
+                        true_hits: 0,
+                        false_hits: 0,
+                    },
+                ),
+                (
+                    "unreachable_ok".into(),
+                    PropertyBranchObs {
+                        kind: PropertyKind::Unreachable,
+                        must_hit: false,
+                        registered: true,
+                        hits: 0,
+                        true_hits: 0,
+                        false_hits: 0,
+                    },
+                ),
+            ]),
+        );
+
+        // Branch 2: sometimes_hit succeeds once!
+        let j2 = s.next_job().unwrap();
+        s.take(
+            j2,
+            make_run(vec![(
+                "sometimes_hit".into(),
+                PropertyBranchObs {
+                    kind: PropertyKind::Sometimes,
+                    must_hit: true,
+                    registered: true,
+                    hits: 1,
+                    true_hits: 1,
+                    false_hits: 0,
+                },
+            )]),
+        );
+
+        let res = s.finish();
+        let sh = &res.properties["sometimes_hit"];
+        assert_eq!((sh.hits, sh.true_hits, sh.false_hits), (2, 1, 1));
+        assert_eq!((sh.branches_hit, sh.branches_true, sh.branches_false), (2, 1, 1));
+
+        let unmet = compute_unmet_properties(&res.properties);
+        assert_eq!(unmet.len(), 3, "unmet={unmet:?}");
+        assert!(unmet.iter().any(|u| u.contains("always \"always_unhit\"")));
+        assert!(unmet.iter().any(|u| u.contains("reachable \"reachable_never\"")));
+        assert!(unmet.iter().any(|u| u.contains("sometimes \"sometimes_never\"")));
+        assert!(!unmet.iter().any(|u| u.contains("always_optional")));
+        assert!(!unmet.iter().any(|u| u.contains("sometimes_hit")));
+        assert!(!unmet.iter().any(|u| u.contains("unreachable_ok")));
     }
 }

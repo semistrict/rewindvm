@@ -5184,6 +5184,30 @@ pub(crate) enum LifecycleResetKind {
     Restart,
 }
 
+/// One per-`(node, id)` best Antithesis guidance observation recorded in a branch.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct GuidanceBranchObs {
+    pub(crate) node: u16,
+    pub(crate) id: String,
+    pub(crate) kind: rewind_trace::sdk::GuidanceKind,
+    pub(crate) maximize: bool,
+    pub(crate) best_score: u64,
+    pub(crate) best_value: f64,
+    pub(crate) at_ns: u64,
+    pub(crate) hits: u64,
+}
+
+/// One per-property summary accumulated within a branch (and carried across warm roots).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PropertyBranchObs {
+    pub(crate) kind: rewind_trace::sdk::PropertyKind,
+    pub(crate) must_hit: bool,
+    pub(crate) registered: bool,
+    pub(crate) hits: u64,
+    pub(crate) true_hits: u64,
+    pub(crate) false_hits: u64,
+}
+
 /// Zero-I/O observer that tracks exit statuses, failed SDK assertions, and
 /// node crash/restart lifecycle boundaries on the fly for fast in-memory
 /// exploration trials, plus optional post-fork network and console trace
@@ -5196,6 +5220,10 @@ pub(crate) struct InMemoryJudgeObserver {
     /// extraction orders crashes after equal-time pre-crash probes and restarts
     /// before equal-time post-restart probes (#1560, #1574).
     pub(crate) lifecycle_resets: Vec<(u64, usize, LifecycleResetKind)>,
+    /// Best live Antithesis guidance score per `(node, id)` in this branch.
+    pub(crate) guidance: BTreeMap<(u16, String), GuidanceBranchObs>,
+    /// Per-property catalog declarations and evaluations observed in this branch.
+    pub(crate) properties: BTreeMap<String, PropertyBranchObs>,
     init_marks: Vec<rewind_trace::InitMarks>,
     node_slice_ns: Vec<u64>,
     trace: Option<DivergenceTraceCapture>,
@@ -5211,6 +5239,8 @@ impl InMemoryJudgeObserver {
             statuses: vec![None; nodes],
             failed_assertions: vec![Vec::new(); nodes],
             lifecycle_resets: Vec::new(),
+            guidance: BTreeMap::new(),
+            properties: BTreeMap::new(),
             init_marks: vec![rewind_trace::InitMarks::default(); nodes],
             node_slice_ns: vec![0; nodes],
             trace: None,
@@ -5224,12 +5254,20 @@ impl InMemoryJudgeObserver {
         failed_assertions: Vec<Vec<FailedAssertion>>,
         lifecycle_resets: Vec<(u64, usize, LifecycleResetKind)>,
         node_slice_ns: Vec<u64>,
+        guidance: Vec<GuidanceBranchObs>,
+        properties: BTreeMap<String, PropertyBranchObs>,
     ) -> Self {
         let nodes = statuses.len();
+        let guidance_map = guidance
+            .into_iter()
+            .map(|g| ((g.node, g.id.clone()), g))
+            .collect();
         Self {
             statuses,
             failed_assertions,
             lifecycle_resets,
+            guidance: guidance_map,
+            properties,
             init_marks: vec![rewind_trace::InitMarks::default(); nodes],
             node_slice_ns,
             trace: None,
@@ -5241,6 +5279,22 @@ impl InMemoryJudgeObserver {
     pub(crate) fn set_stop_on_signal(&mut self, name: Option<String>) {
         self.stop_on_signal = name;
         self.signal_matched = false;
+    }
+
+    /// Clones a warm-root observer for a fresh branch rewind: preserves warm-up
+    /// exit statuses, failed assertions, lifecycle boundaries, and property
+    /// catalog registrations (`kind`, `must_hit`, `registered`), while resetting
+    /// warm-up evaluation counts (`hits`, `true_hits`, `false_hits`) and
+    /// `guidance` so pre-branch warm-up counts are not re-added on every branch.
+    pub(crate) fn clone_for_branch(&self) -> Self {
+        let mut out = self.clone();
+        out.guidance.clear();
+        for prop in out.properties.values_mut() {
+            prop.hits = 0;
+            prop.true_hits = 0;
+            prop.false_hits = 0;
+        }
+        out
     }
 
     pub(crate) fn signal_matched(&self) -> bool {
@@ -5332,6 +5386,63 @@ impl ClusterObserver for InMemoryJudgeObserver {
                         tid: event.tid,
                         text: mark.words(),
                     });
+                }
+                if let Some(prop) = event.property_event() {
+                    let entry = self
+                        .properties
+                        .entry(prop.id)
+                        .or_insert(PropertyBranchObs {
+                            kind: prop.kind,
+                            must_hit: prop.must_hit,
+                            registered: false,
+                            hits: 0,
+                            true_hits: 0,
+                            false_hits: 0,
+                        });
+                    if prop.must_hit {
+                        entry.must_hit = true;
+                        if entry.kind == rewind_trace::sdk::PropertyKind::AlwaysOrUnreachable
+                            && prop.kind == rewind_trace::sdk::PropertyKind::Always
+                        {
+                            entry.kind = rewind_trace::sdk::PropertyKind::Always;
+                        }
+                    }
+                    if !prop.hit {
+                        entry.registered = true;
+                    } else {
+                        entry.hits = entry.hits.saturating_add(1);
+                        if prop.condition {
+                            entry.true_hits = entry.true_hits.saturating_add(1);
+                        } else {
+                            entry.false_hits = entry.false_hits.saturating_add(1);
+                        }
+                    }
+                }
+                if let Some(g) = event.antithesis_guidance() {
+                    let at_ns = self.node_slice_ns.get(node).copied().unwrap_or(0);
+                    let node_u16 = node as u16;
+                    self.guidance
+                        .entry((node_u16, g.id.clone()))
+                        .and_modify(|cur| {
+                            cur.hits = cur.hits.saturating_add(1);
+                            if g.score > cur.best_score
+                                || (g.score == cur.best_score && at_ns < cur.at_ns)
+                            {
+                                cur.best_score = g.score;
+                                cur.best_value = g.value;
+                                cur.at_ns = at_ns;
+                            }
+                        })
+                        .or_insert(GuidanceBranchObs {
+                            node: node_u16,
+                            id: g.id,
+                            kind: g.kind,
+                            maximize: g.maximize,
+                            best_score: g.score,
+                            best_value: g.value,
+                            at_ns,
+                            hits: 1,
+                        });
                 }
                 if !self.signal_matched
                     && let Some(target) = self.stop_on_signal.as_deref()
@@ -8238,5 +8349,105 @@ mod keyframe_file_tests {
             obs.failed_assertions[0][0].text,
             r#"always "balance_conserved" failed: {"got":99}"#
         );
+    }
+
+    #[test]
+    fn in_memory_judge_observer_tracks_guidance_and_property_catalog() {
+        let make_mark = |pid: u32, payload: &str| -> Vec<u8> {
+            let mut r = Vec::new();
+            r.extend_from_slice(&((20 + payload.len()) as u32).to_le_bytes());
+            r.extend_from_slice(&10u16.to_le_bytes());
+            r.extend_from_slice(&0u16.to_le_bytes());
+            r.extend_from_slice(&pid.to_le_bytes());
+            r.extend_from_slice(&pid.to_le_bytes());
+            r.extend_from_slice(&0u32.to_le_bytes());
+            r.extend_from_slice(payload.as_bytes());
+            rewind_trace::stamped(&r, 0)
+        };
+
+        let mut obs = InMemoryJudgeObserver::new(2);
+        obs.node_slice_time(0, 100);
+        // Numeric guidance (maximize: true -> push left-right upward).
+        let g1 = r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"lag","message":"lag","hit":true,"maximize":true,"guidance_data":{"left":2.0,"right":10.0}}}"#;
+        obs.node_record(0, 1, &make_mark(10, g1));
+        obs.node_slice_time(0, 200);
+        let g2 = r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"lag","message":"lag","hit":true,"maximize":true,"guidance_data":{"left":9.0,"right":10.0}}}"#;
+        obs.node_record(0, 2, &make_mark(10, g2));
+        obs.node_slice_time(0, 300);
+        // Worse score must not overwrite best_value/at_ns, but still increments hits.
+        let g3 = r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"lag","message":"lag","hit":true,"maximize":true,"guidance_data":{"left":1.0,"right":10.0}}}"#;
+        obs.node_record(0, 3, &make_mark(10, g3));
+        // Catalog (`hit: false`) guidance must be ignored.
+        let g_cat = r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"lag","message":"lag","hit":false,"maximize":true,"guidance_data":{"left":999.0,"right":0.0}}}"#;
+        obs.node_record(0, 4, &make_mark(10, g_cat));
+
+        // Minimize guidance (`maximize: false`, e.g., always_greater_than): smaller diff wins.
+        let m1 = r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"headroom","message":"headroom","hit":true,"maximize":false,"guidance_data":{"left":10.0,"right":2.0}}}"#;
+        let m2 = r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"headroom","message":"headroom","hit":true,"maximize":false,"guidance_data":{"left":3.0,"right":2.0}}}"#;
+        obs.node_record(1, 1, &make_mark(11, m1));
+        obs.node_record(1, 2, &make_mark(11, m2));
+
+        // Boolean guidance (`sometimes_all`, maximize: true).
+        let b1 = r#"{"antithesis_guidance":{"guidance_type":"boolean","id":"all_ok","message":"all_ok","hit":true,"maximize":true,"guidance_data":{"a":true,"b":false,"c":true}}}"#;
+        obs.node_record(0, 5, &make_mark(10, b1));
+
+        // Property catalog + live evaluations.
+        let p_cat = r#"{"antithesis_assert":{"hit":false,"must_hit":true,"assert_type":"always","condition":false,"id":"inv_a","message":"inv_a"}}"#;
+        let p_ok = r#"{"antithesis_assert":{"hit":true,"must_hit":true,"assert_type":"always","condition":true,"id":"inv_a","message":"inv_a"}}"#;
+        let p_opt = r#"{"antithesis_assert":{"hit":false,"must_hit":false,"assert_type":"always","condition":false,"id":"opt_a","message":"opt_a"}}"#;
+        let p_some_cat = r#"{"antithesis_assert":{"hit":false,"must_hit":true,"assert_type":"sometimes","condition":false,"id":"some_a","message":"some_a"}}"#;
+        let p_some_false = r#"{"antithesis_assert":{"hit":true,"must_hit":true,"assert_type":"sometimes","condition":false,"id":"some_a","message":"some_a"}}"#;
+        for (i, payload) in [p_cat, p_ok, p_opt, p_some_cat, p_some_false]
+            .into_iter()
+            .enumerate()
+        {
+            obs.node_record(0, 10 + i as u64, &make_mark(10, payload));
+        }
+
+        let lag = &obs.guidance[&(0, "lag".into())];
+        assert_eq!(lag.best_value, -1.0);
+        assert_eq!(lag.at_ns, 200);
+        assert_eq!(lag.hits, 3);
+
+        let headroom = &obs.guidance[&(1, "headroom".into())];
+        assert_eq!(headroom.best_value, 1.0);
+        assert!(!headroom.maximize);
+        assert_eq!(headroom.hits, 2);
+
+        let all_ok = &obs.guidance[&(0, "all_ok".into())];
+        assert_eq!(all_ok.kind, rewind_trace::sdk::GuidanceKind::Boolean);
+        assert_eq!(all_ok.best_value, 2.0);
+        assert_eq!(all_ok.best_score, 2);
+
+        let inv_a = &obs.properties["inv_a"];
+        assert_eq!(inv_a.kind, rewind_trace::sdk::PropertyKind::Always);
+        assert!(inv_a.registered && inv_a.must_hit);
+        assert_eq!((inv_a.hits, inv_a.true_hits, inv_a.false_hits), (1, 1, 0));
+
+        let opt_a = &obs.properties["opt_a"];
+        assert_eq!(
+            opt_a.kind,
+            rewind_trace::sdk::PropertyKind::AlwaysOrUnreachable
+        );
+        assert!(opt_a.registered && !opt_a.must_hit);
+        assert_eq!(opt_a.hits, 0);
+
+        let some_a = &obs.properties["some_a"];
+        assert_eq!(some_a.kind, rewind_trace::sdk::PropertyKind::Sometimes);
+        assert!(some_a.registered && some_a.must_hit);
+        assert_eq!((some_a.hits, some_a.true_hits, some_a.false_hits), (1, 0, 1));
+
+        // Carrying observer state across warm-root restore preserves guidance & properties.
+        let restored = InMemoryJudgeObserver::from_warm_root(
+            obs.statuses.clone(),
+            obs.failed_assertions.clone(),
+            obs.lifecycle_resets.clone(),
+            obs.node_slice_ns().to_vec(),
+            obs.guidance.values().cloned().collect(),
+            obs.properties.clone(),
+        );
+        assert_eq!(restored.guidance.len(), 3);
+        assert_eq!(restored.properties.len(), 3);
+        assert_eq!(restored.guidance[&(0, "lag".into())].best_value, -1.0);
     }
 }

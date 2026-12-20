@@ -2030,6 +2030,7 @@ class Cluster:
         all: bool = False,
         max_failure_groups: Optional[int] = None,
         abort_on_systematic_failure: bool = True,
+        strict_properties: bool = False,
         record_failure: bool = False,
         minimize: bool = False,
         minimize_out: Optional[Union[str, os.PathLike[str]]] = None,
@@ -2092,6 +2093,7 @@ class Cluster:
             "buggify": bool(buggify),
             "all": bool(all),
             "abort_on_systematic_failure": bool(abort_on_systematic_failure),
+            "strict_properties": bool(strict_properties),
             "record_failure": bool(record_failure),
             "minimize": bool(minimize),
         }

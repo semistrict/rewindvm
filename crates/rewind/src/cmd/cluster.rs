@@ -310,6 +310,11 @@ pub(crate) struct ClusterExploreArgs {
     /// signature).
     #[arg(long = "no-abort-systematic")]
     pub(crate) no_abort_systematic: bool,
+    /// Exit non-zero if any `Always` (`must_hit: true`) property was never
+    /// reached or any `Sometimes` / `Reachable` property was never true across
+    /// all explored branches.
+    #[arg(long = "strict-properties")]
+    pub(crate) strict_properties: bool,
     /// Re-record the first failing branch with full keyframes for replay/inspection.
     #[arg(long = "record-failure")]
     pub(crate) record_failure: bool,
@@ -1271,6 +1276,7 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         run_all: args.all,
         max_failure_groups: args.max_failure_groups,
         abort_on_systematic_failure: !args.no_abort_systematic,
+        strict_properties: args.strict_properties,
         record_failure: args.record_failure,
         minimize: args.minimize,
         minimize_out: args.minimize_out.clone(),
@@ -1383,6 +1389,27 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect();
             println!("  max probes: {}", pairs.join(", "));
+        }
+        if !report.guidance.is_empty() {
+            let pairs: Vec<String> = report
+                .guidance
+                .iter()
+                .map(|(k, g)| {
+                    let dir = if g.maximize { "max" } else { "min" };
+                    format!("{k}({dir})={}", g.best_value)
+                })
+                .collect();
+            println!("  guidance: {}", pairs.join(", "));
+        }
+        if !report.properties.is_empty() {
+            println!(
+                "  properties: {} tracked ({} unmet)",
+                report.properties.len(),
+                report.unmet_properties.len()
+            );
+            for unmet in &report.unmet_properties {
+                println!("    unmet: {unmet}");
+            }
         }
         if report.cross_node_pairs > 0 || report.switch_features > 0 {
             println!(
@@ -1536,7 +1563,10 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         }
     }
 
-    Ok(explore_exit_code(report.failed, report.errors))
+    Ok(explore_exit_code(
+        report.failed + usize::from(report.properties_failed),
+        report.errors,
+    ))
 }
 
 fn explore_exit_code(failed: usize, errors: usize) -> ExitCode {

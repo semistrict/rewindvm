@@ -140,8 +140,19 @@ Fallback API:
 - **Native JSONL parsing in `/dev/rewind`**: Rewind decodes Antithesis JSONL
   marks directly:
   - `antithesis_assert` (`hit: true`) maps `always`, `sometimes`, `reachable`,
-    and `unreachable` assertions into Rewind's judge and failure reports
-    (ignoring startup `hit: false` catalog entries).
+    and `unreachable` assertions into Rewind's judge and failure reports.
+    Startup catalog declarations (`hit: false`) and evaluations aggregate across
+    every explored branch into `ExploreReport.properties` and
+    `unmet_properties` (pass `--strict-properties` or
+    `strict_properties=True` to set `ExploreReport.properties_failed = true`,
+    `ExploreReport.verdict = "failed"`, and a non-zero CLI exit code when a
+    `Sometimes` / `Reachable` property was never true or a `must_hit` `Always`
+    property was never reached).
+  - `antithesis_guidance` (`numeric` and `boolean`, `hit: true`) feeds directly
+    into `rewind cluster explore`'s guided hill-climbing frontier so rich
+    assertions (`always_less_than`, `always_greater_than`, `sometimes_all`,
+    `always_some`, etc.) steer schedules and faults toward extreme values,
+    reported in `ExploreReport.guidance`.
   - `antithesis_setup` (`status: "complete"`) emits the `setup_complete` signal
     so `rewind cluster explore --warm-until-signal setup_complete` and
     `Cluster.wait_signal("setup_complete")` work in every language without code
