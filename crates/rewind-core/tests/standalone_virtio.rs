@@ -120,6 +120,7 @@ fn standalone_spec(guest: &Guest, cpu: CpuModel, seed: u64) -> Spec {
             files: vec![JobFile {
                 path: "/tmp/standalone_virtio_e2e.sh".into(),
                 contents: GUEST_SCRIPT.to_string(),
+                mode: None,
             }],
             outputs: Vec::new(),
             output: Output::Plain,
@@ -385,6 +386,7 @@ fn determinism_counter_traps_sysgenid_and_getrandom() {
         spec.job.files = vec![JobFile {
             path: "/tmp/probe.b64".into(),
             contents: probe_b64.clone(),
+            mode: None,
         }];
         let run = Run::execute(
             &tmp.home,

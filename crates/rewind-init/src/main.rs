@@ -218,7 +218,11 @@ fn run() -> Result<()> {
                 .map_err(|e| format!("creating parent dir for {}: {e}", f.path))?;
         }
         fs::write(&path, &f.contents).map_err(|e| format!("writing {}: {e}", f.path))?;
-        chown(&path.to_string_lossy(), uid, gid)?;
+        let path_str = path.to_string_lossy();
+        chown(&path_str, uid, gid)?;
+        if let Some(mode) = f.mode {
+            chmod(&path_str, mode & 0o7777)?;
+        }
     }
     date_root(root)?;
     if job.sandbox == Sandbox::UidRange {

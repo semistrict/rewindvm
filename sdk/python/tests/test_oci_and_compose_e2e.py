@@ -249,6 +249,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
             env = os.environ.copy()
             env["REWIND_HOME"] = str(home)
             env["REWIND_OCI_OFFLINE"] = "1"
+            env.pop("COMPOSE_PROFILES", None)
 
             # 1. Build static Linux guest probe and pack into 2-layer gzipped OCI archive.
             guest_bin = tmp / "oci_guest_check"
@@ -256,12 +257,20 @@ class OciAndComposeE2ETest(unittest.TestCase):
             archive_path = tmp / "test-app.tar"
             _build_oci_archive(guest_bin, archive_path)
 
-            # 2. Copy standalone Compose fixture + bind-mounted config.
-            (tmp / "app.conf").write_text("mode=sim\n", encoding="utf-8")
+            # 2. Copy standalone Compose fixture + bind-mounted files with distinct modes.
+            app_conf = tmp / "app.conf"
+            app_conf.write_text("mode=sim\n", encoding="utf-8")
+            os.chmod(app_conf, 0o644)
+            run_sh = tmp / "run.sh"
+            run_sh.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(run_sh, 0o755)
+            secret_key = tmp / "secret.key"
+            secret_key.write_text("secret\n", encoding="utf-8")
+            os.chmod(secret_key, 0o600)
             compose_path = tmp / "docker-compose.yml"
             shutil.copyfile(FIXTURES / "oci_offline.compose.yml", compose_path)
 
-            # 3. CLI: `from-compose` -> JSON file.
+            # 3. CLI: `from-compose` -> JSON file (profiled `optional_tool` excluded by default).
             converted_json = tmp / "converted.json"
             _run_cmd(
                 [self.rewind_bin, "cluster", "from-compose", str(compose_path), "-o", str(converted_json)],
@@ -269,9 +278,12 @@ class OciAndComposeE2ETest(unittest.TestCase):
             )
             spec_obj = json.loads(converted_json.read_text(encoding="utf-8"))
             self.assertEqual(spec_obj["name"], "oci-e2e")
+            self.assertEqual(len(spec_obj["nodes"]), 1)
             self.assertEqual(spec_obj["nodes"][0]["image"], "oci-archive:./test-app.tar")
             self.assertEqual(spec_obj["nodes"][0]["disk_mount"], "/data")
             self.assertEqual(spec_obj["nodes"][0]["disk_mib"], 16)
+            self.assertEqual(spec_obj["nodes"][0]["aliases"], ["probe-host.local", "probe.alias"])
+            self.assertEqual(spec_obj["nodes"][0]["extra_hosts"], ["peer.ext:10.0.0.99"])
 
             # 4. CLI: `pull` pre-caches the OCI archive into $REWIND_HOME/images/oci-*.erofs.
             pull_out = _run_cmd(
@@ -297,6 +309,11 @@ class OciAndComposeE2ETest(unittest.TestCase):
             )
             self.assertIn("ARG1=custom-arg", logs_out.stdout)
             self.assertIn("OCI_COMPOSE_OK uid=1000 gid=1000 cwd=/app", logs_out.stdout)
+            logs_pos = _run_cmd(
+                [self.rewind_bin, "cluster", "logs", run_id, "probe"],
+                env=env,
+            )
+            self.assertEqual(logs_pos.stdout, logs_out.stdout)
 
             replay_out = _run_cmd(
                 [self.rewind_bin, "cluster", "replay", run_id, "--machine", "every", "--json"],
@@ -352,7 +369,18 @@ class OciAndComposeE2ETest(unittest.TestCase):
                             ["sdk-arg"],
                             role="driver",
                             image=f"oci-archive:{archive_path}",
-                            env={"OVERRIDE_ME": "from_compose", "EXTRA_VAR": "ok"},
+                            env={
+                                "OVERRIDE_ME": "from_compose",
+                                "EXTRA_VAR": "ok",
+                                "CHECK_BIND_CONF": "1",
+                            },
+                            files={
+                                "/etc/app.conf": ("mode=sim\n", 0o444),
+                                "/app/run.sh": ("#!/bin/sh\n", 0o755),
+                                "/app/secret.key": {"contents": "secret\n", "mode": 0o600},
+                            },
+                            aliases=["probe-host.local", "probe.alias"],
+                            extra_hosts=["peer.ext:10.0.0.99"],
                         )
                         await c.start()
                         await c.wait_exit(timeout_ms=8000)

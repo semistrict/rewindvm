@@ -96,14 +96,23 @@ pub fn format_property_scorecard(properties: &BTreeMap<String, PropertySummary>)
                 if p.hits == 0 {
                     "0 hits".to_string()
                 } else if p.false_hits > 0 {
-                    format!(
-                        "{}/{} true, {} false ({} branch{})",
-                        p.true_hits,
-                        p.hits,
-                        p.false_hits,
-                        p.branches_false,
-                        if p.branches_false == 1 { "" } else { "es" }
-                    )
+                    if p.branches_false == 0 {
+                        format!(
+                            "{}/{} true, {} false (warm root)",
+                            p.true_hits, p.hits, p.false_hits
+                        )
+                    } else {
+                        format!(
+                            "{}/{} true, {} false ({} branch{})",
+                            p.true_hits,
+                            p.hits,
+                            p.false_hits,
+                            p.branches_false,
+                            if p.branches_false == 1 { "" } else { "es" }
+                        )
+                    }
+                } else if p.branches_hit == 0 {
+                    format!("{} true (warm root)", p.true_hits)
                 } else {
                     format!(
                         "{} true ({} branch{})",
@@ -116,6 +125,8 @@ pub fn format_property_scorecard(properties: &BTreeMap<String, PropertySummary>)
             PropertyKind::Unreachable => {
                 if p.hits == 0 {
                     "never hit".to_string()
+                } else if p.branches_hit == 0 {
+                    format!("hit {} time(s) (warm root)", p.hits)
                 } else {
                     format!(
                         "hit {} time(s) across {} branch{}",
@@ -126,10 +137,14 @@ pub fn format_property_scorecard(properties: &BTreeMap<String, PropertySummary>)
                 }
             }
             PropertyKind::Sometimes | PropertyKind::Reachable => {
-                format!(
-                    "{}/{} true ({}/{} branches)",
-                    p.true_hits, p.hits, p.branches_true, p.branches_hit
-                )
+                if p.branches_hit == 0 && p.hits > 0 {
+                    format!("{}/{} true (warm root)", p.true_hits, p.hits)
+                } else {
+                    format!(
+                        "{}/{} true ({}/{} branches)",
+                        p.true_hits, p.hits, p.branches_true, p.branches_hit
+                    )
+                }
             }
         };
         out.push(format!(
@@ -326,17 +341,21 @@ fn render_properties_section(properties: &BTreeMap<String, PropertySummary>) -> 
     s.push_str("<th>Status</th><th>Kind</th><th>Property</th><th class=\"num\">True / Hits</th><th class=\"num\">Branches True / Hit</th><th class=\"num\">Must Hit</th>");
     s.push_str("</tr></thead><tbody>");
     for (status, id, p) in sorted_properties(properties) {
+        let branches_cell = if p.branches_hit == 0 && p.hits > 0 {
+            "warm root".to_string()
+        } else {
+            format!("{} / {}", p.branches_true, p.branches_hit)
+        };
         let _ = write!(
             s,
-            "<tr><td><span class=\"badge {}\">{}</span></td><td><code>{}</code></td><td><code>{}</code></td><td class=\"num\">{} / {}</td><td class=\"num\">{} / {}</td><td class=\"num\">{}</td></tr>",
+            "<tr><td><span class=\"badge {}\">{}</span></td><td><code>{}</code></td><td><code>{}</code></td><td class=\"num\">{} / {}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
             status.css_class(),
             status.as_str(),
             escape_html(p.kind.as_str()),
             escape_html(id),
             p.true_hits,
             p.hits,
-            p.branches_true,
-            p.branches_hit,
+            branches_cell,
             if p.must_hit { "yes" } else { "no" },
         );
     }
@@ -594,6 +613,7 @@ mod tests {
             properties_failed: true,
             verdict: "failed".to_string(),
             edge_pauses: 77,
+            buggify_sites: 0,
             cross_node_pairs: 0,
             switch_features: 0,
             syscall_features: 0,
@@ -671,5 +691,49 @@ mod tests {
             tricky_html.matches("<h2>Guidance Frontier</h2>").count(),
             1
         );
+
+        // Warm-root-only properties (branches_hit == 0, hits > 0) display as
+        // "warm root" instead of confusing "0/0 branches" / "0 branches".
+        let mut warm_props = BTreeMap::new();
+        warm_props.insert(
+            "setup_done".to_string(),
+            PropertySummary {
+                kind: PropertyKind::Reachable,
+                registered: true,
+                must_hit: true,
+                hits: 1,
+                true_hits: 1,
+                false_hits: 0,
+                branches_hit: 0,
+                branches_true: 0,
+                branches_false: 0,
+            },
+        );
+        warm_props.insert(
+            "warm_inv".to_string(),
+            PropertySummary {
+                kind: PropertyKind::Always,
+                registered: true,
+                must_hit: true,
+                hits: 2,
+                true_hits: 2,
+                false_hits: 0,
+                branches_hit: 0,
+                branches_true: 0,
+                branches_false: 0,
+            },
+        );
+        let warm_lines = format_property_scorecard(&warm_props);
+        assert!(
+            warm_lines.iter().all(|l| l.contains("(warm root)")),
+            "expected warm root labels: {warm_lines:?}"
+        );
+        assert!(
+            warm_lines.iter().all(|l| !l.contains("0/0 branches") && !l.contains("0 branches")),
+            "must not show 0 branches for warm-root hits: {warm_lines:?}"
+        );
+        let warm_html = render_properties_section(&warm_props);
+        assert!(warm_html.contains(">warm root<"));
+        assert!(!warm_html.contains(">0 / 0<"));
     }
 }

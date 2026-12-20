@@ -90,6 +90,8 @@ fn node_spec(name: &str, ip: &str, role: &str, cmd: &str, skew_ms: i64, drift_pp
         disk_mount: None,
         nested_kvm: false,
         files: Vec::new(),
+        aliases: Vec::new(),
+        extra_hosts: Vec::new(),
     }
 }
 
@@ -1567,6 +1569,7 @@ fn virtio_blk_console_rng_end_to_end_and_replay_determinism() {
         node.files = vec![rewind_trace::cluster::NodeFileSpec {
             path: "/tmp/virtio_v2_e2e.sh".into(),
             contents: GUEST_SCRIPT.into(),
+            mode: None,
         }];
         let spec = ClusterSpecFile {
             name: tag.into(),
@@ -1839,6 +1842,7 @@ fn interactive_set_disk_faults_records_and_replays_deterministically() {
     n0.files = vec![rewind_trace::cluster::NodeFileSpec {
         path: "/tmp/disk_faults_replay.sh".into(),
         contents: GUEST_SCRIPT.into(),
+        mode: None,
     }];
     let n1 = node_spec("n1", "10.0.0.2", "service", "sleep 60", 0, 0);
 

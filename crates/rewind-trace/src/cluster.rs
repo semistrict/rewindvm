@@ -251,6 +251,14 @@ pub struct NodeSpecFile {
     pub nested_kvm: bool,
     #[serde(default)]
     pub files: Vec<NodeFileSpec>,
+    /// Extra hostnames added for this node's IP in every node's `/etc/hosts`
+    /// (for example Compose `hostname:` and `networks.<net>.aliases`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    /// Extra `host:ip` (or `host=ip`) entries added to this node's `/etc/hosts`
+    /// (mirrors Docker Compose `extra_hosts`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_hosts: Vec<String>,
 }
 
 /// An inline file written into a node's filesystem before its command starts.
@@ -258,6 +266,9 @@ pub struct NodeSpecFile {
 pub struct NodeFileSpec {
     pub path: String,
     pub contents: String,
+    /// Optional POSIX permission bits (`0o7777` mask) preserved inside the guest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
 }
 
 /// Resolved cluster manifest persisted in `clusters/<id>/cluster.json`.

@@ -548,7 +548,11 @@ class Cluster:
         disk_image: Optional[Union[str, os.PathLike[str]]] = None,
         disk_mount: Optional[str] = None,
         nested_kvm: bool = False,
-        files: Optional[Dict[str, str]] = None,
+        files: Optional[
+            Dict[str, Union[str, Tuple[str, int], Dict[str, Any]]]
+        ] = None,
+        aliases: Optional[Sequence[str]] = None,
+        extra_hosts: Optional[Union[Dict[str, str], Sequence[str]]] = None,
     ) -> NodeHandle:
         """Registers a node before calling :meth:`start`."""
         if self._started:
@@ -569,9 +573,22 @@ class Cluster:
             env_list = [f"{k}={v}" for k, v in env.items()]
         elif env is not None:
             env_list = list(env)
-        file_list = (
-            [{"path": p, "contents": c} for p, c in files.items()] if files else []
-        )
+        file_list: List[Dict[str, Any]] = []
+        if files:
+            for p, spec_val in files.items():
+                if isinstance(spec_val, tuple):
+                    contents, mode = spec_val
+                    file_list.append({"path": p, "contents": contents, "mode": int(mode)})
+                elif isinstance(spec_val, dict):
+                    entry: Dict[str, Any] = {
+                        "path": p,
+                        "contents": str(spec_val["contents"]),
+                    }
+                    if spec_val.get("mode") is not None:
+                        entry["mode"] = int(spec_val["mode"])
+                    file_list.append(entry)
+                else:
+                    file_list.append({"path": p, "contents": spec_val})
         node: Dict[str, Any] = {
             "name": name,
             "role": role,
@@ -623,6 +640,13 @@ class Cluster:
             node["disk_mount"] = disk_mount
         if nested_kvm:
             node["nested_kvm"] = True
+        if aliases:
+            node["aliases"] = list(aliases)
+        if extra_hosts:
+            if isinstance(extra_hosts, dict):
+                node["extra_hosts"] = [f"{h}:{ip}" for h, ip in extra_hosts.items()]
+            else:
+                node["extra_hosts"] = list(extra_hosts)
         self._nodes.append(node)
         return NodeHandle(self, name)
 
@@ -2064,7 +2088,7 @@ class Cluster:
         spec_path: Optional[Union[str, os.PathLike[str]]] = None,
         *,
         mode: str = "guided",
-        branches: int = 32,
+        branches: Optional[int] = None,
         time_budget_ms: Optional[int] = None,
         sample_ms: int = 20,
         edge_buckets: str = "presence",
@@ -2149,7 +2173,6 @@ class Cluster:
             nodes_list = None
         params: Dict[str, Any] = {
             "mode": mode,
-            "branches": int(branches),
             "sample_ms": int(sample_ms),
             "edge_buckets": edge_buckets,
             "sancov": sancov,
@@ -2167,6 +2190,8 @@ class Cluster:
             "record_failure": bool(record_failure),
             "minimize": bool(minimize),
         }
+        if branches is not None:
+            params["branches"] = int(branches)
         if warm_until_signal is not None:
             params["warm_until_signal"] = str(warm_until_signal)
         if max_failure_groups is not None:
