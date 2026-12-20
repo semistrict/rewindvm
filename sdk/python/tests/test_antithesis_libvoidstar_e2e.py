@@ -347,6 +347,8 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
             self.assertAlmostEqual(guidance["c_oversized_num"]["best_value"], -3.5)
             self.assertIn("c_oversized_bool", guidance, og_report)
             self.assertAlmostEqual(guidance["c_oversized_bool"]["best_value"], 2.0)
+            self.assertIn("c_oversized_bool_map", guidance, og_report)
+            self.assertAlmostEqual(guidance["c_oversized_bool_map"]["best_value"], 3.0)
 
     def test_fallback_jsonl_via_sdk(self) -> None:
         rewind_bin = _e2e_prereqs()

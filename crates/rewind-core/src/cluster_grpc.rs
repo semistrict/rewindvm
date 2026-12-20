@@ -1020,8 +1020,11 @@ struct ExploreParams {
     record_failure: bool,
     #[serde(default)]
     minimize: bool,
+    minimize_max_trials: Option<usize>,
+    minimize_budget_ms: Option<u64>,
     minimize_out: Option<PathBuf>,
     repro_out: Option<PathBuf>,
+    report_html: Option<PathBuf>,
     wall_timeout_ms: Option<u64>,
     #[serde(default)]
     sites_from: Vec<PathBuf>,
@@ -2226,8 +2229,11 @@ fn handle_worker_op(
                 edge_pause_mode,
                 record_failure: params.record_failure,
                 minimize: params.minimize,
+                minimize_max_trials: params.minimize_max_trials,
+                minimize_budget: params.minimize_budget_ms.map(Duration::from_millis),
                 minimize_out: params.minimize_out.map(|p| resolve_path(p, defaults)),
                 repro_out: params.repro_out.map(|p| resolve_path(p, defaults)),
+                report_html: params.report_html.map(|p| resolve_path(p, defaults)),
                 wall_timeout: params.wall_timeout_ms.map(Duration::from_millis),
                 sites_from: params
                     .sites_from

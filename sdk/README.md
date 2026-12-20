@@ -158,7 +158,11 @@ Fallback API:
     `strict_properties=True` to set `ExploreReport.properties_failed = true`,
     `ExploreReport.verdict = "failed"`, and a non-zero CLI exit code when a
     `Sometimes` / `Reachable` property was never true or a `must_hit` `Always`
-    property was never reached).
+    property was never reached). Pass `--report-html <path>` (or
+    `report_html=...` in Python) to write a self-contained offline HTML
+    campaign property scorecard, and `--minimize-max-trials <N>` /
+    `--minimize-budget <secs>` (or `minimize_max_trials` / `minimize_budget_ms`)
+    to bound inline `--minimize` after `--time-budget`.
   - `antithesis_guidance` (`numeric` and `boolean`, `hit: true`) feeds directly
     into `rewind cluster explore`'s guided hill-climbing frontier so rich
     assertions (`always_less_than`, `always_greater_than`, `sometimes_all`,

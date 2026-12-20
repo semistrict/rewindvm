@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}} — Rewind Campaign Scorecard</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #0f1115;
+    --panel: #161a22;
+    --border: #262c38;
+    --text: #e6ebf2;
+    --muted: #9aa5b6;
+    --pass: #2ecc71;
+    --pass-bg: rgba(46, 204, 113, 0.14);
+    --fail: #ff5c5c;
+    --fail-bg: rgba(255, 92, 92, 0.16);
+    --warn: #f1c40f;
+    --warn-bg: rgba(241, 196, 15, 0.16);
+    --accent: #58a6ff;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f6f8fa;
+      --panel: #ffffff;
+      --border: #d0d7de;
+      --text: #1f2328;
+      --muted: #59636e;
+      --pass: #1a7f37;
+      --pass-bg: rgba(26, 127, 55, 0.10);
+      --fail: #cf222e;
+      --fail-bg: rgba(207, 34, 46, 0.10);
+      --warn: #9a6700;
+      --warn-bg: rgba(154, 103, 0, 0.12);
+      --accent: #0969da;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    line-height: 1.45;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 20px 24px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    margin-bottom: 20px;
+  }
+  h1 { margin: 0 0 4px 0; font-size: 20px; }
+  .subtitle { color: var(--muted); font-size: 13px; font-family: var(--mono); }
+  .badge {
+    display: inline-block;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    font-family: var(--mono);
+  }
+  .badge-pass { color: var(--pass); background: var(--pass-bg); }
+  .badge-fail { color: var(--fail); background: var(--fail-bg); }
+  .badge-unmet { color: var(--warn); background: var(--warn-bg); }
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 12px;
+    margin-bottom: 20px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px 16px;
+  }
+  .card-label { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+  .card-val { font-size: 20px; font-weight: 700; font-family: var(--mono); }
+  section {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px 20px;
+    margin-bottom: 20px;
+  }
+  h2 { margin: 0 0 12px 0; font-size: 16px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+  tr:last-child td { border-bottom: none; }
+  code, pre {
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  pre {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 12px;
+    overflow-x: auto;
+    margin: 8px 0 0 0;
+  }
+  .num { font-family: var(--mono); text-align: right; white-space: nowrap; }
+  .muted { color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>{{TITLE}}</h1>
+      <div class="subtitle">{{SUBTITLE}}</div>
+    </div>
+    <span class="badge {{VERDICT_CLASS}}">{{VERDICT_LABEL}}</span>
+  </header>
+  <div class="cards">{{SUMMARY_CARDS}}</div>
+  {{PROPERTIES_SECTION}}
+  {{GUIDANCE_SECTION}}
+  {{FAILURES_SECTION}}
+</div>
+</body>
+</html>

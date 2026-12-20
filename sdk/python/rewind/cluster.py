@@ -2035,8 +2035,11 @@ class Cluster:
         edge_pause_mode: str = "uniform",
         record_failure: bool = False,
         minimize: bool = False,
+        minimize_max_trials: Optional[int] = None,
+        minimize_budget_ms: Optional[int] = None,
         minimize_out: Optional[Union[str, os.PathLike[str]]] = None,
         repro_out: Optional[Union[str, os.PathLike[str]]] = None,
+        report_html: Optional[Union[str, os.PathLike[str]]] = None,
         wall_timeout_ms: Optional[int] = None,
         sites_from: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
     ) -> Dict[str, Any]:
@@ -2158,10 +2161,16 @@ class Cluster:
                 if isinstance(disk_faults, DiskFaults)
                 else dict(disk_faults)
             )
+        if minimize_max_trials is not None:
+            params["minimize_max_trials"] = int(minimize_max_trials)
+        if minimize_budget_ms is not None:
+            params["minimize_budget_ms"] = int(minimize_budget_ms)
         if minimize_out is not None:
             params["minimize_out"] = self._host_path(minimize_out)
         if repro_out is not None:
             params["repro_out"] = self._host_path(repro_out)
+        if report_html is not None:
+            params["report_html"] = self._host_path(report_html)
         if wall_timeout_ms is not None:
             params["wall_timeout_ms"] = int(wall_timeout_ms)
         if sites_from:

@@ -35,6 +35,7 @@ pub mod progress;
 pub mod prune;
 pub mod run;
 mod run_index;
+pub mod scorecard;
 #[cfg(test)]
 mod settle;
 pub mod source_cache;

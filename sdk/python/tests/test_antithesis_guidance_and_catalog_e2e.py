@@ -55,10 +55,26 @@ class AntithesisGuidanceUnitTest(unittest.TestCase):
         async def _fake_invoke(fn):
             return await fn(fake_stub)
 
-        cluster._grpc = type("Grpc", (), {"invoke": AsyncMock(side_effect=_fake_invoke)})()
+        cluster._grpc = type(
+            "Grpc",
+            (),
+            {"is_local_target": True, "invoke": AsyncMock(side_effect=_fake_invoke)},
+        )()
 
-        res = asyncio.run(cluster.explore(branches=2, strict_properties=True))
+        res = asyncio.run(
+            cluster.explore(
+                branches=2,
+                strict_properties=True,
+                minimize_max_trials=12,
+                minimize_budget_ms=5000,
+                report_html=Path("scorecard.html"),
+            )
+        )
         self.assertTrue(captured["params"]["strict_properties"])
+        self.assertEqual(captured["params"]["minimize_max_trials"], 12)
+        self.assertEqual(captured["params"]["minimize_budget_ms"], 5000)
+        self.assertTrue(os.path.isabs(captured["params"]["report_html"]))
+        self.assertTrue(captured["params"]["report_html"].endswith("scorecard.html"))
         self.assertTrue(res["strict_properties"])
 
 
@@ -107,7 +123,9 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
             unmet_spec = _write_spec("guidance-unmet", satisfy_all=False)
             ok_spec = _write_spec("guidance-ok", satisfy_all=True)
 
-            # 1. Without --strict-properties: exits 0, reports guidance + properties + unmet.
+            # 1. Without --strict-properties: exits 0, reports guidance + properties + unmet,
+            #    and writes self-contained HTML scorecard when --report-html is set.
+            cli_html = tmp / "cli-scorecard.html"
             base_res = subprocess.run(
                 [
                     rewind_bin,
@@ -122,6 +140,8 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
                     "1",
                     "--warm-until-signal",
                     "setup_complete",
+                    "--report-html",
+                    str(cli_html),
                     "--json",
                 ],
                 env=env,
@@ -176,6 +196,14 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
             self.assertEqual(len(unmet), 2, unmet)
             self.assertTrue(any("sometimes_never" in u for u in unmet), unmet)
             self.assertTrue(any("reachable_never" in u for u in unmet), unmet)
+
+            self.assertEqual(report.get("report_html_path"), str(cli_html), report)
+            self.assertTrue(cli_html.is_file(), "expected HTML scorecard file")
+            html_body = cli_html.read_text(encoding="utf-8")
+            self.assertIn("Property Scorecard", html_body)
+            self.assertIn("sometimes_never", html_body)
+            self.assertIn("UNMET", html_body)
+            self.assertIn("lag_margin", html_body)
 
             # 2. With --strict-properties and unmet properties: exits non-zero.
             strict_fail = subprocess.run(
@@ -264,12 +292,16 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
                             files={"/guest.sh": guest_script},
                             role="driver",
                         )
+                        sdk_html = tmp / "sdk-scorecard.html"
                         return await cluster.explore(
                             mode="flat",
                             branches=1,
                             jobs=1,
                             warm_until_signal="setup_complete",
                             strict_properties=True,
+                            minimize_max_trials=8,
+                            minimize_budget_ms=5000,
+                            report_html=sdk_html,
                         )
 
                 sdk_report = asyncio.run(_run_sdk())
@@ -278,6 +310,12 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
                 self.assertEqual(sdk_report["verdict"], "failed", sdk_report)
                 self.assertAlmostEqual(sdk_report["guidance"]["lag_margin"]["best_value"], -3.0)
                 self.assertEqual(len(sdk_report["unmet_properties"]), 2, sdk_report)
+                self.assertTrue((tmp / "sdk-scorecard.html").is_file())
+                self.assertEqual(
+                    Path(sdk_report["report_html_path"]).resolve(),
+                    (tmp / "sdk-scorecard.html").resolve(),
+                    sdk_report,
+                )
             finally:
                 if prev_home is None:
                     os.environ.pop("REWIND_HOME", None)

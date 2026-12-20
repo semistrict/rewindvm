@@ -138,6 +138,24 @@ int main(void)
 			 "\"id\":\"c_oversized_bool\",\"message\":\"c_oversized_bool\","
 			 "\"guidance_data\":{\"a\":true,\"b\":false,\"c\":true}}}");
 		emit(big);
+
+		/* Also test an oversized (>4.8 KiB) boolean guidance_data object itself. */
+		p = (size_t)snprintf(
+			big, sizeof big,
+			"{\"antithesis_guidance\":{\"guidance_type\":\"boolean\",\"hit\":true,"
+			"\"maximize\":true,\"id\":\"c_oversized_bool_map\","
+			"\"message\":\"c_oversized_bool_map\",\"guidance_data\":{");
+		for (int k = 0; k < 7; k++) {
+			if (k > 0)
+				big[p++] = ',';
+			big[p++] = '"';
+			for (int j = 0; j < 700 && p + 64 < sizeof big; j++)
+				big[p++] = (char)('a' + ((k + j) % 26));
+			p += (size_t)snprintf(big + p, sizeof big - p, "_%d\":%s", k,
+					      (k < 3) ? "true" : "false");
+		}
+		snprintf(big + p, sizeof big - p, "}}}");
+		emit(big);
 	} else if (mode && strcmp(mode, "branch") == 0 && (post & 3u) == 0u) {
 		snprintf(line, sizeof line,
 			 "{\"antithesis_assert\":{\"hit\":true,\"must_hit\":true,"
