@@ -7404,9 +7404,6 @@ fn minimize_lineage_with(
             *budget_exhausted = true;
             to_run.truncate(budget);
         }
-        for c in &to_run {
-            tested.insert(c.clone());
-        }
         let batch = eval_batch(&to_run);
         let expired_after_batch = deadline_expired(deadline);
         let mut completed = 0usize;
@@ -7424,6 +7421,10 @@ fn minimize_lineage_with(
                 }
                 continue;
             }
+            // Only memoize candidates that completed cleanly with a
+            // deterministic pass/fail verdict so transient per-trial errors
+            // (e.g. wall timeouts) remain retryable in later rounds.
+            tested.insert(cand.clone());
             if !outcome_matches_failure(&out, fail) {
                 continue;
             }
@@ -7567,7 +7568,70 @@ fn minimize_lineage_with(
                 c[0].from_ns = root_ns;
                 cands.push(c);
             }
-            if !run_candidates!(cands) {
+            let unique = dedup_cands(cands, &best, &tested);
+            let winners = eval_winners(
+                unique,
+                &mut trials,
+                &mut error_trials,
+                &mut budget_exhausted,
+                &mut transport_error,
+                &mut tested,
+            );
+            if winners.is_empty() {
+                break;
+            }
+            let min_len = winners.iter().map(|(_, c, _)| c.len()).min().unwrap_or(0);
+            let mut union_accepted = false;
+            if min_len == best.len() && winners.len() > 1 && transport_error.is_none() {
+                let mut union = best.clone();
+                for (_, cand, _) in &winners {
+                    if cand.len() != best.len() {
+                        continue;
+                    }
+                    for i in 0..best.len() {
+                        if cand[i].faults.is_empty() {
+                            union[i].faults.clear();
+                        }
+                        if cand[i].delayed_faults.is_empty() {
+                            union[i].delayed_faults.clear();
+                        }
+                        if cand[i].force_buggify.is_empty() {
+                            union[i].force_buggify.clear();
+                        }
+                        if !cand[i].nemesis {
+                            union[i].nemesis = false;
+                        }
+                        if !cand[i].buggify {
+                            union[i].buggify = false;
+                            union[i].force_buggify.clear();
+                        }
+                    }
+                    if cand[0].from_ns == root_ns {
+                        union[0].from_ns = root_ns;
+                    }
+                }
+                let best_single_key = winners
+                    .iter()
+                    .map(|(_, c, _)| {
+                        (
+                            c.len(),
+                            lineage_mutation_count(c),
+                            c.first().map_or(root_ns, |s| s.from_ns),
+                        )
+                    })
+                    .min();
+                let union_key = (
+                    union.len(),
+                    lineage_mutation_count(&union),
+                    union.first().map_or(root_ns, |s| s.from_ns),
+                );
+                if best_single_key.is_some_and(|k| union_key < k) {
+                    union_accepted = run_candidates!(vec![union]);
+                }
+            }
+            if !union_accepted
+                && !accept_best(winners, &mut best, &mut best_outcome, &transport_error)
+            {
                 break;
             }
         }
@@ -8440,8 +8504,9 @@ pub struct ExploreSpecOptions {
     pub sites_from: Vec<PathBuf>,
 }
 
-/// Maximum number of distinct failure signatures recorded to disk when
-/// `--record-failure` is combined with `--all`.
+/// Hard upper bound on distinct failure signatures recorded to disk when
+/// `--record-max-groups` is specified (defaults to 1 with `--record-failure`,
+/// or up to this cap with `--record-max-groups 0`).
 const MAX_RECORDED_FAILURE_GROUPS: usize = 16;
 
 /// Canonical failure signature used to deduplicate failing exploration branches.
@@ -8594,8 +8659,9 @@ pub struct ExploreReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimized_failure: Option<MinimizedFailure>,
     /// Distinct failure signatures observed across failing branches, in
-    /// first-seen order. When `--record-failure` is enabled, up to 16 distinct
-    /// signatures each receive a recorded cluster run ID.
+    /// first-seen order. When `--record-failure` is enabled, the first
+    /// signature receives a recorded cluster run ID by default (configurable
+    /// via `--record-max-groups`, up to 16).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failure_groups: Vec<FailureGroup>,
     /// Runs Rewind failed to make, and the first of them, with its lineage.
@@ -13917,5 +13983,55 @@ mod tests {
             summary.outcome.lineage[0].faults,
             vec![BranchFault::Crash { node: 1 }]
         );
+
+        // Per-candidate errors (e.g. wall timeouts) must NOT be memoized in
+        // `tested` so a subsequent round can retry and accept the reduction.
+        let one_step = vec![LineageStep {
+            from_ns: 80_000_000,
+            seed: 3,
+            schedule: 3,
+            buggify: true,
+            nemesis: true,
+            force_buggify: Vec::new(),
+            faults: vec![BranchFault::Crash { node: 1 }],
+            delayed_faults: Vec::new(),
+        }];
+        let mut retry_fail = fail.clone();
+        retry_fail.lineage = one_step;
+        let mut attempts_without_nemesis = 0usize;
+        let retry_sum = minimize_lineage_with(root_ns, &retry_fail, 64, None, &mut |batch| {
+            BatchEval {
+                outcomes: batch
+                    .iter()
+                    .map(|lin| {
+                        // First time `nemesis=false` (while `buggify=true`) is
+                        // tried, simulate a transient per-trial timeout error.
+                        if lin.len() == 1 && !lin[0].nemesis && lin[0].buggify {
+                            attempts_without_nemesis += 1;
+                            if attempts_without_nemesis == 1 {
+                                return Some(BranchOutcome::errored(
+                                    lin.clone(),
+                                    "transient timeout".into(),
+                                ));
+                            }
+                        }
+                        let reproduces = lin
+                            .iter()
+                            .any(|s| s.faults.contains(&BranchFault::Crash { node: 1 }));
+                        let mut out = retry_fail.clone();
+                        out.lineage = lin.clone();
+                        out.passed = !reproduces;
+                        if !reproduces {
+                            out.failure_reasons.clear();
+                        }
+                        Some(out)
+                    })
+                    .collect(),
+                transport_error: None,
+            }
+        });
+        assert!(!retry_sum.outcome.lineage[0].nemesis);
+        assert!(!retry_sum.outcome.lineage[0].buggify);
+        assert_eq!(retry_sum.outcome.lineage[0].from_ns, root_ns);
     }
 }
