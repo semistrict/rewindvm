@@ -40,6 +40,49 @@ pub fn parse_compose_file(path: &Path) -> Result<ClusterSpecFile> {
         .with_context(|| format!("parsing Compose file {}", path.display()))
 }
 
+/// Converts a Compose file into a [`ClusterSpecFile`], optionally writing it
+/// atomically to `out_path` and rebasing any relative local paths (`image`,
+/// `root`, `disk_image`) against the Compose file's directory when `out_path`
+/// lives in a different directory.
+pub fn from_compose_file(path: &Path, out_path: Option<&Path>) -> Result<ClusterSpecFile> {
+    let mut spec = parse_compose_file(path)?;
+    if let Some(out) = out_path {
+        let compose_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let out_dir = out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let same_dir = match (fs::canonicalize(compose_dir), fs::canonicalize(out_dir)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => compose_dir == out_dir,
+        };
+        if !same_dir {
+            let abs_compose_dir =
+                fs::canonicalize(compose_dir).unwrap_or_else(|_| compose_dir.to_path_buf());
+            for node in &mut spec.nodes {
+                if let Some(img) = &node.image {
+                    node.image = Some(crate::oci::rebase_local_oci_ref(img, &abs_compose_dir));
+                }
+                if let Some(root) = &node.root
+                    && !root.is_absolute()
+                {
+                    node.root = Some(abs_compose_dir.join(root));
+                }
+                if let Some(disk_img) = &node.disk_image
+                    && !disk_img.is_absolute()
+                {
+                    node.disk_image = Some(abs_compose_dir.join(disk_img));
+                }
+            }
+        }
+        write_cluster_spec_json(&spec, out)?;
+    }
+    Ok(spec)
+}
+
 /// Atomically writes `spec` as pretty-printed JSON to `out_path` via a
 /// same-directory temporary file and rename.
 pub fn write_cluster_spec_json(spec: &ClusterSpecFile, out_path: &Path) -> Result<()> {
@@ -80,6 +123,7 @@ pub fn parse_compose_str(
     base_dir: &Path,
     fallback_name: &str,
 ) -> Result<ClusterSpecFile> {
+    let dotenv = load_project_dotenv(base_dir)?;
     let mut doc: Value = serde_yaml_ng::from_str(yaml_text).context("invalid YAML syntax")?;
     doc.apply_merge()
         .context("expanding YAML merge keys (`<<`)")?;
@@ -94,7 +138,7 @@ pub fn parse_compose_str(
     let cluster_name = compose
         .name
         .as_deref()
-        .map(expand_compose_vars)
+        .map(|s| expand_compose_vars(s, &dotenv))
         .transpose()?
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| fallback_name.to_string());
@@ -106,7 +150,7 @@ pub fn parse_compose_str(
 
     let mut nodes = Vec::with_capacity(compose.services.len());
     for (svc_name, svc) in &compose.services {
-        nodes.push(convert_service(svc_name, svc, base_dir)?);
+        nodes.push(convert_service(svc_name, svc, base_dir, &dotenv)?);
     }
 
     Ok(ClusterSpecFile {
@@ -122,6 +166,16 @@ pub fn parse_compose_str(
         nemesis: x_cluster.nemesis,
         nodes,
     })
+}
+
+fn load_project_dotenv(base_dir: &Path) -> Result<HashMap<String, String>> {
+    let path = base_dir.join(".env");
+    if !path.is_file() {
+        return Ok(HashMap::new());
+    }
+    let pairs = parse_env_file(&path)
+        .with_context(|| format!("reading Compose project {}", path.display()))?;
+    Ok(pairs.into_iter().collect())
 }
 
 fn default_cluster_name_from_path(path: &Path) -> String {
@@ -404,6 +458,7 @@ fn convert_service(
     name: &str,
     svc: &ComposeService,
     base_dir: &Path,
+    dotenv: &HashMap<String, String>,
 ) -> Result<NodeSpecFile> {
     if let Some(deploy) = &svc.deploy
         && let Some(replicas) = deploy.replicas
@@ -416,10 +471,10 @@ fn convert_service(
     }
 
     let x = svc.x_rewind.as_ref();
-    let labels = parse_labels(svc.labels.as_ref())?;
+    let labels = parse_labels(svc.labels.as_ref(), dotenv)?;
 
     let image = match &svc.image {
-        Some(raw) => Some(expand_compose_vars(raw)?),
+        Some(raw) => Some(expand_compose_vars(raw, dotenv)?),
         None => None,
     };
     let root = x.and_then(|xr| xr.root.clone());
@@ -438,11 +493,11 @@ fn convert_service(
     }
 
     let entrypoint = match &svc.entrypoint {
-        Some(spec) => Some(parse_command_spec(spec)?),
+        Some(spec) => Some(parse_command_spec(spec, dotenv)?),
         None => None,
     };
     let command = match &svc.command {
-        Some(spec) => parse_command_spec(spec)?,
+        Some(spec) => parse_command_spec(spec, dotenv)?,
         None => Vec::new(),
     };
 
@@ -454,8 +509,8 @@ fn convert_service(
             StringOrList::Many(ps) => ps.clone(),
         };
         for raw_path in paths {
-            let expanded = expand_compose_vars(&raw_path)?;
-            let p = PathBuf::from(&expanded);
+            let expanded = expand_compose_vars(&raw_path, dotenv)?;
+            let p = expand_tilde_path(&expanded);
             let resolved = if p.is_absolute() {
                 p
             } else {
@@ -469,7 +524,7 @@ fn convert_service(
         }
     }
     if let Some(env_spec) = &svc.environment {
-        for (k, v) in parse_env_spec(env_spec)? {
+        for (k, v) in parse_env_spec(env_spec, dotenv)? {
             upsert_env(&mut env_pairs, k, v);
         }
     }
@@ -479,13 +534,13 @@ fn convert_service(
         .collect();
 
     let cwd = match &svc.working_dir {
-        Some(w) => Some(expand_compose_vars(w)?),
+        Some(w) => Some(expand_compose_vars(w, dotenv)?),
         None => None,
     };
 
     let (uid, gid) = match &svc.user {
         Some(u) => {
-            let expanded = expand_compose_vars(&u.as_string())?;
+            let expanded = expand_compose_vars(&u.as_string(), dotenv)?;
             parse_compose_user(name, &expanded)?
         }
         None => (None, None),
@@ -495,7 +550,7 @@ fn convert_service(
     let mut disk_mount: Option<String> = x.and_then(|xr| xr.disk_mount.clone());
     let mut disk_mib: Option<u64> = x
         .and_then(|xr| xr.disk_mib)
-        .or_else(|| label_parse(&labels, "rewind.disk_mib").ok().flatten());
+        .or(label_parse(&labels, "rewind.disk_mib")?);
     let disk_image: Option<PathBuf> = x.and_then(|xr| xr.disk_image.clone());
     let mut files: Vec<NodeFileSpec> = x.map(|xr| xr.files.clone()).unwrap_or_default();
 
@@ -504,6 +559,7 @@ fn convert_service(
             name,
             vol,
             base_dir,
+            dotenv,
             &mut disk_mount,
             &mut disk_mib,
             &mut files,
@@ -606,12 +662,15 @@ fn convert_service(
     })
 }
 
-fn parse_labels(spec: Option<&EnvOrMap>) -> Result<HashMap<String, String>> {
+fn parse_labels(
+    spec: Option<&EnvOrMap>,
+    dotenv: &HashMap<String, String>,
+) -> Result<HashMap<String, String>> {
     let mut out = HashMap::new();
     let Some(spec) = spec else {
         return Ok(out);
     };
-    for (k, v) in parse_env_spec(spec)? {
+    for (k, v) in parse_env_spec(spec, dotenv)? {
         out.insert(k, v);
     }
     Ok(out)
@@ -646,30 +705,42 @@ fn extract_service_ipv4(networks: Option<&ServiceNetworks>) -> Option<String> {
     None
 }
 
-fn parse_command_spec(spec: &StringOrList) -> Result<Vec<String>> {
+fn parse_command_spec(
+    spec: &StringOrList,
+    dotenv: &HashMap<String, String>,
+) -> Result<Vec<String>> {
     match spec {
         StringOrList::One(s) => {
-            let expanded = expand_compose_vars(s)?;
+            let expanded = expand_compose_vars(s, dotenv)?;
             split_shell_words(&expanded)
         }
         StringOrList::Many(list) => {
             let mut out = Vec::with_capacity(list.len());
             for item in list {
-                out.push(expand_compose_vars(item)?);
+                out.push(expand_compose_vars(item, dotenv)?);
             }
             Ok(out)
         }
     }
 }
 
-fn parse_env_spec(spec: &EnvOrMap) -> Result<Vec<(String, String)>> {
+fn lookup_compose_var(key: &str, dotenv: &HashMap<String, String>) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .or_else(|| dotenv.get(key).cloned())
+}
+
+fn parse_env_spec(
+    spec: &EnvOrMap,
+    dotenv: &HashMap<String, String>,
+) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     match spec {
         EnvOrMap::List(items) => {
             for item in items {
                 if let Some((k, v)) = item.split_once('=') {
-                    out.push((k.to_string(), expand_compose_vars(v)?));
-                } else if let Ok(v) = std::env::var(item) {
+                    out.push((k.to_string(), expand_compose_vars(v, dotenv)?));
+                } else if let Some(v) = lookup_compose_var(item, dotenv) {
                     out.push((item.clone(), v));
                 }
             }
@@ -677,9 +748,12 @@ fn parse_env_spec(spec: &EnvOrMap) -> Result<Vec<(String, String)>> {
         EnvOrMap::Map(map) => {
             for (k, v) in map {
                 match v {
-                    Some(val) => out.push((k.clone(), expand_compose_vars(&val.to_string_value())?)),
+                    Some(val) => out.push((
+                        k.clone(),
+                        expand_compose_vars(&val.to_string_value(), dotenv)?,
+                    )),
                     None => {
-                        if let Ok(host_v) = std::env::var(k) {
+                        if let Some(host_v) = lookup_compose_var(k, dotenv) {
                             out.push((k.clone(), host_v));
                         }
                     }
@@ -751,17 +825,27 @@ fn parse_compose_user(svc_name: &str, raw: &str) -> Result<(Option<u32>, Option<
     Ok((Some(uid), gid))
 }
 
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
+
 fn apply_volume(
     svc_name: &str,
     vol: &ComposeVolume,
     base_dir: &Path,
+    dotenv: &HashMap<String, String>,
     disk_mount: &mut Option<String>,
     disk_mib: &mut Option<u64>,
     files: &mut Vec<NodeFileSpec>,
 ) -> Result<()> {
     let (kind, source, target) = match vol {
         ComposeVolume::Short(raw) => {
-            let expanded = expand_compose_vars(raw)?;
+            let expanded = expand_compose_vars(raw, dotenv)?;
             let parts: Vec<&str> = expanded.split(':').collect();
             match parts.as_slice() {
                 [target] => ("volume".to_string(), None, (*target).to_string()),
@@ -781,9 +865,9 @@ fn apply_volume(
             long.kind.clone(),
             long.source
                 .as_deref()
-                .map(expand_compose_vars)
+                .map(|s| expand_compose_vars(s, dotenv))
                 .transpose()?,
-            expand_compose_vars(&long.target)?,
+            expand_compose_vars(&long.target, dotenv)?,
         ),
     };
 
@@ -815,7 +899,7 @@ fn apply_volume(
             let src = source.ok_or_else(|| {
                 anyhow::anyhow!("service {svc_name:?}: bind volume for {target:?} is missing source")
             })?;
-            let src_path = PathBuf::from(&src);
+            let src_path = expand_tilde_path(&src);
             let resolved = if src_path.is_absolute() {
                 src_path
             } else {
@@ -899,8 +983,10 @@ fn parse_cpus(spec: &StringOrFloat) -> Result<u32> {
     Ok((val.ceil() as u32).max(1))
 }
 
-/// Expands Docker Compose `${VAR}`, `${VAR:-default}`, `${VAR-default}`, and `$$`.
-fn expand_compose_vars(input: &str) -> Result<String> {
+/// Expands Docker Compose `$VAR`, `${VAR}`, `${VAR:-default}`, `${VAR-default}`,
+/// `${VAR:?err}`, `${VAR?err}`, and `$$` using process env with sibling `.env`
+/// fallback.
+fn expand_compose_vars(input: &str, dotenv: &HashMap<String, String>) -> Result<String> {
     if !input.contains('$') {
         return Ok(input.to_string());
     }
@@ -925,19 +1011,51 @@ fn expand_compose_vars(input: &str) -> Result<String> {
             };
             let expr = &input[i + 2..i + 2 + rel_end];
             if let Some((var, default)) = expr.split_once(":-") {
-                match std::env::var(var) {
-                    Ok(v) if !v.is_empty() => out.push_str(&v),
+                match lookup_compose_var(var, dotenv) {
+                    Some(v) if !v.is_empty() => out.push_str(&v),
                     _ => out.push_str(default),
                 }
-            } else if let Some((var, default)) = expr.split_once('-') {
-                match std::env::var(var) {
-                    Ok(v) => out.push_str(&v),
-                    Err(_) => out.push_str(default),
+            } else if let Some((var, msg)) = expr.split_once(":?") {
+                match lookup_compose_var(var, dotenv) {
+                    Some(v) if !v.is_empty() => out.push_str(&v),
+                    _ => bail!(
+                        "required Compose variable {var} is unset or empty: {}",
+                        if msg.is_empty() { "required" } else { msg }
+                    ),
                 }
-            } else if let Ok(v) = std::env::var(expr) {
+            } else if let Some((var, default)) = expr.split_once('-') {
+                match lookup_compose_var(var, dotenv) {
+                    Some(v) => out.push_str(&v),
+                    None => out.push_str(default),
+                }
+            } else if let Some((var, msg)) = expr.split_once('?') {
+                match lookup_compose_var(var, dotenv) {
+                    Some(v) => out.push_str(&v),
+                    None => bail!(
+                        "required Compose variable {var} is unset: {}",
+                        if msg.is_empty() { "required" } else { msg }
+                    ),
+                }
+            } else if let Some(v) = lookup_compose_var(expr, dotenv) {
                 out.push_str(&v);
             }
             i += 2 + rel_end + 1;
+            continue;
+        }
+        // Bare `$VAR` POSIX identifier.
+        if i + 1 < bytes.len() && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
+            let start = i + 1;
+            let mut end = start + 1;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+            {
+                end += 1;
+            }
+            let var = &input[start..end];
+            if let Some(v) = lookup_compose_var(var, dotenv) {
+                out.push_str(&v);
+            }
+            i = end;
             continue;
         }
         out.push('$');
@@ -1052,53 +1170,7 @@ mod tests {
         let conf_path = dir.path().join("valkey.conf");
         fs::write(&conf_path, "appendonly yes\n").unwrap();
 
-        let yaml = r#"
-name: valkey-ha
-x-rewind:
-  mem_mib: 256
-  max_virtual_ms: 20000
-  stop_when: driver
-
-x-valkey-common: &valkey
-  image: valkey/valkey:9.2
-  command: valkey-server /etc/valkey/valkey.conf --port 6379
-  environment:
-    VALKEY_MODE: cluster
-    PORT: 6379
-  deploy:
-    resources:
-      limits:
-        memory: 384M
-        cpus: "2"
-
-networks:
-  sim:
-    ipam:
-      config:
-        - subnet: 10.20.0.0/24
-
-services:
-  n1:
-    <<: *valkey
-    volumes:
-      - n1_data:/data
-      - ./valkey.conf:/etc/valkey/valkey.conf:ro
-    networks:
-      sim:
-        ipv4_address: 10.20.0.11
-    labels:
-      rewind.zone: us-east-1a
-      rewind.disk_mib: "128"
-  driver:
-    image: oci-archive:./driver.tar
-    entrypoint: ["/usr/bin/python3"]
-    command: ["-u", "/app/driver.py", "--target", "n1:6379"]
-    working_dir: /app
-    user: "1000:1000"
-    labels:
-      com.antithesis.role: driver
-"#;
-
+        let yaml = include_str!("compose_test_fixture.yml");
         let spec = parse_compose_str(yaml, dir.path(), "fallback").unwrap();
         assert_eq!(spec.name, "valkey-ha");
         assert_eq!(spec.mem_mib, Some(256));
@@ -1145,7 +1217,29 @@ services:
     }
 
     #[test]
-    fn rejects_build_without_image_and_dir_bind_mount() {
+    fn from_compose_rebases_relative_paths_across_directories() {
+        let dir = TestDir::new("rebase");
+        let src_dir = dir.path().join("compose");
+        let out_dir = dir.path().join("out");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(src_dir.join("valkey.conf"), "appendonly yes\n").unwrap();
+        let compose_path = src_dir.join("docker-compose.yml");
+        fs::write(&compose_path, include_str!("compose_test_fixture.yml")).unwrap();
+
+        let out_json = out_dir.join("cluster.json");
+        let spec = from_compose_file(&compose_path, Some(&out_json)).unwrap();
+        let abs_src = fs::canonicalize(&src_dir).unwrap();
+        assert_eq!(
+            spec.nodes[0].image.as_deref(),
+            Some(format!("oci-archive:{}/./driver.tar", abs_src.display()).as_str())
+        );
+        // Registry refs stay unchanged.
+        assert_eq!(spec.nodes[1].image.as_deref(), Some("valkey/valkey:9.2"));
+    }
+
+    #[test]
+    fn rejects_build_without_image_dir_bind_mount_and_bad_disk_mib_label() {
         let dir = TestDir::new("rejects");
         let build_only = "services:\n  app:\n    build: .\n";
         let err = parse_compose_str(build_only, dir.path(), "x").unwrap_err();
@@ -1154,6 +1248,9 @@ services:
         let dir_mount = "services:\n  app:\n    image: alpine:3.21\n    volumes:\n      - .:/app\n";
         let err = parse_compose_str(dir_mount, dir.path(), "x").unwrap_err();
         assert!(err.to_string().contains("directory bind mount"));
+
+        let bad_disk_mib = "services:\n  app:\n    image: alpine:3.21\n    labels:\n      rewind.disk_mib: not-a-number\n";
+        assert!(parse_compose_str(bad_disk_mib, dir.path(), "x").is_err());
     }
 
     #[test]
@@ -1163,10 +1260,19 @@ services:
     }
 
     #[test]
-    fn expands_compose_variable_defaults_and_escapes() {
+    fn expands_compose_vars_dotenv_bare_and_required_errors() {
+        let mut dotenv = HashMap::new();
+        dotenv.insert("TAG".to_string(), "9.2".to_string());
         assert_eq!(
-            expand_compose_vars("valkey:${REWIND_TEST_UNSET_VAR_XYZ:-9.2} $$literal").unwrap(),
-            "valkey:9.2 $literal"
+            expand_compose_vars(
+                "valkey:$TAG ${REWIND_TEST_UNSET_VAR_XYZ:-fallback} $$literal",
+                &dotenv
+            )
+            .unwrap(),
+            "valkey:9.2 fallback $literal"
         );
+        let err = expand_compose_vars("${REWIND_TEST_UNSET_REQ:?must set this}", &dotenv)
+            .unwrap_err();
+        assert!(err.to_string().contains("must set this"));
     }
 }

@@ -487,6 +487,39 @@ pub fn pull_cluster_images(
     Ok(out)
 }
 
+/// Resolves and caches OCI images from zero or more spec/Compose file paths
+/// and/or standalone OCI image references (single authority shared by CLI
+/// `rewind cluster pull` and gRPC `PullImages`).
+pub fn pull_targets(
+    home: &Home,
+    spec_paths: &[PathBuf],
+    images: &[String],
+    workdir: &Path,
+) -> Result<Vec<PulledImageInfo>> {
+    let arch = crate::oci::default_guest_arch();
+    let mut out = Vec::new();
+    for spec_path in spec_paths {
+        let spec_file = parse_spec_file(spec_path)?;
+        let spec_dir = spec_path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| workdir.to_path_buf());
+        out.extend(pull_cluster_images(home, &spec_file, &spec_dir)?);
+    }
+    for (idx, raw_img) in images.iter().enumerate() {
+        let img = crate::oci::resolve_oci_image(home, raw_img, workdir, arch)?;
+        out.push(PulledImageInfo {
+            node: format!("image-{idx}"),
+            image: raw_img.clone(),
+            digest: img.digest,
+            image_hash: img.image_hash,
+            erofs_path: img.image_path,
+        });
+    }
+    Ok(out)
+}
+
 /// Encodes a [`ClusterKeyframe`] to bytes with its versioned magic header.
 pub fn encode_keyframe(ckf: &ClusterKeyframe) -> Result<Vec<u8>> {
     let mut out = CKF_MAGIC.to_vec();

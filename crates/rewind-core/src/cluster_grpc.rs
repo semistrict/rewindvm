@@ -34,7 +34,7 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::cluster::{
     ClusterPruneFilter, ClusterRun, ClusterRunOptions, ClusterVerdictFilter, parse_spec_file,
-    prepare_cluster, prune_clusters, pull_cluster_images,
+    prepare_cluster, prune_clusters, pull_targets,
 };
 use crate::cluster_session::{
     ClusterSession, LogStream, files_result_from_inspection,
@@ -1037,16 +1037,7 @@ struct ExploreParams {
 }
 
 fn resolve_oci_image_ref(raw: String, defaults: &ServeDefaults) -> String {
-    for prefix in ["oci-archive:", "docker-archive:", "oci-dir:"] {
-        if let Some(rest) = raw.strip_prefix(prefix) {
-            if !rest.is_empty() {
-                let resolved = resolve_path(PathBuf::from(rest), defaults);
-                return format!("{prefix}{}", resolved.display());
-            }
-            return raw;
-        }
-    }
-    raw
+    crate::oci::rebase_local_oci_ref(&raw, &defaults.workdir)
 }
 
 fn node_start_to_spec(n: NodeStartParams, defaults: &ServeDefaults) -> NodeSpecFile {
@@ -1987,46 +1978,24 @@ fn handle_worker_op(
             if p.spec_path.is_none() && p.images.is_empty() {
                 bail!("PullImages requires `spec_path` or at least one image reference");
             }
-            let mut results = Vec::new();
-            if let Some(raw_path) = p.spec_path {
-                let resolved = resolve_path(PathBuf::from(raw_path), defaults);
-                let spec_file = parse_spec_file(&resolved)?;
-                let spec_dir = resolved
-                    .parent()
-                    .filter(|d| !d.as_os_str().is_empty())
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| defaults.workdir.clone());
-                results.extend(pull_cluster_images(&defaults.home, &spec_file, &spec_dir)?);
-            }
-            let arch = crate::oci::default_guest_arch();
-            for (idx, raw_img) in p.images.into_iter().enumerate() {
-                let resolved_ref = resolve_oci_image_ref(raw_img, defaults);
-                let img = crate::oci::resolve_oci_image(
-                    &defaults.home,
-                    &resolved_ref,
-                    &defaults.workdir,
-                    arch,
-                )?;
-                results.push(crate::cluster::PulledImageInfo {
-                    node: format!("image-{idx}"),
-                    image: resolved_ref,
-                    digest: img.digest,
-                    image_hash: img.image_hash,
-                    erofs_path: img.image_path,
-                });
-            }
+            let spec_paths: Vec<PathBuf> = p
+                .spec_path
+                .into_iter()
+                .map(|raw| resolve_path(PathBuf::from(raw), defaults))
+                .collect();
+            let images: Vec<String> = p
+                .images
+                .into_iter()
+                .map(|raw| resolve_oci_image_ref(raw, defaults))
+                .collect();
+            let results = pull_targets(&defaults.home, &spec_paths, &images, &defaults.workdir)?;
             Ok(WorkerResp::Json(json!({ "images": results }).to_string()))
         }
         WorkerOp::FromCompose(p) => {
             let resolved = resolve_path(PathBuf::from(p.path), defaults);
-            let spec = crate::compose::parse_compose_file(&resolved)?;
-            let out_path = if let Some(raw_out) = p.out_path {
-                let out_resolved = resolve_path(PathBuf::from(raw_out), defaults);
-                crate::compose::write_cluster_spec_json(&spec, &out_resolved)?;
-                Some(out_resolved.display().to_string())
-            } else {
-                None
-            };
+            let out_resolved = p.out_path.map(|raw| resolve_path(PathBuf::from(raw), defaults));
+            let spec = crate::compose::from_compose_file(&resolved, out_resolved.as_deref())?;
+            let out_path = out_resolved.map(|p| p.display().to_string());
             Ok(WorkerResp::Json(
                 json!({
                     "spec": spec,

@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use rewind_core::cluster::{
     ClusterPruneFilter, ClusterRun, ClusterRunOptions, ClusterVerdictFilter, VideoExportOptions,
     format_net_event, node_index_map, parse_prune_duration, parse_spec_file, prepare_cluster,
-    prune_clusters, pull_cluster_images,
+    prune_clusters, pull_targets,
 };
 use rewind_core::cluster_grpc::{GrpcBind, ServeDefaults, serve_grpc};
 use rewind_core::explore::{EdgePauseMode, ExploreSpecOptions, explore_cluster_spec};
@@ -1666,9 +1666,8 @@ fn explore_exit_code(failed: usize, errors: usize) -> ExitCode {
 }
 
 fn cmd_from_compose(args: ClusterFromComposeArgs) -> Result<ExitCode> {
-    let spec = rewind_core::compose::parse_compose_file(&args.compose)?;
+    let spec = rewind_core::compose::from_compose_file(&args.compose, args.output.as_deref())?;
     if let Some(out) = &args.output {
-        rewind_core::compose::write_cluster_spec_json(&spec, out)?;
         eprintln!(
             "wrote Rewind cluster spec ({} node(s)) to {}",
             spec.nodes.len(),
@@ -1681,17 +1680,14 @@ fn cmd_from_compose(args: ClusterFromComposeArgs) -> Result<ExitCode> {
 }
 
 fn cmd_pull(home: &Home, args: ClusterPullArgs) -> Result<ExitCode> {
-    let arch = rewind_core::oci::default_guest_arch();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut results = Vec::new();
+    let mut spec_paths = Vec::new();
+    let mut images = Vec::new();
 
-    for (idx, target) in args.targets.iter().enumerate() {
+    for target in &args.targets {
         let as_path = PathBuf::from(target);
         let is_spec_file = !target.contains("://")
-            && !target.starts_with("oci-archive:")
-            && !target.starts_with("docker-archive:")
-            && !target.starts_with("oci-dir:")
-            && !target.starts_with("docker-daemon:")
+            && !rewind_core::oci::is_local_oci_ref(target)
             && as_path.is_file()
             && matches!(
                 as_path
@@ -1702,24 +1698,12 @@ fn cmd_pull(home: &Home, args: ClusterPullArgs) -> Result<ExitCode> {
                 Some("json" | "yml" | "yaml")
             );
         if is_spec_file {
-            let spec_file = parse_spec_file(&as_path)?;
-            let spec_dir = as_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_else(|| cwd.clone());
-            results.extend(pull_cluster_images(home, &spec_file, &spec_dir)?);
+            spec_paths.push(as_path);
         } else {
-            let img = rewind_core::oci::resolve_oci_image(home, target, &cwd, arch)?;
-            results.push(rewind_core::cluster::PulledImageInfo {
-                node: format!("image-{idx}"),
-                image: target.clone(),
-                digest: img.digest,
-                image_hash: img.image_hash,
-                erofs_path: img.image_path,
-            });
+            images.push(target.clone());
         }
     }
+    let results = pull_targets(home, &spec_paths, &images, &cwd)?;
 
     if args.json {
         println!(

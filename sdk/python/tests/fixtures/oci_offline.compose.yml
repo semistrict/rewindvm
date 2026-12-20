@@ -1,0 +1,21 @@
+name: oci-e2e
+x-rewind:
+  mem_mib: 128
+  max_virtual_ms: 8000
+  stop_when: driver
+
+services:
+  probe:
+    image: oci-archive:./test-app.tar
+    command: ["custom-arg"]
+    environment:
+      OVERRIDE_ME: from_compose
+      EXTRA_VAR: ok
+      CHECK_BIND_CONF: "1"
+      CHECK_VOLUME: "1"
+    volumes:
+      - probe_data:/data
+      - ./app.conf:/etc/app.conf:ro
+    labels:
+      rewind.role: driver
+      rewind.disk_mib: "16"

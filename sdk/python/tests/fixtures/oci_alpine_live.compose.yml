@@ -1,0 +1,21 @@
+name: alpine-live
+x-rewind:
+  mem_mib: 128
+  max_virtual_ms: 10000
+  stop_when: driver
+
+services:
+  server:
+    image: alpine:3.21
+    volumes:
+      - srv_data:/data
+      - ./greeting.txt:/etc/greeting.txt:ro
+      - ./server.sh:/usr/local/bin/server.sh:ro
+    command: ["/bin/sh", "/usr/local/bin/server.sh"]
+  client:
+    image: alpine:3.21
+    volumes:
+      - ./client.sh:/usr/local/bin/client.sh:ro
+    labels:
+      rewind.role: driver
+    command: ["/bin/sh", "/usr/local/bin/client.sh"]

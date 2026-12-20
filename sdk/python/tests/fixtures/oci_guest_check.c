@@ -81,6 +81,34 @@ int main(int argc, char **argv) {
     ok &= file_absent("/var/old/stale.txt");
     ok &= file_equals("/var/old/fresh.txt", "fresh");
 
+    /* Verify tar uid/gid and exact mode preservation for non-root USER images. */
+    struct stat owned_st;
+    if (stat("/app/owned_by_1000", &owned_st) != 0) {
+        fprintf(stderr, "FAIL: missing /app/owned_by_1000 (errno=%d)\n", errno);
+        ok = 0;
+    } else if (owned_st.st_uid != 1000 || owned_st.st_gid != 1000 || (owned_st.st_mode & 0777) != 0700) {
+        fprintf(stderr, "FAIL: /app/owned_by_1000 expected 1000:1000 0700, got %u:%u %04o\n",
+                (unsigned)owned_st.st_uid, (unsigned)owned_st.st_gid, (unsigned)(owned_st.st_mode & 0777));
+        ok = 0;
+    } else {
+        FILE *wf = fopen("/app/owned_by_1000/writable.txt", "w");
+        if (!wf) {
+            fprintf(stderr, "FAIL: non-root user could not write inside own 0700 dir (errno=%d)\n", errno);
+            ok = 0;
+        } else {
+            fputs("owned\n", wf);
+            fclose(wf);
+            ok &= file_equals("/app/owned_by_1000/writable.txt", "owned");
+        }
+    }
+
+    struct stat ro_st;
+    if (stat("/etc/readonly.txt", &ro_st) != 0 || (ro_st.st_mode & 0777) != 0444) {
+        fprintf(stderr, "FAIL: /etc/readonly.txt expected mode 0444, got %04o\n",
+                (unsigned)(ro_st.st_mode & 0777));
+        ok = 0;
+    }
+
     if (getenv("CHECK_BIND_CONF") != NULL) {
         ok &= file_equals("/etc/app.conf", "mode=sim");
     }

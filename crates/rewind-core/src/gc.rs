@@ -660,6 +660,12 @@ fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Lefto
         Err(e) => return Err(e).with_context(|| format!("reading {}", home.warm_roots().display())),
     }
 
+    // Stale OCI staging directories and orphaned OCI metadata under
+    // `$REWIND_HOME/cache/oci/`.
+    for (path, bytes) in crate::oci::collect_oci_leftovers(home, used_images)? {
+        found.push(Leftover { path, bytes });
+    }
+
     // Stale exported snapshot root markers whose target file was deleted, plus
     // interrupted `.tmp-<pid>-*` marker writes left by dead processes (#1013).
     // Any non-NotFound error (such as EACCES on a live snapshot's parent dir)

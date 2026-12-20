@@ -213,8 +213,9 @@ Supported image references:
   `ghcr.io/org/app@sha256:...`, `localhost:5000/svc:dev`), pulled over HTTPS via
   OCI Distribution v2 with automatic `linux/amd64` / `linux/arm64` platform
   selection, SHA-256 verification, and `~/.docker/config.json` or
-  `REWIND_OCI_USERNAME` / `REWIND_OCI_PASSWORD` auth. Set `REWIND_OCI_OFFLINE=1`
-  to fail closed on cache misses.
+  `REWIND_OCI_USERNAME` / `REWIND_OCI_PASSWORD` (scoped to
+  `REWIND_OCI_REGISTRY`, defaulting to Docker Hub) auth. Set
+  `REWIND_OCI_OFFLINE=1` to fail closed on cache misses.
 - Local OCI or `docker save` tarballs (`oci-archive:./img.tar`,
   `docker-archive:./saved.tar`), unpacked OCI image layouts
   (`oci-dir:./layout`), and local Docker daemon images

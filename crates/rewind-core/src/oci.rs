@@ -13,10 +13,11 @@
 //! defaults (`Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User`) are cached under
 //! `$REWIND_HOME/cache/oci/`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -112,6 +113,56 @@ pub struct ResolvedOciImage {
     pub config: OciImageConfig,
 }
 
+/// Prefixes whose suffix is a host filesystem path.
+pub const LOCAL_PATH_OCI_PREFIXES: &[&str] = &["oci-archive:", "docker-archive:", "oci-dir:"];
+
+/// All local (non-registry) OCI source prefixes.
+pub const LOCAL_OCI_PREFIXES: &[&str] = &[
+    "oci-archive:",
+    "docker-archive:",
+    "oci-dir:",
+    "docker-daemon:",
+];
+
+/// Returns true if `raw` begins with any local OCI source prefix
+/// (`oci-archive:`, `docker-archive:`, `oci-dir:`, or `docker-daemon:`).
+pub fn is_local_oci_ref(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    LOCAL_OCI_PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+/// If `raw` is a local path-based OCI reference (`oci-archive:`,
+/// `docker-archive:`, or `oci-dir:`) with a relative path, rebases it against
+/// `base_dir` (expanding a leading `~/` via `$HOME`). Registry and
+/// `docker-daemon:` references are returned unchanged.
+pub fn rebase_local_oci_ref(raw: &str, base_dir: &Path) -> String {
+    let trimmed = raw.trim();
+    for prefix in LOCAL_PATH_OCI_PREFIXES {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if rest.is_empty() {
+                return trimmed.to_string();
+            }
+            let p = expand_tilde_path(rest);
+            let resolved = if p.is_absolute() {
+                p
+            } else {
+                base_dir.join(p)
+            };
+            return format!("{prefix}{}", resolved.display());
+        }
+    }
+    trimmed.to_string()
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
+
 /// Parses an OCI image reference string, resolving relative archive/directory
 /// paths against `base_dir`.
 pub fn parse_oci_source(raw: &str, base_dir: &Path) -> Result<OciSource> {
@@ -126,7 +177,7 @@ pub fn parse_oci_source(raw: &str, base_dir: &Path) -> Result<OciSource> {
         if rest.is_empty() {
             bail!("OCI archive path must not be empty");
         }
-        let p = PathBuf::from(rest);
+        let p = expand_tilde_path(rest);
         let resolved = if p.is_absolute() { p } else { base_dir.join(p) };
         return Ok(OciSource::Archive(resolved));
     }
@@ -134,7 +185,7 @@ pub fn parse_oci_source(raw: &str, base_dir: &Path) -> Result<OciSource> {
         if rest.is_empty() {
             bail!("OCI directory path must not be empty");
         }
-        let p = PathBuf::from(rest);
+        let p = expand_tilde_path(rest);
         let resolved = if p.is_absolute() { p } else { base_dir.join(p) };
         return Ok(OciSource::Dir(resolved));
     }
@@ -348,6 +399,135 @@ struct CachedRefPointer {
     key_hex: String,
 }
 
+fn lookup_cached_ref(
+    home: &Home,
+    arch: &str,
+    canonical_ref: &str,
+) -> Result<Option<ResolvedOciImage>> {
+    let ref_path = cached_ref_path(home, arch, canonical_ref);
+    if !ref_path.is_file() {
+        return Ok(None);
+    }
+    let bytes = match fs::read(&ref_path) {
+        Ok(b) => b,
+        Err(_) => return Ok(None),
+    };
+    let ptr: CachedRefPointer = match serde_json::from_slice(&bytes) {
+        Ok(p) => p,
+        Err(_) => return Ok(None),
+    };
+    load_cached_oci(home, arch, &ptr.digest, &ptr.key_hex)
+}
+
+/// Collects stale OCI staging directories and orphaned OCI config/ref metadata
+/// files under `$REWIND_HOME/cache/oci/` for `rewind gc` (called while holding
+/// `home.alone()`).
+pub(crate) fn collect_oci_leftovers(
+    home: &Home,
+    used_images: &HashSet<(u64, u64)>,
+) -> Result<Vec<(PathBuf, u64)>> {
+    let mut found = Vec::new();
+    let oci_root = home.oci_cache();
+    if !oci_root.is_dir() {
+        return Ok(found);
+    }
+
+    // 1. Any leftover staging directories from crashed/killed pulls.
+    let staging_dir = oci_root.join("staging");
+    match fs::read_dir(&staging_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                let bytes = if entry.file_type()?.is_dir() {
+                    crate::home::bytes_under(&path)
+                } else {
+                    entry.metadata()?.len()
+                };
+                found.push((path, bytes));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading {}", staging_dir.display()));
+        }
+    }
+
+    let erofs_is_retained = |erofs_path: &Path| -> bool {
+        fs::metadata(erofs_path)
+            .map(|m| m.is_file() && used_images.contains(&(m.dev(), m.ino())))
+            .unwrap_or(false)
+    };
+
+    // 2. Config JSONs whose matching EROFS image is missing or no longer used.
+    let configs_dir = oci_root.join("configs");
+    match fs::read_dir(&configs_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                let retain = if let Some(stem) = name_str.strip_suffix(".json")
+                    && !name_str.starts_with('.')
+                {
+                    erofs_is_retained(&home.images().join(format!("{stem}.erofs")))
+                } else {
+                    false
+                };
+                if !retain {
+                    let bytes = if entry.file_type()?.is_dir() {
+                        crate::home::bytes_under(&path)
+                    } else {
+                        entry.metadata()?.len()
+                    };
+                    found.push((path, bytes));
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading {}", configs_dir.display()));
+        }
+    }
+
+    // 3. Ref pointers whose target EROFS image is missing or no longer used.
+    let refs_dir = oci_root.join("refs");
+    match fs::read_dir(&refs_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                let retain = if !name_str.starts_with('.')
+                    && let Some((arch, _)) = name_str.split_once('-')
+                    && let Ok(bytes) = fs::read(&path)
+                    && let Ok(ptr) = serde_json::from_slice::<CachedRefPointer>(&bytes)
+                {
+                    erofs_is_retained(&cached_erofs_path(home, arch, &ptr.key_hex))
+                } else {
+                    false
+                };
+                if !retain {
+                    let bytes = if entry.file_type()?.is_dir() {
+                        crate::home::bytes_under(&path)
+                    } else {
+                        entry.metadata()?.len()
+                    };
+                    found.push((path, bytes));
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading {}", refs_dir.display()));
+        }
+    }
+
+    Ok(found)
+}
+
 fn load_cached_oci(
     home: &Home,
     arch: &str,
@@ -459,6 +639,14 @@ struct OciManifest {
 struct OciRawImageConfigFile {
     #[serde(default)]
     config: Option<OciRawContainerConfig>,
+    #[serde(default)]
+    rootfs: Option<OciRawRootfs>,
+}
+
+#[derive(Deserialize)]
+struct OciRawRootfs {
+    #[serde(default)]
+    diff_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -539,7 +727,10 @@ fn resolve_container_user(spec: &str, rootfs: &Path) -> (Option<u32>, Option<u32
 }
 
 fn lookup_etc_passwd(rootfs: &Path, username: &str) -> (Option<u32>, Option<u32>) {
-    let Ok(text) = fs::read_to_string(rootfs.join("etc/passwd")) else {
+    let Ok(rel) = resolve_in_rootfs(rootfs, Path::new("etc/passwd"), true) else {
+        return (None, None);
+    };
+    let Ok(text) = fs::read_to_string(rootfs.join(&rel)) else {
         return (None, None);
     };
     for line in text.lines() {
@@ -557,7 +748,8 @@ fn lookup_etc_passwd(rootfs: &Path, username: &str) -> (Option<u32>, Option<u32>
 }
 
 fn lookup_etc_group(rootfs: &Path, groupname: &str) -> Option<u32> {
-    let text = fs::read_to_string(rootfs.join("etc/group")).ok()?;
+    let rel = resolve_in_rootfs(rootfs, Path::new("etc/group"), true).ok()?;
+    let text = fs::read_to_string(rootfs.join(&rel)).ok()?;
     for line in text.lines() {
         let mut fields = line.split(':');
         let Some(name) = fields.next() else { continue };
@@ -579,24 +771,37 @@ fn resolve_registry_image(
     rref: &RegistryRef,
     guest_arch: &str,
 ) -> Result<ResolvedOciImage> {
-    let canonical = rref.canonical_string();
     let offline = std::env::var_os("REWIND_OCI_OFFLINE")
         .is_some_and(|v| v == "1" || v == "true" || v == "yes");
+    resolve_registry_image_with_mode(home, rref, guest_arch, offline)
+}
 
-    // Fast path: digest-pinned ref or offline mode checks local cache first.
+fn resolve_registry_image_with_mode(
+    home: &Home,
+    rref: &RegistryRef,
+    guest_arch: &str,
+    offline: bool,
+) -> Result<ResolvedOciImage> {
+    let canonical = rref.canonical_string();
+
+    // Fast path: check local cache before touching the network.
+    // Digest-pinned refs check both direct single-arch cache and cached
+    // multi-arch index -> platform ref pointers.
     if rref.is_digest {
         let hex = validate_sha256_digest(&rref.reference)?;
         if let Some(hit) = load_cached_oci(home, guest_arch, &rref.reference, hex)? {
             return Ok(hit);
         }
-    } else if offline {
-        let ref_path = cached_ref_path(home, guest_arch, &canonical);
-        if ref_path.is_file() {
-            let ptr: CachedRefPointer = serde_json::from_slice(&fs::read(&ref_path)?)?;
-            if let Some(hit) = load_cached_oci(home, guest_arch, &ptr.digest, &ptr.key_hex)? {
-                return Ok(hit);
-            }
+        if let Some(hit) = lookup_cached_ref(home, guest_arch, &canonical)? {
+            return Ok(hit);
         }
+    } else if offline
+        && let Some(hit) = lookup_cached_ref(home, guest_arch, &canonical)?
+    {
+        return Ok(hit);
+    }
+
+    if offline {
         bail!("OCI image {canonical} is not cached and REWIND_OCI_OFFLINE=1");
     }
 
@@ -607,13 +812,30 @@ fn resolve_registry_image(
     );
     let mut bearer_token: Option<String> = None;
 
-    let (manifest_bytes, manifest_digest) = fetch_manifest_with_auth(
+    let (manifest_bytes, header_digest) = fetch_manifest_with_auth(
         &agent,
         &rref.registry,
         &rref.repository,
         &rref.reference,
         &mut bearer_token,
     )?;
+
+    // Always verify top-level manifest/index bytes by hashing them locally.
+    let actual_top_digest = sha256_digest(&manifest_bytes);
+    if rref.is_digest && !actual_top_digest.eq_ignore_ascii_case(&rref.reference) {
+        bail!(
+            "OCI manifest digest mismatch for {canonical}: expected {}, got {actual_top_digest}",
+            rref.reference
+        );
+    }
+    if let Some(hdr) = header_digest.as_deref() {
+        let _ = validate_sha256_digest(hdr)?;
+        if !hdr.eq_ignore_ascii_case(&actual_top_digest) {
+            bail!(
+                "OCI registry Docker-Content-Digest {hdr} does not match downloaded manifest SHA-256 {actual_top_digest}"
+            );
+        }
+    }
 
     // Check if the response is a multi-arch OCI Index / Docker Manifest List.
     let (platform_manifest, resolved_digest) =
@@ -630,7 +852,7 @@ fn resolve_registry_image(
                 );
                 return Ok(hit);
             }
-            let (child_bytes, _) = fetch_manifest_with_auth(
+            let (child_bytes, child_hdr) = fetch_manifest_with_auth(
                 &agent,
                 &rref.registry,
                 &rref.repository,
@@ -638,18 +860,25 @@ fn resolve_registry_image(
                 &mut bearer_token,
             )?;
             verify_sha256(&child_bytes, &child_desc.digest)?;
+            if let Some(hdr) = child_hdr.as_deref()
+                && !hdr.eq_ignore_ascii_case(&child_desc.digest)
+            {
+                bail!(
+                    "OCI registry Docker-Content-Digest {hdr} does not match platform manifest {}",
+                    child_desc.digest
+                );
+            }
             let parsed: OciManifest =
                 serde_json::from_slice(&child_bytes).context("parsing OCI platform manifest")?;
             (parsed, child_desc.digest)
         } else {
-            let digest = manifest_digest.unwrap_or_else(|| sha256_digest(&manifest_bytes));
-            let hex = validate_sha256_digest(&digest)?.to_string();
-            if let Some(hit) = load_cached_oci(home, guest_arch, &digest, &hex)? {
+            let hex = validate_sha256_digest(&actual_top_digest)?.to_string();
+            if let Some(hit) = load_cached_oci(home, guest_arch, &actual_top_digest, &hex)? {
                 let _ = write_json_atomic(
                     &cached_ref_path(home, guest_arch, &canonical),
                     &CachedRefPointer {
                         canonical_ref: canonical,
-                        digest: digest.clone(),
+                        digest: actual_top_digest.clone(),
                         key_hex: hex,
                     },
                 );
@@ -657,17 +886,26 @@ fn resolve_registry_image(
             }
             let parsed: OciManifest =
                 serde_json::from_slice(&manifest_bytes).context("parsing OCI image manifest")?;
-            (parsed, digest)
+            (parsed, actual_top_digest)
         };
 
     let key_hex = validate_sha256_digest(&resolved_digest)?.to_string();
     if let Some(hit) = load_cached_oci(home, guest_arch, &resolved_digest, &key_hex)? {
+        let _ = write_json_atomic(
+            &cached_ref_path(home, guest_arch, &canonical),
+            &CachedRefPointer {
+                canonical_ref: canonical,
+                digest: resolved_digest,
+                key_hex,
+            },
+        );
         return Ok(hit);
     }
 
     let stage = TempStageDir::new(&home.oci_cache().join("staging"), "pull")?;
     let rootfs = stage.path.join("rootfs");
     fs::create_dir_all(&rootfs)?;
+    let mut meta_map: BTreeMap<PathBuf, EntryMeta> = BTreeMap::new();
 
     // Fetch and verify config blob.
     let config_bytes = fetch_blob_bytes(
@@ -690,7 +928,7 @@ fn resolve_registry_image(
             &mut bearer_token,
             &layer_file,
         )?;
-        unpack_layer_file(&layer_file, &rootfs).with_context(|| {
+        unpack_layer_file(&layer_file, &rootfs, &mut meta_map, None).with_context(|| {
             format!(
                 "unpacking layer {idx} ({}) of {}",
                 layer.digest,
@@ -707,6 +945,8 @@ fn resolve_registry_image(
         &key_hex,
         &config_bytes,
         &rootfs,
+        &meta_map,
+        &stage.path,
     )?;
     let _ = write_json_atomic(
         &cached_ref_path(home, guest_arch, &canonical),
@@ -773,13 +1013,77 @@ fn select_platform_manifest(
     bail!("OCI image index has no linux/{guest_arch} manifest")
 }
 
+fn is_loopback_registry(registry: &str) -> bool {
+    registry == "localhost"
+        || registry.starts_with("localhost:")
+        || registry.starts_with("127.")
+        || registry == "[::1]"
+        || registry.starts_with("[::1]:")
+}
+
 fn scheme_for_registry(registry: &str) -> &'static str {
-    if registry.starts_with("localhost:") || registry == "localhost" || registry.starts_with("127.")
-    {
+    if is_loopback_registry(registry) {
         "http"
     } else {
         "https"
     }
+}
+
+fn normalize_registry_host(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let stripped = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(&trimmed);
+    let host = stripped.split('/').next().unwrap_or(stripped);
+    if matches!(host, "docker.io" | "index.docker.io" | "registry-1.docker.io") {
+        DEFAULT_REGISTRY.to_string()
+    } else {
+        host.to_string()
+    }
+}
+
+fn strip_port(host_port: &str) -> &str {
+    if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(host_port)
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    }
+}
+
+fn extract_url_host(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    Some(strip_port(host_port))
+}
+
+/// Returns true when `token_url` is safe to receive Basic credentials for
+/// `registry`: requires HTTPS (except loopback registries) and requires the
+/// token endpoint host to match `registry` (or its explicit auth sibling such
+/// as `auth.docker.io` for `registry-1.docker.io`).
+fn should_send_basic_auth_to_token_endpoint(registry: &str, token_url: &str) -> bool {
+    let is_https = token_url.starts_with("https://");
+    if !is_https && !(is_loopback_registry(registry) && token_url.starts_with("http://")) {
+        return false;
+    }
+    let Some(tok_host_raw) = extract_url_host(token_url) else {
+        return false;
+    };
+    let tok_host = tok_host_raw.to_ascii_lowercase();
+    let reg_host = strip_port(&registry.to_ascii_lowercase()).to_string();
+    if tok_host == reg_host {
+        return true;
+    }
+    if reg_host == DEFAULT_REGISTRY && tok_host == "auth.docker.io" {
+        return true;
+    }
+    tok_host.ends_with(&format!(".{reg_host}")) || reg_host.ends_with(&format!(".{tok_host}"))
 }
 
 fn basic_auth_header_for_registry(registry: &str) -> Option<String> {
@@ -788,8 +1092,17 @@ fn basic_auth_header_for_registry(registry: &str) -> Option<String> {
         std::env::var("REWIND_OCI_PASSWORD"),
     ) && !u.is_empty()
     {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
-        return Some(format!("Basic {encoded}"));
+        // Scope env credentials to REWIND_OCI_REGISTRY (defaulting to Docker
+        // Hub so creds never leak to arbitrary third-party registries).
+        let allowed_reg = std::env::var("REWIND_OCI_REGISTRY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| normalize_registry_host(&s))
+            .unwrap_or_else(|| DEFAULT_REGISTRY.to_string());
+        if normalize_registry_host(registry) == allowed_reg {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
+            return Some(format!("Basic {encoded}"));
+        }
     }
     let home_dir = std::env::var_os("HOME")?;
     let cfg_path = PathBuf::from(home_dir).join(".docker").join("config.json");
@@ -961,6 +1274,13 @@ fn fetch_bearer_token(agent: &ureq::Agent, www_auth: &str, registry: &str) -> Re
     let token_url = params
         .get(BEARER_TOKEN_URL_KEY)
         .with_context(|| format!("WWW-Authenticate missing token endpoint: {www_auth}"))?;
+    if !token_url.starts_with("https://")
+        && !(is_loopback_registry(registry) && token_url.starts_with("http://"))
+    {
+        bail!(
+            "refusing insecure non-HTTPS OCI token endpoint {token_url} for registry {registry}"
+        );
+    }
     let mut url = token_url.clone();
     let mut sep = if url.contains('?') { '&' } else { '?' };
     for key in ["service", "scope"] {
@@ -973,7 +1293,9 @@ fn fetch_bearer_token(agent: &ureq::Agent, www_auth: &str, registry: &str) -> Re
         }
     }
     let mut req = agent.get(&url);
-    if let Some(basic) = basic_auth_header_for_registry(registry) {
+    if should_send_basic_auth_to_token_endpoint(registry, token_url)
+        && let Some(basic) = basic_auth_header_for_registry(registry)
+    {
         req = req.header("Authorization", &basic);
     }
     let resp = req
@@ -1104,7 +1426,7 @@ fn resolve_archive_image(
     let stage = TempStageDir::new(&home.oci_cache().join("staging"), "archive")?;
     let unpacked_archive = stage.path.join("oci");
     fs::create_dir_all(&unpacked_archive)?;
-    unpack_layer_file(archive_path, &unpacked_archive)
+    extract_outer_archive_no_symlinks(archive_path, &unpacked_archive)
         .with_context(|| format!("extracting OCI archive {}", archive_path.display()))?;
 
     resolve_extracted_oci_layout(
@@ -1134,6 +1456,44 @@ fn resolve_oci_dir_image(
     resolve_extracted_oci_layout(home, oci_dir, &stage.path, guest_arch, &digest, &dir_key)
 }
 
+/// Opens a regular file strictly inside `root`, rejecting any symlink in any
+/// path component (intermediate or final) and any `..` traversal.
+fn open_regular_in_dir(root: &Path, rel: &Path) -> Result<(PathBuf, File)> {
+    let clean = sanitize_relative_path(rel)?;
+    if clean.as_os_str().is_empty() {
+        bail!("empty path inside OCI layout {}", root.display());
+    }
+    let mut cur = root.to_path_buf();
+    for comp in clean.components() {
+        cur.push(comp);
+        let meta = fs::symlink_metadata(&cur)
+            .with_context(|| format!("stat {} inside OCI layout", cur.display()))?;
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing to follow symlink {} inside OCI layout",
+                cur.display()
+            );
+        }
+    }
+    let final_meta = fs::symlink_metadata(&cur)?;
+    if !final_meta.is_file() {
+        bail!(
+            "expected regular file inside OCI layout, got {}",
+            cur.display()
+        );
+    }
+    let file = File::open(&cur).with_context(|| format!("opening {}", cur.display()))?;
+    Ok((cur, file))
+}
+
+fn read_regular_in_dir(root: &Path, rel: &Path) -> Result<Vec<u8>> {
+    let (path, mut file) = open_regular_in_dir(root, rel)?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)
+        .with_context(|| format!("reading {}", path.display()))?;
+    Ok(buf)
+}
+
 fn resolve_extracted_oci_layout(
     home: &Home,
     layout_dir: &Path,
@@ -1144,11 +1504,12 @@ fn resolve_extracted_oci_layout(
 ) -> Result<ResolvedOciImage> {
     let rootfs = stage_dir.join("rootfs");
     fs::create_dir_all(&rootfs)?;
+    let mut meta_map: BTreeMap<PathBuf, EntryMeta> = BTreeMap::new();
 
     // Format A: OCI Image Layout (`index.json` + `blobs/sha256/...`).
-    let index_path = layout_dir.join("index.json");
-    if index_path.is_file() {
-        let index_bytes = fs::read(&index_path)?;
+    let index_rel = Path::new("index.json");
+    if layout_dir.join(index_rel).exists() {
+        let index_bytes = read_regular_in_dir(layout_dir, index_rel)?;
         let selected = select_platform_manifest(&index_bytes, guest_arch)?
             .or_else(|| {
                 serde_json::from_slice::<OciIndex>(&index_bytes)
@@ -1165,34 +1526,63 @@ fn resolve_extracted_oci_layout(
         let config_bytes = read_oci_layout_blob(layout_dir, &manifest.config.digest)?;
         for (idx, layer) in manifest.layers.iter().enumerate() {
             let hex = validate_sha256_digest(&layer.digest)?;
-            let blob_path = layout_dir.join("blobs").join("sha256").join(hex);
+            let blob_rel = PathBuf::from("blobs").join("sha256").join(hex);
+            let (blob_path, _) = open_regular_in_dir(layout_dir, &blob_rel)?;
             verify_file_sha256(&blob_path, &layer.digest)?;
-            unpack_layer_file(&blob_path, &rootfs)
+            unpack_layer_file(&blob_path, &rootfs, &mut meta_map, None)
                 .with_context(|| format!("unpacking OCI layout layer {idx} ({})", layer.digest))?;
         }
-        return finalize_staged_oci_image(home, guest_arch, digest, key_hex, &config_bytes, &rootfs);
+        return finalize_staged_oci_image(
+            home,
+            guest_arch,
+            digest,
+            key_hex,
+            &config_bytes,
+            &rootfs,
+            &meta_map,
+            stage_dir,
+        );
     }
 
     // Format B: `docker save` legacy layout (`manifest.json` + layer tars).
-    let docker_manifest_path = layout_dir.join("manifest.json");
-    if docker_manifest_path.is_file() {
+    let docker_manifest_rel = Path::new("manifest.json");
+    if layout_dir.join(docker_manifest_rel).exists() {
+        let manifest_bytes = read_regular_in_dir(layout_dir, docker_manifest_rel)?;
         let entries: Vec<DockerSaveManifestEntry> =
-            serde_json::from_slice(&fs::read(&docker_manifest_path)?)
-                .context("parsing docker-save manifest.json")?;
+            serde_json::from_slice(&manifest_bytes).context("parsing docker-save manifest.json")?;
         let entry = entries
             .into_iter()
             .next()
             .context("docker-save manifest.json is empty")?;
-        let cfg_rel = sanitize_relative_path(Path::new(&entry.config))?;
-        let config_bytes = fs::read(layout_dir.join(&cfg_rel))
+        let config_bytes = read_regular_in_dir(layout_dir, Path::new(&entry.config))
             .with_context(|| format!("reading docker-save config {}", entry.config))?;
+        let raw_cfg: OciRawImageConfigFile =
+            serde_json::from_slice(&config_bytes).context("parsing docker-save config JSON")?;
+        let diff_ids = raw_cfg.rootfs.map(|r| r.diff_ids).unwrap_or_default();
+        if diff_ids.len() != entry.layers.len() {
+            bail!(
+                "docker-save config rootfs.diff_ids count ({}) does not match manifest layer count ({})",
+                diff_ids.len(),
+                entry.layers.len()
+            );
+        }
         for (idx, layer_rel) in entry.layers.iter().enumerate() {
-            let safe_rel = sanitize_relative_path(Path::new(layer_rel))?;
-            let layer_path = layout_dir.join(&safe_rel);
-            unpack_layer_file(&layer_path, &rootfs)
+            let (layer_path, _) = open_regular_in_dir(layout_dir, Path::new(layer_rel))?;
+            let expected_diff_id = &diff_ids[idx];
+            validate_sha256_digest(expected_diff_id)?;
+            unpack_layer_file(&layer_path, &rootfs, &mut meta_map, Some(expected_diff_id))
                 .with_context(|| format!("unpacking docker-save layer {idx} ({layer_rel})"))?;
         }
-        return finalize_staged_oci_image(home, guest_arch, digest, key_hex, &config_bytes, &rootfs);
+        return finalize_staged_oci_image(
+            home,
+            guest_arch,
+            digest,
+            key_hex,
+            &config_bytes,
+            &rootfs,
+            &meta_map,
+            stage_dir,
+        );
     }
 
     bail!(
@@ -1203,12 +1593,88 @@ fn resolve_extracted_oci_layout(
 
 fn read_oci_layout_blob(layout_dir: &Path, digest: &str) -> Result<Vec<u8>> {
     let hex = validate_sha256_digest(digest)?;
-    let path = layout_dir.join("blobs").join("sha256").join(hex);
-    let bytes = fs::read(&path).with_context(|| format!("reading OCI blob {}", path.display()))?;
+    let rel = PathBuf::from("blobs").join("sha256").join(hex);
+    let bytes = read_regular_in_dir(layout_dir, &rel)
+        .with_context(|| format!("reading OCI blob {digest}"))?;
     verify_sha256(&bytes, digest)?;
     Ok(bytes)
 }
 
+/// Extracts an outer OCI or `docker save` archive tarball into `dst_dir`,
+/// rejecting any symlink, hardlink, or path traversal entry.
+fn extract_outer_archive_no_symlinks(archive_path: &Path, dst_dir: &Path) -> Result<()> {
+    let mut file = File::open(archive_path)
+        .with_context(|| format!("opening archive {}", archive_path.display()))?;
+    let mut magic = [0u8; 4];
+    let n = file.read(&mut magic)?;
+    file.seek(SeekFrom::Start(0))?;
+
+    if n >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+        let gz = flate2::read::GzDecoder::new(BufReader::new(file));
+        extract_outer_tar_reader(gz, dst_dir)
+    } else if n >= 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
+        let zs = zstd::stream::read::Decoder::new(BufReader::new(file))
+            .context("initializing zstd decoder for OCI archive")?;
+        extract_outer_tar_reader(zs, dst_dir)
+    } else {
+        extract_outer_tar_reader(BufReader::new(file), dst_dir)
+    }
+}
+
+fn extract_outer_tar_reader<R: Read>(reader: R, dst_dir: &Path) -> Result<()> {
+    let mut archive = tar::Archive::new(reader);
+    for entry_res in archive.entries().context("reading outer OCI archive")? {
+        let mut entry = entry_res.context("reading outer OCI archive entry")?;
+        let raw_path = entry.path().context("reading outer archive path")?.into_owned();
+        let rel = sanitize_relative_path(&raw_path)?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let entry_type = entry.header().entry_type();
+        match entry_type {
+            tar::EntryType::Directory => {
+                verify_no_symlink_ancestors(dst_dir, &rel)?;
+                let dest = dst_dir.join(&rel);
+                if let Ok(meta) = fs::symlink_metadata(&dest)
+                    && !meta.is_dir()
+                {
+                    remove_path_force(&dest)?;
+                }
+                fs::create_dir_all(&dest)?;
+            }
+            tar::EntryType::Regular | tar::EntryType::Continuous => {
+                verify_no_symlink_ancestors(dst_dir, &rel)?;
+                let dest = dst_dir.join(&rel);
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if fs::symlink_metadata(&dest).is_ok() {
+                    remove_path_force(&dest)?;
+                }
+                let mut out = File::create(&dest)
+                    .with_context(|| format!("creating {}", dest.display()))?;
+                io::copy(&mut entry, &mut out)?;
+            }
+            tar::EntryType::Symlink | tar::EntryType::Link => {
+                bail!(
+                    "refusing symlink/hardlink entry {} in outer OCI/docker archive",
+                    rel.display()
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EntryMeta {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+}
+
+#[allow(clippy::too_many_arguments, reason = "internal staging commit helper")]
 fn finalize_staged_oci_image(
     home: &Home,
     guest_arch: &str,
@@ -1216,12 +1682,16 @@ fn finalize_staged_oci_image(
     key_hex: &str,
     config_bytes: &[u8],
     rootfs: &Path,
+    meta_map: &BTreeMap<PathBuf, EntryMeta>,
+    stage_dir: &Path,
 ) -> Result<ResolvedOciImage> {
     let config = parse_raw_image_config(config_bytes, rootfs)?;
     let erofs_out = cached_erofs_path(home, guest_arch, key_hex);
     if !erofs_out.exists() {
+        let merged_tar = stage_dir.join("merged-rootfs.tar");
+        pack_rootfs_to_tar(rootfs, meta_map, &merged_tar)?;
         let tmp = crate::image::temp_beside(&erofs_out);
-        crate::image::from_dir(rootfs, &tmp)?;
+        crate::image::from_tar_preserve_owner(&merged_tar, &tmp)?;
         crate::image::place(&tmp, &erofs_out)?;
     }
     let cfg_path = cached_config_path(home, guest_arch, key_hex);
@@ -1235,11 +1705,132 @@ fn finalize_staged_oci_image(
     })
 }
 
+/// Writes the unpacked `rootfs` into a deterministic tar archive using the
+/// exact `(uid, gid, mode)` metadata recorded from the OCI layers, so
+/// `mkfs.erofs --tar=f` preserves container ownership and permissions without
+/// needing root on the host.
+fn pack_rootfs_to_tar(
+    rootfs: &Path,
+    meta_map: &BTreeMap<PathBuf, EntryMeta>,
+    out_tar: &Path,
+) -> Result<()> {
+    let file = File::create(out_tar)
+        .with_context(|| format!("creating merged rootfs tar {}", out_tar.display()))?;
+    let mut builder = tar::Builder::new(io::BufWriter::new(file));
+    builder.follow_symlinks(false);
+    let mut seen_inodes: HashMap<(u64, u64), PathBuf> = HashMap::new();
+
+    for (rel, emeta) in meta_map {
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let abs = rootfs.join(rel);
+        let Ok(fs_meta) = fs::symlink_metadata(&abs) else {
+            continue;
+        };
+
+        let mut header = tar::Header::new_gnu();
+        header.set_uid(u64::from(emeta.uid));
+        header.set_gid(u64::from(emeta.gid));
+        header.set_mode(emeta.mode & 0o7777);
+        header.set_mtime(1);
+
+        if fs_meta.file_type().is_symlink() {
+            let target = fs::read_link(&abs)
+                .with_context(|| format!("reading symlink {}", abs.display()))?;
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            builder
+                .append_link(&mut header, rel, &target)
+                .with_context(|| format!("packing symlink {}", rel.display()))?;
+        } else if fs_meta.is_dir() {
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            builder
+                .append_data(&mut header, rel, io::empty())
+                .with_context(|| format!("packing dir {}", rel.display()))?;
+        } else if fs_meta.is_file() {
+            let inode_key = (fs_meta.dev(), fs_meta.ino());
+            if fs_meta.nlink() > 1
+                && let Some(first_rel) = seen_inodes.get(&inode_key)
+            {
+                header.set_entry_type(tar::EntryType::Link);
+                header.set_size(0);
+                builder
+                    .append_link(&mut header, rel, first_rel)
+                    .with_context(|| {
+                        format!(
+                            "packing hardlink {} -> {}",
+                            rel.display(),
+                            first_rel.display()
+                        )
+                    })?;
+            } else {
+                if fs_meta.nlink() > 1 {
+                    seen_inodes.insert(inode_key, rel.clone());
+                }
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(fs_meta.len());
+                let mut f = File::open(&abs)
+                    .with_context(|| format!("opening {} for tar pack", abs.display()))?;
+                builder
+                    .append_data(&mut header, rel, &mut f)
+                    .with_context(|| format!("packing file {}", rel.display()))?;
+            }
+        }
+    }
+
+    builder.finish().context("finalizing merged rootfs tar")?;
+    Ok(())
+}
+
 // =========================================================================
 // Deterministic OCI Layer Unpacker (gzip / zstd / plain tar + whiteouts)
 // =========================================================================
 
-fn unpack_layer_file(layer_path: &Path, rootfs: &Path) -> Result<()> {
+struct Sha256Reader<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> Sha256Reader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finish_and_verify(mut self, expected_digest: &str) -> Result<()> {
+        let expected_hex = validate_sha256_digest(expected_digest)?;
+        io::copy(&mut self, &mut io::sink())
+            .context("draining uncompressed OCI layer stream for diff_id check")?;
+        let actual = format!("{:x}", self.hasher.finalize());
+        if !actual.eq_ignore_ascii_case(expected_hex) {
+            bail!(
+                "uncompressed OCI layer diff_id mismatch: expected sha256:{expected_hex}, got sha256:{actual}"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for Sha256Reader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+fn unpack_layer_file(
+    layer_path: &Path,
+    rootfs: &Path,
+    meta_map: &mut BTreeMap<PathBuf, EntryMeta>,
+    expected_diff_id: Option<&str>,
+) -> Result<()> {
     let mut file = File::open(layer_path)
         .with_context(|| format!("opening OCI layer {}", layer_path.display()))?;
     let mut magic = [0u8; 4];
@@ -1248,79 +1839,273 @@ fn unpack_layer_file(layer_path: &Path, rootfs: &Path) -> Result<()> {
 
     if n >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
         let gz = flate2::read::GzDecoder::new(BufReader::new(file));
-        unpack_tar_reader(gz, rootfs)
+        unpack_tar_with_optional_diff_id(gz, rootfs, meta_map, expected_diff_id)
     } else if n >= 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
         let zs = zstd::stream::read::Decoder::new(BufReader::new(file))
             .context("initializing zstd decoder for OCI layer")?;
-        unpack_tar_reader(zs, rootfs)
+        unpack_tar_with_optional_diff_id(zs, rootfs, meta_map, expected_diff_id)
     } else {
-        unpack_tar_reader(BufReader::new(file), rootfs)
+        unpack_tar_with_optional_diff_id(BufReader::new(file), rootfs, meta_map, expected_diff_id)
     }
 }
 
-fn unpack_tar_reader<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
+fn unpack_tar_with_optional_diff_id<R: Read>(
+    reader: R,
+    rootfs: &Path,
+    meta_map: &mut BTreeMap<PathBuf, EntryMeta>,
+    expected_diff_id: Option<&str>,
+) -> Result<()> {
+    if let Some(diff_id) = expected_diff_id {
+        let mut hashing = Sha256Reader::new(reader);
+        unpack_tar_reader(&mut hashing, rootfs, meta_map)?;
+        hashing.finish_and_verify(diff_id)?;
+        Ok(())
+    } else {
+        unpack_tar_reader(reader, rootfs, meta_map)
+    }
+}
+
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Resolves `rel` strictly inside `rootfs`, expanding any intermediate
+/// symlinks (and the final symlink when `follow_final` is true) clamped to
+/// `rootfs` so no symlink can ever escape onto the host filesystem.
+fn resolve_in_rootfs(rootfs: &Path, rel: &Path, follow_final: bool) -> Result<PathBuf> {
+    let clean = sanitize_relative_path(rel)?;
+    let mut queue: VecDeque<OsString> = clean
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(p) => Some(p.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    let mut cur: Vec<OsString> = Vec::new();
+    let mut hops: usize = 0;
+
+    while let Some(part) = queue.pop_front() {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            // Clamp at rootfs root (POSIX `/.. == /`).
+            cur.pop();
+            continue;
+        }
+        cur.push(part);
+        let is_last = queue.is_empty();
+        if !is_last || follow_final {
+            let cand_rel = join_parts(&cur);
+            let cand_abs = rootfs.join(&cand_rel);
+            if let Ok(meta) = fs::symlink_metadata(&cand_abs)
+                && meta.file_type().is_symlink()
+            {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    bail!(
+                        "symlink loop while resolving {} inside OCI rootfs",
+                        rel.display()
+                    );
+                }
+                let target = fs::read_link(&cand_abs).with_context(|| {
+                    format!("reading in-rootfs symlink {}", cand_abs.display())
+                })?;
+                cur.pop();
+                if target.is_absolute() {
+                    cur.clear();
+                }
+                let mut target_parts: Vec<OsString> = Vec::new();
+                for tc in target.components() {
+                    match tc {
+                        Component::Normal(p) => target_parts.push(p.to_os_string()),
+                        Component::ParentDir => target_parts.push(OsString::from("..")),
+                        Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+                    }
+                }
+                for tp in target_parts.into_iter().rev() {
+                    queue.push_front(tp);
+                }
+            }
+        }
+    }
+    Ok(join_parts(&cur))
+}
+
+fn join_parts(parts: &[OsString]) -> PathBuf {
+    let mut p = PathBuf::new();
+    for part in parts {
+        p.push(part);
+    }
+    p
+}
+
+/// Verifies that no proper ancestor of `rel` inside `rootfs` is a symlink.
+fn verify_no_symlink_ancestors(rootfs: &Path, rel: &Path) -> Result<()> {
+    let Some(parent) = rel.parent() else {
+        return Ok(());
+    };
+    let mut cur = rootfs.to_path_buf();
+    for comp in parent.components() {
+        match comp {
+            Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(meta) = fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    bail!(
+                        "refusing to traverse symlink ancestor {} inside {}",
+                        cur.display(),
+                        rootfs.display()
+                    );
+                }
+            }
+            Component::CurDir => {}
+            _ => bail!("unexpected non-normal path component in {}", rel.display()),
+        }
+    }
+    Ok(())
+}
+
+/// Ensures every directory component in `dir_rel` exists as a real directory
+/// inside `rootfs` (recording default `0:0 0755` metadata for newly created
+/// implicit parents).
+fn ensure_dir_in_rootfs(
+    rootfs: &Path,
+    dir_rel: &Path,
+    meta_map: &mut BTreeMap<PathBuf, EntryMeta>,
+) -> Result<()> {
+    if dir_rel.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut cur_rel = PathBuf::new();
+    for comp in dir_rel.components() {
+        let Component::Normal(part) = comp else {
+            continue;
+        };
+        cur_rel.push(part);
+        let cur_abs = rootfs.join(&cur_rel);
+        if let Ok(meta) = fs::symlink_metadata(&cur_abs) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                let _ = make_writable(&cur_abs);
+                meta_map.entry(cur_rel.clone()).or_insert(EntryMeta {
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o755,
+                });
+                continue;
+            }
+            remove_path_force(&cur_abs)?;
+            remove_meta_subtree(meta_map, &cur_rel);
+        }
+        fs::create_dir(&cur_abs)
+            .with_context(|| format!("creating dir {}", cur_abs.display()))?;
+        let _ = fs::set_permissions(&cur_abs, fs::Permissions::from_mode(0o700));
+        meta_map.entry(cur_rel.clone()).or_insert(EntryMeta {
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
+        });
+    }
+    Ok(())
+}
+
+fn remove_meta_subtree(meta_map: &mut BTreeMap<PathBuf, EntryMeta>, target_rel: &Path) {
+    meta_map.retain(|k, _| k != target_rel && !k.starts_with(target_rel));
+}
+
+fn unpack_tar_reader<R: Read>(
+    reader: R,
+    rootfs: &Path,
+    meta_map: &mut BTreeMap<PathBuf, EntryMeta>,
+) -> Result<()> {
     let mut archive = tar::Archive::new(reader);
     let mut created_in_layer: HashSet<PathBuf> = HashSet::new();
 
     for entry_res in archive.entries().context("reading OCI tar entries")? {
         let mut entry = entry_res.context("reading OCI tar entry")?;
         let raw_path = entry.path().context("reading tar entry path")?.into_owned();
-        let rel = sanitize_relative_path(&raw_path)?;
-        if rel.as_os_str().is_empty() {
+        let clean_rel = sanitize_relative_path(&raw_path)?;
+        if clean_rel.as_os_str().is_empty() {
             continue;
         }
 
-        // Handle OCI whiteouts (`.wh..wh..opq` and `.wh.<name>`).
-        if let Some(fname) = rel.file_name().and_then(|n| n.to_str()) {
+        // Handle OCI whiteouts (`.wh..wh..opq` and `.wh.<name>`), resolving
+        // parent directories strictly inside `rootfs` so a symlink parent can
+        // never delete host files or directories.
+        if let Some(fname) = clean_rel.file_name().and_then(|n| n.to_str()) {
             if fname == ".wh..wh..opq" {
-                let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
-                let parent_abs = rootfs.join(parent_rel);
-                if parent_abs.is_dir() {
-                    clear_lower_children(&parent_abs, parent_rel, &created_in_layer)?;
+                let parent_raw = clean_rel.parent().unwrap_or_else(|| Path::new(""));
+                let parent_rel = resolve_in_rootfs(rootfs, parent_raw, true)?;
+                verify_no_symlink_ancestors(rootfs, &parent_rel)?;
+                let parent_abs = rootfs.join(&parent_rel);
+                if let Ok(meta) = fs::symlink_metadata(&parent_abs)
+                    && meta.is_dir()
+                    && !meta.file_type().is_symlink()
+                {
+                    clear_lower_children(
+                        &parent_abs,
+                        &parent_rel,
+                        &created_in_layer,
+                        meta_map,
+                    )?;
                 }
                 continue;
             }
             if let Some(target_name) = fname.strip_prefix(".wh.") {
                 if !target_name.is_empty() && !target_name.contains('/') {
-                    let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
-                    let target_abs = rootfs.join(parent_rel).join(target_name);
+                    let parent_raw = clean_rel.parent().unwrap_or_else(|| Path::new(""));
+                    let parent_rel = resolve_in_rootfs(rootfs, parent_raw, true)?;
+                    let target_rel = parent_rel.join(target_name);
+                    verify_no_symlink_ancestors(rootfs, &target_rel)?;
+                    let target_abs = rootfs.join(&target_rel);
                     remove_path_force(&target_abs)?;
+                    remove_meta_subtree(meta_map, &target_rel);
                 }
                 continue;
             }
         }
 
-        let dest = rootfs.join(&rel);
-        if let Some(parent) = dest.parent() {
-            ensure_writable_dir(parent)?;
+        let rel = resolve_in_rootfs(rootfs, &clean_rel, false)?;
+        if rel.as_os_str().is_empty() {
+            continue;
         }
+        verify_no_symlink_ancestors(rootfs, &rel)?;
+        if let Some(parent_rel) = rel.parent() {
+            ensure_dir_in_rootfs(rootfs, parent_rel, meta_map)?;
+        }
+        let dest = rootfs.join(&rel);
 
         let entry_type = entry.header().entry_type();
+        let uid = entry.header().uid().unwrap_or(0) as u32;
+        let gid = entry.header().gid().unwrap_or(0) as u32;
         let mode = entry.header().mode().unwrap_or(0o644) & 0o7777;
+        let emeta = EntryMeta { uid, gid, mode };
 
         match entry_type {
             tar::EntryType::Directory => {
                 if let Ok(meta) = fs::symlink_metadata(&dest)
-                    && !meta.is_dir()
+                    && (!meta.is_dir() || meta.file_type().is_symlink())
                 {
                     remove_path_force(&dest)?;
+                    remove_meta_subtree(meta_map, &rel);
                 }
-                fs::create_dir_all(&dest)?;
-                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode((mode | 0o700) & 0o7777));
+                if fs::symlink_metadata(&dest).is_err() {
+                    fs::create_dir(&dest)
+                        .with_context(|| format!("creating dir {}", dest.display()))?;
+                }
+                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o700));
+                meta_map.insert(rel.clone(), emeta);
                 created_in_layer.insert(rel);
             }
             tar::EntryType::Regular | tar::EntryType::Continuous => {
                 if fs::symlink_metadata(&dest).is_ok() {
                     remove_path_force(&dest)?;
+                    remove_meta_subtree(meta_map, &rel);
                 }
                 let mut out = File::create(&dest)
                     .with_context(|| format!("creating {}", dest.display()))?;
                 io::copy(&mut entry, &mut out)?;
-                // Preserve execute/setuid bits while keeping owner-write so
-                // later layers can overwrite cleanly (mkfs.erofs --all-root
-                // still respects mode bits).
-                let safe_mode = (mode | 0o200) & 0o7777;
-                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(safe_mode));
+                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
+                meta_map.insert(rel.clone(), emeta);
                 created_in_layer.insert(rel);
             }
             tar::EntryType::Symlink => {
@@ -1329,32 +2114,59 @@ fn unpack_tar_reader<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
                 };
                 if fs::symlink_metadata(&dest).is_ok() {
                     remove_path_force(&dest)?;
+                    remove_meta_subtree(meta_map, &rel);
                 }
                 symlink(link_name.as_ref(), &dest)
                     .with_context(|| format!("creating symlink {}", dest.display()))?;
+                meta_map.insert(
+                    rel.clone(),
+                    EntryMeta {
+                        uid,
+                        gid,
+                        mode: 0o777,
+                    },
+                );
                 created_in_layer.insert(rel);
             }
             tar::EntryType::Link => {
                 let Some(link_name) = entry.link_name()? else {
-                    continue;
+                    bail!("OCI tar hardlink {} missing link target", rel.display());
                 };
-                let target_rel = sanitize_relative_path(link_name.as_ref())?;
+                let target_clean = sanitize_relative_path(link_name.as_ref())?;
+                let target_rel = resolve_in_rootfs(rootfs, &target_clean, false)?;
+                verify_no_symlink_ancestors(rootfs, &target_rel)?;
                 let target_abs = rootfs.join(&target_rel);
+                let target_meta = fs::symlink_metadata(&target_abs).with_context(|| {
+                    format!(
+                        "OCI hardlink {} target {} does not exist inside rootfs",
+                        rel.display(),
+                        target_rel.display()
+                    )
+                })?;
+                if target_meta.file_type().is_symlink() || target_meta.is_dir() {
+                    bail!(
+                        "OCI hardlink {} target {} must be a regular file",
+                        rel.display(),
+                        target_rel.display()
+                    );
+                }
                 if fs::symlink_metadata(&dest).is_ok() {
                     remove_path_force(&dest)?;
+                    remove_meta_subtree(meta_map, &rel);
                 }
-                if target_abs.exists() {
-                    fs::hard_link(&target_abs, &dest).with_context(|| {
-                        format!(
-                            "creating hard link {} -> {}",
-                            dest.display(),
-                            target_abs.display()
-                        )
-                    })?;
-                    created_in_layer.insert(rel);
-                }
+                fs::hard_link(&target_abs, &dest).with_context(|| {
+                    format!(
+                        "creating hard link {} -> {}",
+                        dest.display(),
+                        target_abs.display()
+                    )
+                })?;
+                let inherited = meta_map.get(&target_rel).copied().unwrap_or(emeta);
+                meta_map.insert(rel.clone(), inherited);
+                created_in_layer.insert(rel);
             }
-            // Device nodes / FIFOs / PAX headers are safely skipped.
+            // Device nodes and FIFOs cannot be created unprivileged on the host
+            // and are safely skipped; PAX/GNU headers are handled by `tar`.
             _ => {}
         }
     }
@@ -1379,6 +2191,7 @@ fn clear_lower_children(
     dir_abs: &Path,
     dir_rel: &Path,
     created_in_layer: &HashSet<PathBuf>,
+    meta_map: &mut BTreeMap<PathBuf, EntryMeta>,
 ) -> Result<()> {
     let _ = make_writable(dir_abs);
     for entry in fs::read_dir(dir_abs)? {
@@ -1388,19 +2201,8 @@ fn clear_lower_children(
             continue;
         }
         remove_path_force(&entry.path())?;
+        remove_meta_subtree(meta_map, &child_rel);
     }
-    Ok(())
-}
-
-fn ensure_writable_dir(dir: &Path) -> Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(dir) {
-        if meta.is_dir() {
-            let _ = make_writable(dir);
-            return Ok(());
-        }
-        remove_path_force(dir)?;
-    }
-    fs::create_dir_all(dir)?;
     Ok(())
 }
 
@@ -1580,20 +2382,318 @@ mod tests {
         )
         .unwrap();
 
-        unpack_layer_file(&layer1, &rootfs).unwrap();
-        unpack_layer_file(&layer2, &rootfs).unwrap();
+        let mut meta_map = BTreeMap::new();
+        unpack_layer_file(&layer1, &rootfs, &mut meta_map, None).unwrap();
+        unpack_layer_file(&layer2, &rootfs, &mut meta_map, None).unwrap();
 
         assert_eq!(fs::read_to_string(rootfs.join("etc/keep.txt")).unwrap(), "keep");
         assert!(!rootfs.join("etc/remove_me.txt").exists());
         assert!(!rootfs.join("var/old/a.txt").exists());
         assert!(!rootfs.join("var/old/b.txt").exists());
         assert_eq!(fs::read_to_string(rootfs.join("var/old/c.txt")).unwrap(), "new_c");
+        assert!(!meta_map.contains_key(Path::new("etc/remove_me.txt")));
+        assert!(!meta_map.contains_key(Path::new("var/old/a.txt")));
 
         assert_eq!(resolve_container_user("valkey", &rootfs), (Some(999), Some(998)));
         assert_eq!(resolve_container_user("1000:1001", &rootfs), (Some(1000), Some(1001)));
 
         // Path traversal must fail closed.
         assert!(sanitize_relative_path(Path::new("../escape")).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn symlink_escape_cannot_write_delete_wipe_or_hardlink_host_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rewind-oci-symlink-escape-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let host_victim_dir = tmp.join("host_victim");
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(&host_victim_dir).unwrap();
+        fs::create_dir_all(&rootfs).unwrap();
+        let victim_file = host_victim_dir.join("secret.txt");
+        fs::write(&victim_file, "host-secret").unwrap();
+
+        // Build a crafted layer with a symlink pointing to the host dir,
+        // followed by write, whiteout, opaque dir, and legitimate in-image
+        // absolute symlink (`var/run -> /run`).
+        let layer_path = tmp.join("evil.tar");
+        {
+            let f = File::create(&layer_path).unwrap();
+            let mut b = tar::Builder::new(f);
+
+            let mut sym = tar::Header::new_gnu();
+            sym.set_entry_type(tar::EntryType::Symlink);
+            sym.set_size(0);
+            sym.set_mode(0o777);
+            sym.set_cksum();
+            b.append_link(&mut sym, "escape", &host_victim_dir).unwrap();
+
+            let mut pwn = tar::Header::new_gnu();
+            pwn.set_size(3);
+            pwn.set_mode(0o644);
+            pwn.set_cksum();
+            b.append_data(&mut pwn, "escape/pwned.txt", &b"pwn"[..]).unwrap();
+
+            let mut wh = tar::Header::new_gnu();
+            wh.set_size(0);
+            wh.set_mode(0o644);
+            wh.set_cksum();
+            b.append_data(&mut wh, "escape/.wh.secret.txt", &b""[..]).unwrap();
+
+            let mut opq = tar::Header::new_gnu();
+            opq.set_size(0);
+            opq.set_mode(0o644);
+            opq.set_cksum();
+            b.append_data(&mut opq, "escape/.wh..wh..opq", &b""[..]).unwrap();
+
+            // Legitimate Debian-style absolute symlink inside image: var/run -> /run.
+            let mut run_sym = tar::Header::new_gnu();
+            run_sym.set_entry_type(tar::EntryType::Symlink);
+            run_sym.set_size(0);
+            run_sym.set_mode(0o777);
+            run_sym.set_cksum();
+            b.append_link(&mut run_sym, "var/run", "/run").unwrap();
+
+            let mut pid = tar::Header::new_gnu();
+            pid.set_size(2);
+            pid.set_mode(0o644);
+            pid.set_cksum();
+            b.append_data(&mut pid, "var/run/app.pid", &b"42"[..]).unwrap();
+
+            b.finish().unwrap();
+        }
+
+        let mut meta_map = BTreeMap::new();
+        unpack_layer_file(&layer_path, &rootfs, &mut meta_map, None).unwrap();
+
+        // Host directory and secret file must remain completely untouched.
+        assert_eq!(fs::read_to_string(&victim_file).unwrap(), "host-secret");
+        assert!(!host_victim_dir.join("pwned.txt").exists());
+        // Legitimate in-image absolute symlink resolved inside rootfs.
+        assert_eq!(fs::read_to_string(rootfs.join("run/app.pid")).unwrap(), "42");
+
+        // Hardlink through the escape symlink to host secret must fail closed.
+        let hardlink_tar = tmp.join("evil-hardlink.tar");
+        {
+            let f = File::create(&hardlink_tar).unwrap();
+            let mut b = tar::Builder::new(f);
+            let mut hl = tar::Header::new_gnu();
+            hl.set_entry_type(tar::EntryType::Link);
+            hl.set_size(0);
+            hl.set_mode(0o644);
+            hl.set_cksum();
+            b.append_link(&mut hl, "loot.txt", "escape/secret.txt").unwrap();
+            b.finish().unwrap();
+        }
+        assert!(unpack_layer_file(&hardlink_tar, &rootfs, &mut meta_map, None).is_err());
+        assert!(!rootfs.join("loot.txt").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn outer_archive_and_oci_dir_reject_symlinks_and_bad_diff_ids() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rewind-oci-outer-sec-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Outer archive with symlink must fail closed.
+        let bad_outer = tmp.join("outer-sym.tar");
+        {
+            let f = File::create(&bad_outer).unwrap();
+            let mut b = tar::Builder::new(f);
+            let mut sym = tar::Header::new_gnu();
+            sym.set_entry_type(tar::EntryType::Symlink);
+            sym.set_size(0);
+            sym.set_mode(0o777);
+            sym.set_cksum();
+            b.append_link(&mut sym, "cfg.json", "/etc/passwd").unwrap();
+            b.finish().unwrap();
+        }
+        let dst = tmp.join("out");
+        fs::create_dir_all(&dst).unwrap();
+        assert!(extract_outer_archive_no_symlinks(&bad_outer, &dst).is_err());
+
+        // `open_regular_in_dir` rejects symlink components in an oci-dir.
+        let oci_dir = tmp.join("oci-dir");
+        fs::create_dir_all(&oci_dir).unwrap();
+        let host_file = tmp.join("host.txt");
+        fs::write(&host_file, "secret").unwrap();
+        symlink(&host_file, oci_dir.join("leak.json")).unwrap();
+        assert!(read_regular_in_dir(&oci_dir, Path::new("leak.json")).is_err());
+
+        // Uncompressed layer diff_id mismatch fails closed.
+        let layer_gz = tmp.join("layer.tar.gz");
+        fs::write(&layer_gz, build_gzip_tar(&[("a.txt", b"hello")])).unwrap();
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        let mut meta_map = BTreeMap::new();
+        let wrong_digest = format!("sha256:{}", "0".repeat(64));
+        assert!(unpack_layer_file(&layer_gz, &rootfs, &mut meta_map, Some(&wrong_digest)).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn token_auth_enforces_https_and_registry_domain_scoping() {
+        assert!(should_send_basic_auth_to_token_endpoint(
+            "registry-1.docker.io",
+            "https://auth.docker.io/token"
+        ));
+        assert!(should_send_basic_auth_to_token_endpoint(
+            "ghcr.io",
+            "https://ghcr.io/token"
+        ));
+        assert!(!should_send_basic_auth_to_token_endpoint(
+            "ghcr.io",
+            "http://ghcr.io/token"
+        ));
+        assert!(!should_send_basic_auth_to_token_endpoint(
+            "ghcr.io",
+            "https://attacker.example/token"
+        ));
+        assert!(should_send_basic_auth_to_token_endpoint(
+            "localhost:5000",
+            "http://localhost:5001/token"
+        ));
+    }
+
+    #[test]
+    fn pack_rootfs_to_tar_preserves_exact_uid_gid_and_mode() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rewind-oci-owner-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+
+        let in_layer = tmp.join("in.tar");
+        {
+            let f = File::create(&in_layer).unwrap();
+            let mut b = tar::Builder::new(f);
+            let mut dh = tar::Header::new_gnu();
+            dh.set_entry_type(tar::EntryType::Directory);
+            dh.set_size(0);
+            dh.set_uid(1001);
+            dh.set_gid(1002);
+            dh.set_mode(0o750);
+            dh.set_cksum();
+            b.append_data(&mut dh, "app", io::empty()).unwrap();
+
+            let mut fh = tar::Header::new_gnu();
+            fh.set_size(4);
+            fh.set_uid(1001);
+            fh.set_gid(1002);
+            fh.set_mode(0o444);
+            fh.set_cksum();
+            b.append_data(&mut fh, "app/ro.txt", &b"data"[..]).unwrap();
+            b.finish().unwrap();
+        }
+
+        let mut meta_map = BTreeMap::new();
+        unpack_layer_file(&in_layer, &rootfs, &mut meta_map, None).unwrap();
+        let merged = tmp.join("merged.tar");
+        pack_rootfs_to_tar(&rootfs, &meta_map, &merged).unwrap();
+
+        let mut archive = tar::Archive::new(File::open(&merged).unwrap());
+        let mut seen = BTreeMap::new();
+        for e in archive.entries().unwrap() {
+            let e = e.unwrap();
+            let p = e.path().unwrap().into_owned();
+            seen.insert(
+                p,
+                (
+                    e.header().uid().unwrap(),
+                    e.header().gid().unwrap(),
+                    e.header().mode().unwrap() & 0o7777,
+                ),
+            );
+        }
+        assert_eq!(seen[Path::new("app")], (1001, 1002, 0o750));
+        assert_eq!(seen[Path::new("app/ro.txt")], (1001, 1002, 0o444));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collect_oci_leftovers_sweeps_staging_and_orphaned_metadata_only() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rewind-oci-gc-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = Home::at(tmp.join("home")).unwrap();
+        fs::create_dir_all(home.images()).unwrap();
+        fs::create_dir_all(home.oci_cache().join("staging/pull-999-1")).unwrap();
+        fs::create_dir_all(home.oci_cache().join("configs")).unwrap();
+        fs::create_dir_all(home.oci_cache().join("refs")).unwrap();
+
+        let keep_hex = "a".repeat(32);
+        let orphan_hex = "b".repeat(32);
+        let keep_erofs = cached_erofs_path(&home, "amd64", &keep_hex);
+        fs::write(&keep_erofs, b"erofs").unwrap();
+        let keep_meta = fs::metadata(&keep_erofs).unwrap();
+        let mut used = HashSet::new();
+        used.insert((keep_meta.dev(), keep_meta.ino()));
+
+        let keep_cfg = cached_config_path(&home, "amd64", &keep_hex);
+        let orphan_cfg = cached_config_path(&home, "amd64", &orphan_hex);
+        write_json_atomic(&keep_cfg, &OciImageConfig::default()).unwrap();
+        write_json_atomic(&orphan_cfg, &OciImageConfig::default()).unwrap();
+
+        let keep_ref = cached_ref_path(&home, "amd64", "keep:latest");
+        let orphan_ref = cached_ref_path(&home, "amd64", "orphan:latest");
+        write_json_atomic(
+            &keep_ref,
+            &CachedRefPointer {
+                canonical_ref: "keep:latest".into(),
+                digest: format!("sha256:{}", "a".repeat(64)),
+                key_hex: keep_hex,
+            },
+        )
+        .unwrap();
+        write_json_atomic(
+            &orphan_ref,
+            &CachedRefPointer {
+                canonical_ref: "orphan:latest".into(),
+                digest: format!("sha256:{}", "b".repeat(64)),
+                key_hex: orphan_hex,
+            },
+        )
+        .unwrap();
+
+        let leftovers: HashSet<PathBuf> = collect_oci_leftovers(&home, &used)
+            .unwrap()
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert!(leftovers.contains(&home.oci_cache().join("staging/pull-999-1")));
+        assert!(leftovers.contains(&orphan_cfg));
+        assert!(leftovers.contains(&orphan_ref));
+        assert!(!leftovers.contains(&keep_cfg));
+        assert!(!leftovers.contains(&keep_ref));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn offline_mode_fails_closed_for_uncached_digest_pinned_ref() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rewind-oci-offline-digest-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = Home::at(tmp.join("home")).unwrap();
+        fs::create_dir_all(home.images()).unwrap();
+        let dig = format!("sha256:{}", "c".repeat(64));
+        let rref = parse_registry_ref(&format!("alpine@{dig}")).unwrap();
+        let err = resolve_registry_image_with_mode(&home, &rref, "amd64", true).unwrap_err();
+        assert!(err.to_string().contains("REWIND_OCI_OFFLINE=1"));
         let _ = fs::remove_dir_all(&tmp);
     }
 

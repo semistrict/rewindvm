@@ -213,7 +213,7 @@ class ExploreSitesFromPathTest(unittest.TestCase):
             c._grpc = _FakeGrpc(is_local)
             c._nodes = []
             c._started = False
-            c.add_node("svc", image="oci-archive:./img.tar")
+            c.add_node("svc", image="oci-archive:./img.tar", entrypoint="/usr/bin/env python3 -u")
             c.add_node("hub", image="valkey/valkey:9.2")
             expected_archive = (
                 f"oci-archive:{os.path.join(cwd, './img.tar')}"
@@ -221,6 +221,7 @@ class ExploreSitesFromPathTest(unittest.TestCase):
                 else "oci-archive:./img.tar"
             )
             self.assertEqual(c._nodes[0]["image"], expected_archive)
+            self.assertEqual(c._nodes[0]["entrypoint"], ["/usr/bin/env", "python3", "-u"])
             self.assertEqual(c._nodes[0]["command"], [])
             self.assertEqual(c._nodes[1]["image"], "valkey/valkey:9.2")
 

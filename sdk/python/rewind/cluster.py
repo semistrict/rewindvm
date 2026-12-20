@@ -7,6 +7,7 @@ from datetime import timedelta
 import json
 import os
 import re
+import shlex
 from typing import (
     Any,
     Awaitable,
@@ -596,7 +597,7 @@ class Cluster:
             node["packages"] = list(packages)
         if entrypoint is not None:
             node["entrypoint"] = (
-                [entrypoint] if isinstance(entrypoint, str) else list(entrypoint)
+                shlex.split(entrypoint) if isinstance(entrypoint, str) else list(entrypoint)
             )
         if cwd is not None:
             node["cwd"] = cwd

@@ -73,10 +73,19 @@ def _add_tar_bytes(
     tf.addfile(info, io.BytesIO(data))
 
 
-def _add_tar_dir(tf: tarfile.TarFile, name: str, *, mode: int = 0o755) -> None:
+def _add_tar_dir(
+    tf: tarfile.TarFile,
+    name: str,
+    *,
+    mode: int = 0o755,
+    uid: int = 0,
+    gid: int = 0,
+) -> None:
     info = tarfile.TarInfo(name=name)
     info.type = tarfile.DIRTYPE
     info.mode = mode
+    info.uid = uid
+    info.gid = gid
     info.mtime = 1
     tf.addfile(info)
 
@@ -100,6 +109,7 @@ def _build_oci_archive(guest_bin: Path, out_tar: Path) -> None:
     l1_raw = io.BytesIO()
     with tarfile.open(fileobj=l1_raw, mode="w") as tf:
         _add_tar_dir(tf, "app", mode=0o755)
+        _add_tar_dir(tf, "app/owned_by_1000", mode=0o700, uid=1000, gid=1000)
         _add_tar_dir(tf, "data", mode=0o777)
         _add_tar_dir(tf, "etc", mode=0o755)
         _add_tar_dir(tf, "usr/bin", mode=0o755)
@@ -108,6 +118,7 @@ def _build_oci_archive(guest_bin: Path, out_tar: Path) -> None:
         _add_tar_bytes(tf, "etc/passwd", b"root:x:0:0::/root:/bin/sh\nappuser:x:1000:1000::/app:/bin/sh\n")
         _add_tar_bytes(tf, "etc/group", b"root:x:0:\nappuser:x:1000:\n")
         _add_tar_bytes(tf, "etc/keep.txt", b"keep\n")
+        _add_tar_bytes(tf, "etc/readonly.txt", b"ro\n", mode=0o444)
         _add_tar_bytes(tf, "etc/remove_me.txt", b"delete me\n")
         _add_tar_bytes(tf, "var/old/stale.txt", b"stale\n")
     l1_gz = _gzip_bytes(l1_raw.getvalue())
@@ -245,37 +256,10 @@ class OciAndComposeE2ETest(unittest.TestCase):
             archive_path = tmp / "test-app.tar"
             _build_oci_archive(guest_bin, archive_path)
 
-            # 2. Write bind-mounted config + docker-compose.yml.
+            # 2. Copy standalone Compose fixture + bind-mounted config.
             (tmp / "app.conf").write_text("mode=sim\n", encoding="utf-8")
             compose_path = tmp / "docker-compose.yml"
-            compose_path.write_text(
-                "\n".join(
-                    [
-                        "name: oci-e2e",
-                        "x-rewind:",
-                        "  mem_mib: 128",
-                        "  max_virtual_ms: 8000",
-                        "  stop_when: driver",
-                        "services:",
-                        "  probe:",
-                        "    image: oci-archive:./test-app.tar",
-                        "    command: [\"custom-arg\"]",
-                        "    environment:",
-                        "      OVERRIDE_ME: from_compose",
-                        "      EXTRA_VAR: ok",
-                        "      CHECK_BIND_CONF: \"1\"",
-                        "      CHECK_VOLUME: \"1\"",
-                        "    volumes:",
-                        "      - probe_data:/data",
-                        "      - ./app.conf:/etc/app.conf:ro",
-                        "    labels:",
-                        "      rewind.role: driver",
-                        "      rewind.disk_mib: \"16\"",
-                        "",
-                    ]
-                ),
-                encoding="utf-8",
-            )
+            shutil.copyfile(FIXTURES / "oci_offline.compose.yml", compose_path)
 
             # 3. CLI: `from-compose` -> JSON file.
             converted_json = tmp / "converted.json"
@@ -404,32 +388,10 @@ class OciAndComposeE2ETest(unittest.TestCase):
             env.pop("REWIND_OCI_OFFLINE", None)
 
             (tmp / "greeting.txt").write_text("hello-from-compose\n", encoding="utf-8")
+            shutil.copyfile(FIXTURES / "oci_alpine_server.sh", tmp / "server.sh")
+            shutil.copyfile(FIXTURES / "oci_alpine_client.sh", tmp / "client.sh")
             compose_path = tmp / "docker-compose.yml"
-            compose_path.write_text(
-                "\n".join(
-                    [
-                        "name: alpine-live",
-                        "x-rewind:",
-                        "  mem_mib: 128",
-                        "  max_virtual_ms: 10000",
-                        "  stop_when: driver",
-                        "services:",
-                        "  server:",
-                        "    image: alpine:3.21",
-                        "    volumes:",
-                        "      - srv_data:/data",
-                        "      - ./greeting.txt:/etc/greeting.txt:ro",
-                        "    command: [\"/bin/sh\", \"-c\", \"cat /etc/greeting.txt > /data/msg.txt && nc -lk -p 8080 -e cat /data/msg.txt\"]",
-                        "  client:",
-                        "    image: alpine:3.21",
-                        "    labels:",
-                        "      rewind.role: driver",
-                        "    command: [\"/bin/sh\", \"-c\", \"for i in 1 2 3 4 5 6 7 8 9 10; do out=$(nc server 8080 </dev/null 2>/dev/null) && [ -n \\\"$out\\\" ] && echo GOT:$out && test -f /usr/lib/libvoidstar.so && exit 0; sleep 0.2; done; echo TIMEOUT; exit 1\"]",
-                        "",
-                    ]
-                ),
-                encoding="utf-8",
-            )
+            shutil.copyfile(FIXTURES / "oci_alpine_live.compose.yml", compose_path)
 
             # Pull from Docker Hub (no Docker daemon!).
             pull_out = _run_cmd(
@@ -476,31 +438,9 @@ class OciAndComposeE2ETest(unittest.TestCase):
             env["REWIND_HOME"] = str(home)
             env.pop("REWIND_OCI_OFFLINE", None)
 
+            shutil.copyfile(FIXTURES / "oci_valkey_client.sh", tmp / "valkey_client.sh")
             compose_path = tmp / "docker-compose.yml"
-            compose_path.write_text(
-                "\n".join(
-                    [
-                        "name: valkey-compose",
-                        "x-rewind:",
-                        "  mem_mib: 256",
-                        "  max_virtual_ms: 15000",
-                        "  stop_when: driver",
-                        "services:",
-                        "  db:",
-                        "    image: valkey/valkey:9.2-alpine",
-                        "    volumes:",
-                        "      - db_data:/data",
-                        "    command: [\"valkey-server\", \"--appendonly\", \"yes\", \"--protected-mode\", \"no\"]",
-                        "  client:",
-                        "    image: alpine:3.21",
-                        "    labels:",
-                        "      rewind.role: driver",
-                        "    command: [\"/bin/sh\", \"-c\", \"for i in 1 2 3 4 5 6 7 8 9 10 11 12; do resp=$(printf '*3\\r\\n$3\\r\\nSET\\r\\n$3\\r\\nfoo\\r\\n$3\\r\\nbar\\r\\n*2\\r\\n$3\\r\\nGET\\r\\n$3\\r\\nfoo\\r\\n' | nc -w 2 db 6379 2>/dev/null); echo \\\"$resp\\\" | grep -q bar && echo VALKEY_OK && exit 0; sleep 0.2; done; echo VALKEY_TIMEOUT; exit 1\"]",
-                        "",
-                    ]
-                ),
-                encoding="utf-8",
-            )
+            shutil.copyfile(FIXTURES / "oci_valkey_live.compose.yml", compose_path)
 
             run_out = _run_cmd(
                 [self.rewind_bin, "cluster", "run", str(compose_path), "--json"],

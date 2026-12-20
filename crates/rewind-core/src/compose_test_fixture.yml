@@ -1,0 +1,44 @@
+name: valkey-ha
+x-rewind:
+  mem_mib: 256
+  max_virtual_ms: 20000
+  stop_when: driver
+
+x-valkey-common: &valkey
+  image: valkey/valkey:9.2
+  command: valkey-server /etc/valkey/valkey.conf --port 6379
+  environment:
+    VALKEY_MODE: cluster
+    PORT: 6379
+  deploy:
+    resources:
+      limits:
+        memory: 384M
+        cpus: "2"
+
+networks:
+  sim:
+    ipam:
+      config:
+        - subnet: 10.20.0.0/24
+
+services:
+  n1:
+    <<: *valkey
+    volumes:
+      - n1_data:/data
+      - ./valkey.conf:/etc/valkey/valkey.conf:ro
+    networks:
+      sim:
+        ipv4_address: 10.20.0.11
+    labels:
+      rewind.zone: us-east-1a
+      rewind.disk_mib: "128"
+  driver:
+    image: oci-archive:./driver.tar
+    entrypoint: ["/usr/bin/python3"]
+    command: ["-u", "/app/driver.py", "--target", "n1:6379"]
+    working_dir: /app
+    user: "1000:1000"
+    labels:
+      com.antithesis.role: driver
