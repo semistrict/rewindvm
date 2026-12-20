@@ -65,12 +65,14 @@ class AntithesisGuidanceUnitTest(unittest.TestCase):
             cluster.explore(
                 branches=2,
                 strict_properties=True,
+                record_max_groups=3,
                 minimize_max_trials=12,
                 minimize_budget_ms=5000,
                 report_html=Path("scorecard.html"),
             )
         )
         self.assertTrue(captured["params"]["strict_properties"])
+        self.assertEqual(captured["params"]["record_max_groups"], 3)
         self.assertEqual(captured["params"]["minimize_max_trials"], 12)
         self.assertEqual(captured["params"]["minimize_budget_ms"], 5000)
         self.assertTrue(os.path.isabs(captured["params"]["report_html"]))

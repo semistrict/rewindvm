@@ -227,14 +227,20 @@ pub fn render_campaign_scorecard_html(report: &ExploreReport) -> String {
         _ => ("badge-unmet", "ERROR"),
     };
 
-    let subtitle = format!(
-        "mode={} | workers={} | warm={}ms | quiesce={}ms | elapsed={:.1}s",
+    let mut subtitle = format!(
+        "mode={} | workers={} | warm={}ms | quiesce={}ms | explore={:.1}s",
         report.mode,
         report.workers,
         report.warm_ms,
         report.quiesce_ms,
         report.elapsed_ms as f64 / 1000.0
     );
+    if report.minimize_ms > 0 {
+        let _ = write!(subtitle, " | minimize={:.1}s", report.minimize_ms as f64 / 1000.0);
+    }
+    if report.record_ms > 0 {
+        let _ = write!(subtitle, " | record={:.1}s", report.record_ms as f64 / 1000.0);
+    }
 
     let mut cards = String::new();
     push_card(
@@ -570,6 +576,8 @@ mod tests {
             warm_cache_hit: false,
             boot_ms: 120.0,
             elapsed_ms: 1500,
+            minimize_ms: 250,
+            record_ms: 100,
             branches_per_sec: 4.0,
             total_branches: 6,
             passed: 5,

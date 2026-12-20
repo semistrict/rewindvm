@@ -1018,6 +1018,7 @@ struct ExploreParams {
     edge_pause_mode: Option<String>,
     #[serde(default)]
     record_failure: bool,
+    record_max_groups: Option<usize>,
     #[serde(default)]
     minimize: bool,
     minimize_max_trials: Option<usize>,
@@ -2228,6 +2229,7 @@ fn handle_worker_op(
                 edge_pause_ppm: params.edge_pause_ppm,
                 edge_pause_mode,
                 record_failure: params.record_failure,
+                record_max_groups: params.record_max_groups,
                 minimize: params.minimize,
                 minimize_max_trials: params.minimize_max_trials,
                 minimize_budget: params.minimize_budget_ms.map(Duration::from_millis),
