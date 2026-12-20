@@ -1011,6 +1011,8 @@ struct ExploreParams {
     #[serde(default = "default_true")]
     abort_on_systematic_failure: bool,
     #[serde(default)]
+    strict_properties: bool,
+    #[serde(default)]
     record_failure: bool,
     #[serde(default)]
     minimize: bool,
@@ -2211,6 +2213,7 @@ fn handle_worker_op(
                 run_all: params.all,
                 max_failure_groups: params.max_failure_groups,
                 abort_on_systematic_failure: params.abort_on_systematic_failure,
+                strict_properties: params.strict_properties,
                 record_failure: params.record_failure,
                 minimize: params.minimize,
                 minimize_out: params.minimize_out.map(|p| resolve_path(p, defaults)),

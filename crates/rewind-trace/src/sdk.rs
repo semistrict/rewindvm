@@ -27,6 +27,7 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Event;
@@ -202,6 +203,245 @@ fn parse_antithesis_mark(text: &str) -> Option<SdkMark> {
     }
 }
 
+/// Kind of Antithesis guided assertion (`numeric` or `boolean`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuidanceKind {
+    Numeric,
+    Boolean,
+}
+
+/// One live (`hit: true`) Antithesis guidance observation parsed from
+/// `/dev/rewind` JSONL (`{"antithesis_guidance": {...}}`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AntithesisGuidance {
+    pub id: String,
+    pub kind: GuidanceKind,
+    pub maximize: bool,
+    /// Order-preserving score to maximize in guided search: higher is always
+    /// closer to the guidance objective (breaking `always_*` or hitting
+    /// `sometimes_*`).
+    pub score: u64,
+    /// Human-readable metric (`left - right` for numeric; count of `true` keys
+    /// for `maximize: true` boolean or `false` keys for `maximize: false`).
+    pub value: f64,
+}
+
+/// Maps any finite `f64` onto a `u64` with the exact same total order
+/// (`a < b` implies `f64_to_sortable_u64(a) < f64_to_sortable_u64(b)`).
+/// Canonicalizes `-0.0` to `+0.0` and returns `None` for `NaN` or infinities.
+pub fn f64_to_sortable_u64(val: f64) -> Option<u64> {
+    if !val.is_finite() {
+        return None;
+    }
+    let canonical = if val == 0.0 { 0.0f64 } else { val };
+    let bits = canonical.to_bits();
+    Some(if bits & (1u64 << 63) != 0 {
+        !bits
+    } else {
+        bits ^ (1u64 << 63)
+    })
+}
+
+/// Inverse of [`f64_to_sortable_u64`].
+pub fn sortable_u64_to_f64(sortable: u64) -> f64 {
+    let bits = if sortable & (1u64 << 63) != 0 {
+        sortable ^ (1u64 << 63)
+    } else {
+        !sortable
+    };
+    f64::from_bits(bits)
+}
+
+/// Parses a live (`hit: true`) Antithesis `numeric` or `boolean` guidance
+/// record (`{"antithesis_guidance": {...}}`). Startup catalog declarations
+/// (`hit: false`), non-finite operands, and unsupported guidance types return
+/// `None`.
+pub fn parse_antithesis_guidance(text: &str) -> Option<AntithesisGuidance> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let root: Value = serde_json::from_str(trimmed).ok()?;
+    let g = root.as_object()?.get("antithesis_guidance")?.as_object()?;
+    if g.get("hit").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let raw_id = g
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            g.get("message")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })?;
+    let id = sanitize_antithesis_id(raw_id, "guidance");
+    let maximize = g.get("maximize").and_then(Value::as_bool)?;
+    let data = g.get("guidance_data")?.as_object()?;
+    let gtype = g.get("guidance_type").and_then(Value::as_str)?;
+
+    match gtype {
+        "numeric" => {
+            let left = data.get("left").and_then(Value::as_f64)?;
+            let right = data.get("right").and_then(Value::as_f64)?;
+            if !left.is_finite() || !right.is_finite() {
+                return None;
+            }
+            let diff = left - right;
+            if !diff.is_finite() {
+                return None;
+            }
+            let objective = if maximize { diff } else { -diff };
+            let score = f64_to_sortable_u64(objective)?;
+            Some(AntithesisGuidance {
+                id,
+                kind: GuidanceKind::Numeric,
+                maximize,
+                score,
+                value: diff,
+            })
+        }
+        "boolean" => {
+            let mut true_count = 0u64;
+            let mut false_count = 0u64;
+            for v in data.values() {
+                if let Some(b) = v.as_bool() {
+                    if b {
+                        true_count += 1;
+                    } else {
+                        false_count += 1;
+                    }
+                }
+            }
+            if true_count == 0 && false_count == 0 {
+                return None;
+            }
+            let score = if maximize { true_count } else { false_count };
+            Some(AntithesisGuidance {
+                id,
+                kind: GuidanceKind::Boolean,
+                maximize,
+                score,
+                value: score as f64,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Property category for campaign-level property catalog aggregation across
+/// both native Rewind SDK assertions and Antithesis JSONL assertions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PropertyKind {
+    Always,
+    AlwaysOrUnreachable,
+    Sometimes,
+    Reachable,
+    Unreachable,
+}
+
+/// One property catalog registration (`hit: false`) or live evaluation
+/// (`hit: true`) parsed from a `/dev/rewind` mark line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SdkPropertyEvent {
+    pub id: String,
+    pub kind: PropertyKind,
+    pub must_hit: bool,
+    pub hit: bool,
+    pub condition: bool,
+}
+
+/// Single-authority parser for campaign-level property catalog & evaluation
+/// events across native `rewind-sdk 1` marks and Antithesis `antithesis_assert`
+/// JSONL lines (including `hit: false` startup catalog declarations).
+pub fn parse_property_event(text: &str) -> Option<SdkPropertyEvent> {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') {
+        let root: Value = serde_json::from_str(trimmed).ok()?;
+        let obj = root.as_object()?.get("antithesis_assert")?.as_object()?;
+        let hit = obj.get("hit").and_then(Value::as_bool)?;
+        let raw_id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                obj.get("message")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            })?;
+        let raw_message = obj
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if raw_id == GO_CGO_DEGRADED_ASSERT_ID || raw_message == GO_CGO_DEGRADED_ASSERT_ID {
+            return None;
+        }
+        let id = sanitize_antithesis_id(raw_id, "antithesis");
+        let assert_type = obj.get("assert_type").and_then(Value::as_str)?;
+        let must_hit = obj
+            .get("must_hit")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let condition = obj
+            .get("condition")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let kind = match assert_type {
+            "always" => {
+                if must_hit {
+                    PropertyKind::Always
+                } else {
+                    PropertyKind::AlwaysOrUnreachable
+                }
+            }
+            "sometimes" => PropertyKind::Sometimes,
+            "reachability" => {
+                if must_hit {
+                    PropertyKind::Reachable
+                } else {
+                    PropertyKind::Unreachable
+                }
+            }
+            _ => return None,
+        };
+        return Some(SdkPropertyEvent {
+            id,
+            kind,
+            must_hit,
+            hit,
+            condition,
+        });
+    }
+
+    match SdkMark::parse(text)? {
+        SdkMark::Always { id, held, .. } => Some(SdkPropertyEvent {
+            id,
+            kind: PropertyKind::Always,
+            must_hit: true,
+            hit: true,
+            condition: held,
+        }),
+        SdkMark::Sometimes { id, hit } => Some(SdkPropertyEvent {
+            id,
+            kind: PropertyKind::Sometimes,
+            must_hit: true,
+            hit: true,
+            condition: hit,
+        }),
+        SdkMark::Unreachable { id, .. } => Some(SdkPropertyEvent {
+            id,
+            kind: PropertyKind::Unreachable,
+            must_hit: false,
+            hit: true,
+            condition: false,
+        }),
+        SdkMark::TestBegin { .. } | SdkMark::TestEnd { .. } => None,
+    }
+}
+
 /// Parses an Antithesis lifecycle or custom event JSONL line into
 /// `(signal_name, payload)`.
 ///
@@ -368,6 +608,28 @@ impl Event {
         match &self.kind {
             crate::EventKind::Mark { text } if self.pid != rewind_init::INIT_PID => {
                 parse_antithesis_signal(text)
+            }
+            _ => None,
+        }
+    }
+
+    /// The live Antithesis numeric or boolean guidance observation this event
+    /// carries, if a process other than init wrote one to `/dev/rewind`.
+    pub fn antithesis_guidance(&self) -> Option<AntithesisGuidance> {
+        match &self.kind {
+            crate::EventKind::Mark { text } if self.pid != rewind_init::INIT_PID => {
+                parse_antithesis_guidance(text)
+            }
+            _ => None,
+        }
+    }
+
+    /// The property catalog registration or evaluation this event carries, if
+    /// a process other than init wrote one to `/dev/rewind`.
+    pub fn property_event(&self) -> Option<SdkPropertyEvent> {
+        match &self.kind {
+            crate::EventKind::Mark { text } if self.pid != rewind_init::INIT_PID => {
+                parse_property_event(text)
             }
             _ => None,
         }
@@ -621,5 +883,177 @@ mod tests {
         );
         assert_eq!(parse_antithesis_signal(r#"{"a":1,"b":2}"#), None);
         assert_eq!(parse_antithesis_signal("rewind-sdk 1 always pass x"), None);
+    }
+
+    #[test]
+    fn f64_sortable_u64_is_strictly_monotonic_and_roundtrips() {
+        let samples = [
+            f64::MIN,
+            -1e100,
+            -100.5,
+            -1.0,
+            -f64::MIN_POSITIVE,
+            -0.0,
+            0.0,
+            f64::MIN_POSITIVE,
+            1.0,
+            100.5,
+            1e100,
+            f64::MAX,
+        ];
+        let encoded: Vec<u64> = samples
+            .iter()
+            .map(|&x| f64_to_sortable_u64(x).expect("finite"))
+            .collect();
+        // -0.0 and +0.0 canonicalize to the same sortable key.
+        assert_eq!(encoded[5], encoded[6]);
+        for i in 0..encoded.len() - 1 {
+            if i == 5 {
+                continue;
+            }
+            assert!(
+                encoded[i] < encoded[i + 1],
+                "order violated at {i}: {} ({}) vs {} ({})",
+                samples[i],
+                encoded[i],
+                samples[i + 1],
+                encoded[i + 1]
+            );
+        }
+        for (&orig, &key) in samples.iter().zip(encoded.iter()) {
+            let back = sortable_u64_to_f64(key);
+            if orig == 0.0 {
+                assert_eq!(back, 0.0);
+            } else {
+                assert_eq!(back.to_bits(), orig.to_bits());
+            }
+        }
+        assert_eq!(f64_to_sortable_u64(f64::NAN), None);
+        assert_eq!(f64_to_sortable_u64(f64::INFINITY), None);
+        assert_eq!(f64_to_sortable_u64(f64::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn antithesis_guidance_parses_numeric_and_boolean() {
+        // Numeric maximize: true (`always_less_than` / `sometimes_greater_than`):
+        // higher (left - right) gets strictly higher sortable score.
+        let low = parse_antithesis_guidance(
+            r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"queue depth","message":"queue depth","maximize":true,"hit":true,"guidance_data":{"left":20,"right":100}}}"#,
+        )
+        .expect("low");
+        let high = parse_antithesis_guidance(
+            r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"queue depth","message":"queue depth","maximize":true,"hit":true,"guidance_data":{"left":95,"right":100}}}"#,
+        )
+        .expect("high");
+        assert_eq!(low.id, "queue_depth");
+        assert_eq!(low.kind, GuidanceKind::Numeric);
+        assert!(low.maximize);
+        assert_eq!(low.value, -80.0);
+        assert_eq!(high.value, -5.0);
+        assert!(high.score > low.score);
+
+        // Numeric maximize: false (`always_greater_than` / `sometimes_less_than`):
+        // smaller (left - right) gets strictly higher sortable score.
+        let safe = parse_antithesis_guidance(
+            r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"balance","message":"balance","maximize":false,"hit":true,"guidance_data":{"left":50,"right":0}}}"#,
+        )
+        .expect("safe");
+        let close = parse_antithesis_guidance(
+            r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"balance","message":"balance","maximize":false,"hit":true,"guidance_data":{"left":2,"right":0}}}"#,
+        )
+        .expect("close");
+        assert_eq!(safe.value, 50.0);
+        assert_eq!(close.value, 2.0);
+        assert!(close.score > safe.score);
+
+        // Boolean maximize: true (`sometimes_all`): maximizes true count.
+        let b1 = parse_antithesis_guidance(
+            r#"{"antithesis_guidance":{"guidance_type":"boolean","id":"all ready","message":"all ready","maximize":true,"hit":true,"guidance_data":{"a":true,"b":false,"c":false}}}"#,
+        )
+        .expect("b1");
+        let b2 = parse_antithesis_guidance(
+            r#"{"antithesis_guidance":{"guidance_type":"boolean","id":"all ready","message":"all ready","maximize":true,"hit":true,"guidance_data":{"a":true,"b":true,"c":false}}}"#,
+        )
+        .expect("b2");
+        assert_eq!(b1.kind, GuidanceKind::Boolean);
+        assert_eq!(b1.score, 1);
+        assert_eq!(b2.score, 2);
+
+        // Boolean maximize: false (`always_some`): maximizes false count.
+        let bs = parse_antithesis_guidance(
+            r#"{"antithesis_guidance":{"guidance_type":"boolean","id":"any healthy","message":"any healthy","maximize":false,"hit":true,"guidance_data":{"n1":false,"n2":false,"n3":true}}}"#,
+        )
+        .expect("bs");
+        assert_eq!(bs.score, 2);
+
+        // Catalog (`hit: false`) and unsupported `json` guidance return None.
+        assert_eq!(
+            parse_antithesis_guidance(
+                r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"x","maximize":true,"hit":false,"guidance_data":null}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_antithesis_guidance(
+                r#"{"antithesis_guidance":{"guidance_type":"json","id":"x","maximize":true,"hit":true,"guidance_data":{"a":1}}}"#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn property_events_cover_catalog_and_native_marks() {
+        assert_eq!(
+            parse_property_event(
+                r#"{"antithesis_assert":{"hit":false,"must_hit":true,"assert_type":"always","condition":false,"id":"inv a","message":"inv a"}}"#
+            ),
+            Some(SdkPropertyEvent {
+                id: "inv_a".into(),
+                kind: PropertyKind::Always,
+                must_hit: true,
+                hit: false,
+                condition: false,
+            })
+        );
+        assert_eq!(
+            parse_property_event(
+                r#"{"antithesis_assert":{"hit":false,"must_hit":false,"assert_type":"always","condition":false,"id":"inv opt","message":"inv opt"}}"#
+            ),
+            Some(SdkPropertyEvent {
+                id: "inv_opt".into(),
+                kind: PropertyKind::AlwaysOrUnreachable,
+                must_hit: false,
+                hit: false,
+                condition: false,
+            })
+        );
+        assert_eq!(
+            parse_property_event(
+                r#"{"antithesis_assert":{"hit":true,"must_hit":true,"assert_type":"reachability","condition":true,"id":"recovered","message":"recovered"}}"#
+            ),
+            Some(SdkPropertyEvent {
+                id: "recovered".into(),
+                kind: PropertyKind::Reachable,
+                must_hit: true,
+                hit: true,
+                condition: true,
+            })
+        );
+        assert_eq!(
+            parse_property_event("rewind-sdk 1 sometimes hit leader-elected"),
+            Some(SdkPropertyEvent {
+                id: "leader-elected".into(),
+                kind: PropertyKind::Sometimes,
+                must_hit: true,
+                hit: true,
+                condition: true,
+            })
+        );
+        assert_eq!(
+            parse_property_event(
+                r#"{"antithesis_assert":{"hit":true,"must_hit":true,"assert_type":"always","condition":false,"id":"Go application under test compiled with CGO enabled"}}"#
+            ),
+            None
+        );
     }
 }
