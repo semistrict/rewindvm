@@ -1967,7 +1967,11 @@ pub fn prepare_cluster(
         hosts.push((ip.clone(), n.name.clone()));
         for alias in &n.aliases {
             let trimmed = alias.trim();
-            if !trimmed.is_empty() && trimmed != n.name {
+            if trimmed.is_empty() {
+                continue;
+            }
+            validate_hosts_entry_name(&n.name, "alias", trimmed)?;
+            if trimmed != n.name {
                 hosts.push((ip.clone(), trimmed.to_string()));
             }
         }
@@ -2327,27 +2331,8 @@ pub fn prepare_cluster(
             .collect();
         let mut node_hosts = hosts.clone();
         for raw_host in &n.extra_hosts {
-            let Some((h, ip_str)) = raw_host
-                .split_once(':')
-                .or_else(|| raw_host.split_once('='))
-            else {
-                bail!(
-                    "node {:?} extra_hosts entry {raw_host:?} must be formatted as `HOST:IP` or `HOST=IP`",
-                    n.name
-                );
-            };
-            let host = h.trim();
-            let ip_trimmed = ip_str.trim();
-            if host.is_empty() {
-                bail!("node {:?} extra_hosts entry {raw_host:?} has an empty hostname", n.name);
-            }
-            let _: Ipv4Addr = ip_trimmed.parse().with_context(|| {
-                format!(
-                    "node {:?} extra_hosts entry {raw_host:?} has invalid IPv4 {ip_trimmed:?}",
-                    n.name
-                )
-            })?;
-            node_hosts.push((ip_trimmed.to_string(), host.to_string()));
+            let (host, ip) = parse_extra_host_entry(&n.name, raw_host)?;
+            node_hosts.push((ip, host));
         }
         let job = Job {
             program: None,
@@ -2720,6 +2705,87 @@ pub fn config_from_manifest(home: &Home, manifest: &ClusterManifest) -> Result<C
     })
 }
 
+/// Validates a hostname or alias written into `/etc/hosts` so whitespace,
+/// comments (`#`), or newlines cannot inject extra hosts entries.
+fn validate_hosts_entry_name(node: &str, kind: &str, name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("node {node:?} {kind} must not be empty");
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+    {
+        bail!(
+            "node {node:?} {kind} {name:?} contains invalid `/etc/hosts` characters \
+             (allowed: ASCII letters, digits, `-`, `.`, `_`)"
+        );
+    }
+    Ok(())
+}
+
+/// Parses and validates a single `HOST:IP` or `HOST=IP` `extra_hosts` entry.
+fn parse_extra_host_entry(node: &str, raw_host: &str) -> Result<(String, String)> {
+    let Some((h, ip_str)) = raw_host
+        .split_once(':')
+        .or_else(|| raw_host.split_once('='))
+    else {
+        bail!(
+            "node {node:?} extra_hosts entry {raw_host:?} must be formatted as `HOST:IP` or `HOST=IP`"
+        );
+    };
+    let host = h.trim();
+    let ip_trimmed = ip_str.trim();
+    validate_hosts_entry_name(node, "extra_hosts hostname", host)?;
+    if ip_trimmed.eq_ignore_ascii_case("host-gateway") {
+        bail!(
+            "node {node:?} extra_hosts entry {raw_host:?}: Docker `host-gateway` is not \
+             supported in isolated deterministic clusters"
+        );
+    }
+    if ip_trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        bail!(
+            "node {node:?} extra_hosts entry {raw_host:?}: IPv6 address {ip_trimmed:?} is \
+             not supported (Rewind virtual network is IPv4-only)"
+        );
+    }
+    let _: Ipv4Addr = ip_trimmed.parse().with_context(|| {
+        format!("node {node:?} extra_hosts entry {raw_host:?} has invalid IPv4 {ip_trimmed:?}")
+    })?;
+    Ok((host.to_string(), ip_trimmed.to_string()))
+}
+
+/// Maximum buffered bytes without a newline in [`ClusterRecorder`] live echo
+/// before forcing a flush (keeps `\r` progress bars live and bounds RAM).
+const ECHO_LINE_LIMIT: usize = 16 * 1024;
+
+/// Appends `chunk` to a live-echo line buffer and emits every complete
+/// newline-delimited line in a single O(n) pass. If the trailing partial line
+/// exceeds [`ECHO_LINE_LIMIT`], flushes it immediately so memory stays bounded.
+fn push_echo_chunk(buf: &mut String, chunk: &str, mut emit: impl FnMut(&str)) {
+    buf.push_str(chunk);
+    let mut start = 0usize;
+    while let Some(rel) = buf[start..].find('\n') {
+        let end = start + rel;
+        emit(buf[start..end].trim_end_matches('\r'));
+        start = end + 1;
+    }
+    if start > 0 {
+        buf.drain(..start);
+    }
+    if buf.len() >= ECHO_LINE_LIMIT {
+        emit(buf.trim_end_matches('\r'));
+        buf.clear();
+    }
+}
+
+/// Flushes any trailing partial line remaining in a live-echo buffer.
+fn flush_echo_buf(buf: &mut String, mut emit: impl FnMut(&str)) {
+    if !buf.is_empty() {
+        emit(buf.trim_end_matches('\r'));
+        buf.clear();
+    }
+}
+
 /// Recorder that writes per-node `trace.bin` files and binary `network.bin`.
 struct ClusterRecorder {
     node_names: Vec<String>,
@@ -2759,14 +2825,8 @@ impl ClusterRecorder {
         if self.echo {
             for (idx, bufs) in self.echo_bufs.iter_mut().enumerate() {
                 let name = &self.node_names[idx];
-                if !bufs[0].is_empty() {
-                    println!("[{name}] {}", bufs[0].trim_end_matches('\r'));
-                    bufs[0].clear();
-                }
-                if !bufs[1].is_empty() {
-                    eprintln!("[{name}] {}", bufs[1].trim_end_matches('\r'));
-                    bufs[1].clear();
-                }
+                flush_echo_buf(&mut bufs[0], |line| println!("[{name}] {line}"));
+                flush_echo_buf(&mut bufs[1], |line| eprintln!("[{name}] {line}"));
             }
         }
         if let Some(err) = self.error {
@@ -2794,16 +2854,14 @@ impl ClusterObserver for ClusterRecorder {
                 let name = &self.node_names[node];
                 let slot = usize::from(*fd == 2);
                 let buf = &mut self.echo_bufs[node][slot];
-                buf.push_str(&text);
-                while let Some(pos) = buf.find('\n') {
-                    let line = buf[..pos].trim_end_matches('\r');
-                    if *fd == 2 {
+                let is_stderr = *fd == 2;
+                push_echo_chunk(buf, &text, |line| {
+                    if is_stderr {
                         eprintln!("[{name}] {line}");
                     } else {
                         println!("[{name}] {line}");
                     }
-                    buf.drain(..=pos);
-                }
+                });
             }
             EventKind::Mark { .. } => {
                 if let Some(rewind_init::Mark::Exit { status }) =
@@ -8666,25 +8724,45 @@ mod keyframe_file_tests {
     }
 
     #[test]
-    fn cluster_recorder_line_buffer_merges_split_newline_chunks() {
+    fn cluster_recorder_line_buffer_merges_split_newline_chunks_and_bounds_partials() {
         let mut buf = String::new();
         let mut emitted = Vec::new();
-        let mut feed = |chunk: &str| {
-            buf.push_str(chunk);
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim_end_matches('\r').to_string();
-                buf.drain(..=pos);
-                emitted.push(line);
-            }
-        };
         // Python unbuffered print() sends text and "\n" in two separate writes.
-        feed("hello");
-        feed("\n");
-        feed("world\n");
-        feed("partial");
-        if !buf.is_empty() {
-            emitted.push(std::mem::take(&mut buf));
-        }
-        assert_eq!(emitted, vec!["hello", "world", "partial"]);
+        push_echo_chunk(&mut buf, "hello", |l| emitted.push(l.to_string()));
+        push_echo_chunk(&mut buf, "\n", |l| emitted.push(l.to_string()));
+        push_echo_chunk(&mut buf, "a\r\nb\npartial", |l| emitted.push(l.to_string()));
+        assert_eq!(emitted, vec!["hello", "a", "b"]);
+        flush_echo_buf(&mut buf, |l| emitted.push(l.to_string()));
+        assert_eq!(emitted, vec!["hello", "a", "b", "partial"]);
+        assert!(buf.is_empty());
+
+        // Long output without newlines flushes once it reaches ECHO_LINE_LIMIT.
+        let mut long_emitted = Vec::new();
+        let big = "x".repeat(ECHO_LINE_LIMIT);
+        push_echo_chunk(&mut buf, &big, |l| long_emitted.push(l.len()));
+        assert_eq!(long_emitted, vec![ECHO_LINE_LIMIT]);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn hosts_entry_and_extra_hosts_validation_fails_closed() {
+        assert!(validate_hosts_entry_name("n1", "alias", "etcd-1.internal").is_ok());
+        assert!(validate_hosts_entry_name("n1", "alias", "bad host").is_err());
+        assert!(validate_hosts_entry_name("n1", "alias", "bad#comment").is_err());
+        assert!(validate_hosts_entry_name("n1", "alias", "bad\n127.0.0.1 evil").is_err());
+
+        assert_eq!(
+            parse_extra_host_entry("n1", "peer.ext:10.0.0.99").unwrap(),
+            ("peer.ext".into(), "10.0.0.99".into())
+        );
+        assert_eq!(
+            parse_extra_host_entry("n1", "dns.ext=10.0.0.100").unwrap(),
+            ("dns.ext".into(), "10.0.0.100".into())
+        );
+        let gw = parse_extra_host_entry("n1", "host.docker.internal:host-gateway").unwrap_err();
+        assert!(gw.to_string().contains("host-gateway"));
+        let v6 = parse_extra_host_entry("n1", "v6.local:::1").unwrap_err();
+        assert!(v6.to_string().contains("IPv6"));
+        assert!(parse_extra_host_entry("n1", "bad name:10.0.0.1").is_err());
     }
 }

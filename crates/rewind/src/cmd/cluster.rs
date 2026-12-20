@@ -1469,14 +1469,10 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                  (build guests with the Rewind C/Rust/Go BUGGIFY macros to inject fault sites)"
             );
         }
-        if args.edge_pause_ppm > 0
-            && report.sancov.sancov_modules == 0
-            && report.total_branches > 0
-        {
+        if args.edge_pause_ppm > 0 && report.edge_pauses == 0 && report.total_branches > 0 {
             println!(
-                "  warning: --edge-pause-ppm={} was set, but no guest loaded any \
-                 SanCov-instrumented module (edge pauses require coverage-instrumented binaries \
-                 using libvoidstar.so)",
+                "  warning: --edge-pause-ppm={} was set, but 0 edge pauses fired \
+                 (edge pauses require coverage-instrumented binaries using libvoidstar.so)",
                 args.edge_pause_ppm
             );
         }

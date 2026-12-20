@@ -124,6 +124,15 @@ pub fn parse_compose_str(
     base_dir: &Path,
     fallback_name: &str,
 ) -> Result<ClusterSpecFile> {
+    parse_compose_str_with_profiles(yaml_text, base_dir, fallback_name, None)
+}
+
+fn parse_compose_str_with_profiles(
+    yaml_text: &str,
+    base_dir: &Path,
+    fallback_name: &str,
+    active_profiles_override: Option<&HashSet<String>>,
+) -> Result<ClusterSpecFile> {
     let dotenv = load_project_dotenv(base_dir)?;
     let mut doc: Value = serde_yaml_ng::from_str(yaml_text).context("invalid YAML syntax")?;
     doc.apply_merge()
@@ -151,7 +160,10 @@ pub fn parse_compose_str(
         network.subnet = extract_top_level_subnet(&compose.networks);
     }
 
-    let active_profiles = active_compose_profiles(&dotenv);
+    let active_profiles = match active_profiles_override {
+        Some(p) => p.clone(),
+        None => active_compose_profiles(&dotenv),
+    };
     let mut nodes = Vec::with_capacity(compose.services.len());
     for (svc_name, svc) in &compose.services {
         if !svc.profiles.is_empty()
@@ -1462,8 +1474,15 @@ mod tests {
         .unwrap();
 
         let yaml = include_str!("compose_profiles_fixture.yml");
-        // Without COMPOSE_PROFILES, `debug_tool` is excluded.
-        let spec = parse_compose_str(yaml, dir.path(), "fallback").unwrap();
+        // Without active profiles, `debug_tool` is excluded (independent of host env).
+        let empty_profiles = HashSet::new();
+        let spec = parse_compose_str_with_profiles(
+            yaml,
+            dir.path(),
+            "fallback",
+            Some(&empty_profiles),
+        )
+        .unwrap();
         assert_eq!(spec.nodes.len(), 1);
         let n1 = &spec.nodes[0];
         assert_eq!(n1.name, "n1");
@@ -1482,9 +1501,15 @@ mod tests {
         assert_eq!(by_path.get("/etc/app.conf"), Some(&Some(0o444)));
         assert_eq!(by_path.get("/app/ro-script.sh"), Some(&Some(0o555)));
 
-        // Enabling COMPOSE_PROFILES=debug via .env includes `debug_tool`.
-        fs::write(dir.path().join(".env"), "COMPOSE_PROFILES=debug\n").unwrap();
-        let spec_with_debug = parse_compose_str(yaml, dir.path(), "fallback").unwrap();
+        // Enabling `debug` profile includes `debug_tool`.
+        let debug_profiles: HashSet<String> = ["debug".to_string()].into_iter().collect();
+        let spec_with_debug = parse_compose_str_with_profiles(
+            yaml,
+            dir.path(),
+            "fallback",
+            Some(&debug_profiles),
+        )
+        .unwrap();
         assert_eq!(spec_with_debug.nodes.len(), 2);
         let dbg = spec_with_debug
             .nodes

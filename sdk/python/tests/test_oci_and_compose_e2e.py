@@ -249,6 +249,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
             env = os.environ.copy()
             env["REWIND_HOME"] = str(home)
             env["REWIND_OCI_OFFLINE"] = "1"
+            env.pop("COMPOSE_PROFILES", None)
 
             # 1. Build static Linux guest probe and pack into 2-layer gzipped OCI archive.
             guest_bin = tmp / "oci_guest_check"
