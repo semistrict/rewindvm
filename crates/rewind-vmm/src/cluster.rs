@@ -6719,6 +6719,7 @@ impl Cluster {
             *any_irreversible = true;
         }
         self.push_buggify()?;
+        self.bump_active_lease_generations()?;
         for &(hash, active) in &b.force_buggify {
             if any_live_vm {
                 *any_irreversible = true;
@@ -8426,24 +8427,33 @@ impl Cluster {
     }
 
     /// Zeroes active sanitizer edge counters in every live node's coverage
-    /// region and clears carried pre-fork edges so a post-fork divergence trace
-    /// detects every subsequent hit even on wrapping 8-bit or already-set
-    /// Boolean counters (#1573). Stages all reads before writing and poisons
+    /// region, bumps any active v2 coverage lease generation, and clears
+    /// carried pre-fork edges so a post-fork divergence trace detects every
+    /// subsequent hit even on wrapping 8-bit, already-set Boolean, or leased
+    /// counters (#1573). Stages all reads before writing and poisons
     /// fail-closed if a write fails mid-commit (#1588).
     pub fn clear_edge_counters_for_trace(&mut self) -> Result<()> {
         self.ensure_not_poisoned()?;
-        let mut plan: Vec<(usize, bool)> = Vec::with_capacity(self.nodes.len());
+        let mut plan: Vec<(usize, Option<u64>, bool)> = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
-            let len = match node.read_coverage_region()? {
-                Some(region) => crate::coverage::active_counters_len(&region),
-                None => 0,
+            let (len, next_lease) = match node.read_coverage_region()? {
+                Some(region) => {
+                    let len = crate::coverage::active_counters_len(&region);
+                    let next_lease =
+                        crate::coverage::lease_generation(&region).and_then(|cur| {
+                            (len > 0 || cur > 0)
+                                .then(|| crate::coverage::next_lease_generation(cur))
+                        });
+                    (len, next_lease)
+                }
+                None => (0, None),
             };
             let clear_sc = node
                 .read_syscall_coverage_raw()?
                 .is_some_and(|raw| crate::coverage::validate_syscall_cov_bytes(&raw));
-            plan.push((len, clear_sc));
+            plan.push((len, next_lease, clear_sc));
         }
-        for (node, (len, clear_sc)) in self.nodes.iter_mut().zip(plan) {
+        for (node, (len, next_lease, clear_sc)) in self.nodes.iter_mut().zip(plan) {
             if len > 0 {
                 let zeros = vec![0u8; len];
                 if let Err(err) =
@@ -8454,6 +8464,17 @@ impl Cluster {
                     ));
                     return Err(err);
                 }
+            }
+            if let Some(next_gen) = next_lease
+                && let Err(err) = node.write_coverage_region(
+                    crate::coverage::HDR_LEASE_GENERATION,
+                    &next_gen.to_le_bytes(),
+                )
+            {
+                self.poisoned = Some(format!(
+                    "mid-commit clear_edge_counters_for_trace lease bump failure: {err:#}"
+                ));
+                return Err(err);
             }
             if clear_sc
                 && let Err(err) = node.clear_syscall_coverage()
@@ -8474,6 +8495,58 @@ impl Cluster {
             }
         }
         Ok(())
+    }
+
+    /// Bumps [`crate::coverage::HDR_LEASE_GENERATION`] on every live node where
+    /// a guest has negotiated Antithesis v2 coverage leases (`gen > 0`), leaving
+    /// non-v2 guests untouched so legacy recordings keep identical guest RAM.
+    fn bump_active_lease_generations(&mut self) -> Result<()> {
+        let mut plan: Vec<Option<u64>> = Vec::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            let next = node
+                .read_coverage_region()?
+                .and_then(|region| crate::coverage::lease_generation(&region))
+                .filter(|&cur| cur > 0)
+                .map(crate::coverage::next_lease_generation);
+            plan.push(next);
+        }
+        for (node, next) in self.nodes.iter_mut().zip(plan) {
+            if let Some(next_gen) = next {
+                node.write_coverage_region(
+                    crate::coverage::HDR_LEASE_GENERATION,
+                    &next_gen.to_le_bytes(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets [`crate::coverage::HDR_EDGE_PAUSE_PPM`] on every live node's
+    /// coverage region (`0..=1_000_000`) to enable or disable host-controlled
+    /// deterministic `libvoidstar.so` edge pausing.
+    pub fn set_edge_pause_ppm(&mut self, ppm: u32) -> Result<()> {
+        let clamped = ppm.min(1_000_000);
+        for node in &mut self.nodes {
+            if node.read_coverage_region()?.is_some() {
+                node.write_coverage_region(
+                    crate::coverage::HDR_EDGE_PAUSE_PPM,
+                    &clamped.to_le_bytes(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sums cumulative deterministic edge pauses injected by `libvoidstar.so`
+    /// across all live nodes' coverage regions.
+    pub fn total_edge_pauses(&self) -> Result<u64> {
+        let mut total = 0u64;
+        for node in &self.nodes {
+            if let Some(region) = node.read_coverage_region()? {
+                total = total.saturating_add(crate::coverage::edge_pauses(&region));
+            }
+        }
+        Ok(total)
     }
 
     /// Writes the switch's BUGGIFY settings into every live node's coverage

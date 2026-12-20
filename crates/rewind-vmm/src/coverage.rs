@@ -117,6 +117,19 @@ pub const HDR_NOW_NS: usize = 72;
 /// Event log slots claimed, `u32`, which guests advance atomically; past
 /// [`EVENTS`], the events a full log dropped.
 pub const HDR_EVENTS_USED: usize = 80;
+/// Antithesis v2 coverage lease revocation generation, `u64`.
+///
+/// Guests negotiating v2 leases via `coverage_lease_generation_addr()`
+/// transition this word from `0` to `1` on first use; the monitor increments it
+/// whenever active edge counters are cleared or a branch resets from a warm
+/// root so cached per-edge leases expire immediately without syscalls.
+pub const HDR_LEASE_GENERATION: usize = 88;
+/// Deterministic `libvoidstar.so` edge-pause probability in parts per million
+/// (`0..=1_000_000`), `u32`. `0` disables host-forced edge pausing.
+pub const HDR_EDGE_PAUSE_PPM: usize = 96;
+/// Cumulative deterministic `sched_yield` edge pauses injected by
+/// `libvoidstar.so` inside this guest, `u64`.
+pub const HDR_EDGE_PAUSES: usize = 104;
 
 pub const MODULES_OFFSET: usize = 0x800;
 pub const MODULE_SIZE: usize = 32;
@@ -1100,6 +1113,38 @@ pub fn active_counters_len(region: &[u8]) -> usize {
     (u32_at(region, HDR_COUNTERS_USED) as usize).min(COUNTERS_LEN)
 }
 
+/// Reads the Antithesis v2 coverage lease generation from an initialized
+/// coverage `region`, or `None` if the region header is uninitialized.
+pub fn lease_generation(region: &[u8]) -> Option<u64> {
+    if region.len() < CONTROL_LEN
+        || u32_at(region, HDR_MAGIC) != MAGIC
+        || u32_at(region, HDR_VERSION) != VERSION
+    {
+        return None;
+    }
+    Some(u64_at(region, HDR_LEASE_GENERATION))
+}
+
+/// Returns the next non-zero lease generation epoch after `current`, wrapping
+/// cleanly past `u64::MAX` without landing on `0` (which marks an inactive
+/// non-v2 guest).
+pub fn next_lease_generation(current: u64) -> u64 {
+    let next = current.wrapping_add(1);
+    if next == 0 { 1 } else { next }
+}
+
+/// Reads the cumulative count of deterministic edge pauses injected by
+/// `libvoidstar.so` from an initialized coverage `region`.
+pub fn edge_pauses(region: &[u8]) -> u64 {
+    if region.len() < CONTROL_LEN
+        || u32_at(region, HDR_MAGIC) != MAGIC
+        || u32_at(region, HDR_VERSION) != VERSION
+    {
+        return 0;
+    }
+    u64_at(region, HDR_EDGE_PAUSES)
+}
+
 /// Seeds carried probe sites from `carry` into a freshly booted coverage
 /// `region` so subsequent guest increments cross cumulative AFL hit-count
 /// buckets at their exact slice timestamps.
@@ -2035,5 +2080,27 @@ mod tests {
         assert_eq!(parsed.probe_hits_by_hash(hash), 7);
         assert_eq!(parsed.probe_hits_by_hash(bug_hash), 0);
         assert_eq!(probe_hits_in_region_by_hash(&region[..64], hash), 0);
+    }
+
+    #[test]
+    fn lease_generation_and_edge_pauses_read_header_fields() {
+        let mut region = vec![0u8; CONTROL_LEN];
+        assert_eq!(lease_generation(&region), None);
+        assert_eq!(edge_pauses(&region), 0);
+
+        region[HDR_MAGIC..HDR_MAGIC + 4].copy_from_slice(&MAGIC.to_le_bytes());
+        region[HDR_VERSION..HDR_VERSION + 4].copy_from_slice(&VERSION.to_le_bytes());
+        assert_eq!(lease_generation(&region), Some(0));
+        assert_eq!(edge_pauses(&region), 0);
+
+        region[HDR_LEASE_GENERATION..HDR_LEASE_GENERATION + 8]
+            .copy_from_slice(&42u64.to_le_bytes());
+        region[HDR_EDGE_PAUSES..HDR_EDGE_PAUSES + 8].copy_from_slice(&17u64.to_le_bytes());
+        assert_eq!(lease_generation(&region), Some(42));
+        assert_eq!(edge_pauses(&region), 17);
+
+        assert_eq!(next_lease_generation(0), 1);
+        assert_eq!(next_lease_generation(42), 43);
+        assert_eq!(next_lease_generation(u64::MAX), 1);
     }
 }

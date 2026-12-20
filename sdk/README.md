@@ -130,13 +130,21 @@ Fallback API:
   at `/usr/lib/libvoidstar.so` (unless the guest image ships its own). It
   implements the Antithesis `libvoidstar` C ABI (`fuzz_json_data`,
   `fuzz_flush`, `fuzz_get_random`, `init_coverage_module`, `notify_coverage`,
-  and `__sanitizer_cov_trace_pc_guard*`), routing assertions and lifecycle
-  events directly into `/dev/rewind`, randomness into Linux's deterministic
-  `getrandom()`, and edge coverage directly into `/dev/rewind-cov` with zero
-  VM exits. Because it uses direct Linux syscalls and links with `-nostdlib`,
-  the same `.so` loads inside glibc, musl, distroless, and NixOS containers.
-  Set `REWIND_NO_LIBVOIDSTAR=1` (or point `ANTITHESIS_SDK_LOCAL_OUTPUT` at a
-  file path other than `/dev/rewind`) to skip injecting `/usr/lib/libvoidstar.so`.
+  `instrumentation_request_abi_version`, `coverage_lease_generation_addr`,
+  `notify_coverage_v2`, and `__sanitizer_cov_trace_pc_guard*`), routing
+  assertions and lifecycle events directly into `/dev/rewind`, randomness into
+  Linux's deterministic `getrandom()`, and edge coverage directly into
+  `/dev/rewind-cov` with zero VM exits. v2 coverage leases cache repeated hot
+  edge hits in guest memory while preserving Rewind's hit-count buckets and
+  revoking immediately when the monitor bumps `HDR_LEASE_GENERATION` on branch
+  reset or post-fork counter clearing. Pass `--edge-pause-ppm <0..1000000>`
+  (or `edge_pause_ppm=...` in Python, or `REWIND_EDGE_PAUSE_PPM` in guest env)
+  to inject deterministic, seed-keyed `sched_yield` pauses at sampled coverage
+  edges (`ExploreReport.edge_pauses`). Because it uses direct Linux syscalls
+  and links with `-nostdlib`, the same `.so` loads inside glibc, musl,
+  distroless, and NixOS containers. Set `REWIND_NO_LIBVOIDSTAR=1` (or point
+  `ANTITHESIS_SDK_LOCAL_OUTPUT` at a file path other than `/dev/rewind`) to
+  skip injecting `/usr/lib/libvoidstar.so`.
 - **Native JSONL parsing in `/dev/rewind`**: Rewind decodes Antithesis JSONL
   marks directly:
   - `antithesis_assert` (`hit: true`) maps `always`, `sometimes`, `reachable`,
