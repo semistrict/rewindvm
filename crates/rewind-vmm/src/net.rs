@@ -353,6 +353,10 @@ pub struct NetSwitchConfig {
     /// Whether BUGGIFY starts on.
     #[serde(default)]
     pub buggify_enabled: bool,
+    /// Host-controlled deterministic `libvoidstar.so` edge-pause probability
+    /// in parts per million (`0..=1_000_000`, `0` disables).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub edge_pause_ppm: u32,
 }
 
 impl Default for NetSwitchConfig {
@@ -371,6 +375,7 @@ impl Default for NetSwitchConfig {
             control_ip: None,
             control_nodes: Vec::new(),
             buggify_enabled: false,
+            edge_pause_ppm: 0,
         }
     }
 }
@@ -1011,6 +1016,11 @@ impl NetSwitch {
     /// Current effective switch configuration (including any branch mutations).
     pub fn config(&self) -> &NetSwitchConfig {
         &self.config
+    }
+
+    /// Updates the host-controlled `libvoidstar.so` edge-pause probability.
+    pub fn set_edge_pause_ppm(&mut self, ppm: u32) {
+        self.config.edge_pause_ppm = ppm.min(1_000_000);
     }
 
     /// Captures the switch's full state for a cluster keyframe.
@@ -2654,6 +2664,7 @@ mod tests {
             control_ip: None,
             control_nodes: Vec::new(),
             buggify_enabled: false,
+            edge_pause_ppm: 0,
         };
 
         let mut a = NetSwitch::new(cfg.clone());
@@ -2828,6 +2839,7 @@ mod tests {
             control_ip: None,
             control_nodes: Vec::new(),
             buggify_enabled: false,
+            edge_pause_ppm: 0,
         };
         let mut ab = NetSwitch::new(cfg.clone());
         let mut ba = NetSwitch::new(cfg);

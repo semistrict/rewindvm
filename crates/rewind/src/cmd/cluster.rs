@@ -315,6 +315,11 @@ pub(crate) struct ClusterExploreArgs {
     /// all explored branches.
     #[arg(long = "strict-properties")]
     pub(crate) strict_properties: bool,
+    /// Deterministic `libvoidstar.so` edge-pause probability in parts per
+    /// million (`0..=1_000_000`, `0` disables). Injects `sched_yield` at
+    /// deterministically sampled coverage edges to widen concurrency windows.
+    #[arg(long = "edge-pause-ppm", default_value_t = 0)]
+    pub(crate) edge_pause_ppm: u32,
     /// Re-record the first failing branch with full keyframes for replay/inspection.
     #[arg(long = "record-failure")]
     pub(crate) record_failure: bool,
@@ -1277,6 +1282,7 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         max_failure_groups: args.max_failure_groups,
         abort_on_systematic_failure: !args.no_abort_systematic,
         strict_properties: args.strict_properties,
+        edge_pause_ppm: args.edge_pause_ppm,
         record_failure: args.record_failure,
         minimize: args.minimize,
         minimize_out: args.minimize_out.clone(),
@@ -1410,6 +1416,9 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
             for unmet in &report.unmet_properties {
                 println!("    unmet: {unmet}");
             }
+        }
+        if report.edge_pauses > 0 {
+            println!("  edge pauses: {}", report.edge_pauses);
         }
         if report.cross_node_pairs > 0 || report.switch_features > 0 {
             println!(

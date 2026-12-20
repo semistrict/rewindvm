@@ -1013,6 +1013,8 @@ struct ExploreParams {
     #[serde(default)]
     strict_properties: bool,
     #[serde(default)]
+    edge_pause_ppm: u32,
+    #[serde(default)]
     record_failure: bool,
     #[serde(default)]
     minimize: bool,
@@ -2214,6 +2216,7 @@ fn handle_worker_op(
                 max_failure_groups: params.max_failure_groups,
                 abort_on_systematic_failure: params.abort_on_systematic_failure,
                 strict_properties: params.strict_properties,
+                edge_pause_ppm: params.edge_pause_ppm,
                 record_failure: params.record_failure,
                 minimize: params.minimize,
                 minimize_out: params.minimize_out.map(|p| resolve_path(p, defaults)),

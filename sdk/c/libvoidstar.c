@@ -9,9 +9,12 @@
  *     lifecycle events directly to /dev/rewind (no-op outside Rewind VM).
  *   - fuzz_get_random: draws 64-bit entropy from Linux getrandom() (falling
  *     back to /dev/urandom), which Rewind VM seeds deterministically per run.
- *   - init_coverage_module / notify_coverage: registers dynamic-language
- *     edge tables (Go, Python, Java, JS/TS, .NET) in /dev/rewind-cov and
- *     records hits with zero VM exits.
+ *   - init_coverage_module / notify_coverage / notify_coverage_v2 /
+ *     coverage_lease_generation_addr / instrumentation_request_abi_version:
+ *     registers dynamic-language edge tables (Go, Python, Java, JS/TS, .NET)
+ *     in /dev/rewind-cov, records hits with zero VM exits, supports v2
+ *     revocable coverage leases, and optional deterministic edge pausing
+ *     (EPS-lite via HDR_EDGE_PAUSE_PPM or REWIND_EDGE_PAUSE_PPM).
  *   - __sanitizer_cov_trace_pc_guard_init / _internal / _guard / _pcs_init:
  *     registers C/C++/Rust trace-pc-guard edge tables in /dev/rewind-cov and
  *     records hits with zero VM exits.
@@ -45,9 +48,13 @@
 #define VS_COV_CONTROL_LEN 0x28000u
 #define VS_COV_MAGIC 0x564f4352u /* "RCOV" */
 #define VS_COV_VERSION 3u
+#define VS_COV_BUGGIFY_SEED 24u
 #define VS_COV_SANCOV_MODULES 44u
 #define VS_COV_COUNTERS_USED 64u
 #define VS_COV_MODULES_FULL 68u
+#define VS_COV_LEASE_GENERATION 88u
+#define VS_COV_EDGE_PAUSE_PPM 96u
+#define VS_COV_EDGE_PAUSES 104u
 #define VS_COV_MODULES_OFFSET 0x800u
 #define VS_COV_MODULE_SIZE 32u
 #define VS_COV_MODULES 64u
@@ -61,8 +68,15 @@
 #define VS_COV_COUNTERS_OFFSET VS_COV_CONTROL_LEN
 #define VS_COV_COUNTERS_LEN (VS_COV_SIZE - VS_COV_COUNTERS_OFFSET)
 
-/* Domain separation salt for libvoidstar module keys. */
+/* Antithesis linkage ABI v2 coverage lease word packing (instrumentation.h). */
+#define VS_LEASE_EPOCH_SHIFT 40u
+#define VS_LEASE_GRANTED_SHIFT 20u
+#define VS_LEASE_FIELD_MASK 0xFFFFFull
+#define VS_LEASE_EPOCH_MASK 0xFFFFFFull
+
+/* Domain separation salts for libvoidstar module keys and EPS-lite draws. */
 #define VS_KEY_SALT 0x766f696473746172ull /* "voidstar" */
+#define VS_EPS_SALT 0x4550535f50415553ull /* "EPS_PAUS" */
 
 /* Linux ABI constants shared across x86_64 and aarch64. */
 #define VS_AT_FDCWD (-100)
@@ -664,20 +678,164 @@ VS_NO_COV static uint64_t vs_exe_key(uint64_t len, uint64_t ordinal)
 	return k ? k : 1;
 }
 
+/*
+ * Streams /proc/self/environ without libc or heap allocation to parse an
+ * optional `REWIND_EDGE_PAUSE_PPM=<0..1000000>` setting once per process.
+ */
+VS_NO_COV static uint32_t vs_env_edge_pause_ppm(void)
+{
+	static int32_t cached = -1;
+	int32_t have = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+
+	if (have >= 0)
+		return (uint32_t)have;
+
+	static const char prefix[] = "REWIND_EDGE_PAUSE_PPM=";
+	const size_t prefix_len = sizeof(prefix) - 1u;
+	uint32_t parsed = 0;
+
+	long fd_or_err = vs_open("/proc/self/environ", VS_O_RDONLY | VS_O_CLOEXEC);
+
+	if (fd_or_err >= 0) {
+		int fd = (int)fd_or_err;
+		char buf[512];
+		/* state: 0 = matching prefix at idx `matched`, 1 = reading value, 2 = skip entry */
+		int state = 0;
+		size_t matched = 0;
+		uint64_t val = 0;
+		int any_digit = 0;
+		int bad_val = 0;
+
+		for (;;) {
+			long n = vs_read(fd, buf, sizeof buf);
+
+			if (n < 0) {
+				if (n == -VS_EINTR)
+					continue;
+				break;
+			}
+			if (n == 0)
+				break;
+			for (long i = 0; i < n; i++) {
+				char c = buf[i];
+
+				if (c == '\0') {
+					if (state == 1 && any_digit && !bad_val) {
+						parsed = val > 1000000ull ? 1000000u
+									  : (uint32_t)val;
+					}
+					state = 0;
+					matched = 0;
+					val = 0;
+					any_digit = 0;
+					bad_val = 0;
+					continue;
+				}
+				if (state == 0) {
+					if (c == prefix[matched]) {
+						matched++;
+						if (matched == prefix_len)
+							state = 1;
+					} else {
+						state = 2;
+					}
+				} else if (state == 1) {
+					if (c >= '0' && c <= '9') {
+						any_digit = 1;
+						if (val <= 1000000ull)
+							val = val * 10ull + (uint64_t)(c - '0');
+					} else {
+						bad_val = 1;
+					}
+				}
+			}
+		}
+		if (state == 1 && any_digit && !bad_val)
+			parsed = val > 1000000ull ? 1000000u : (uint32_t)val;
+		vs_close(fd);
+	}
+
+	__atomic_store_n(&cached, (int32_t)parsed, __ATOMIC_RELAXED);
+	return parsed;
+}
+
+VS_NO_COV static inline uint32_t vs_effective_edge_pause_ppm(unsigned char *cov)
+{
+	uint32_t hdr = __atomic_load_n(vs_u32(cov, VS_COV_EDGE_PAUSE_PPM), __ATOMIC_RELAXED);
+
+	if (hdr > 0)
+		return hdr > 1000000u ? 1000000u : hdr;
+	return vs_env_edge_pause_ppm();
+}
+
+VS_NO_COV static inline void vs_maybe_edge_pause(unsigned char *cov, size_t idx, uint32_t ppm)
+{
+	static uint64_t eps_ordinal;
+
+	if (__builtin_expect(ppm == 0, 1))
+		return;
+	uint64_t seed = __atomic_load_n(vs_u64(cov, VS_COV_BUGGIFY_SEED), __ATOMIC_RELAXED);
+	uint64_t ord = __atomic_fetch_add(&eps_ordinal, 1, __ATOMIC_RELAXED);
+	uint64_t r = vs_draw(seed ^ VS_EPS_SALT, (uint64_t)idx, ord) % 1000000ull;
+
+	if (r < (uint64_t)ppm) {
+		__atomic_fetch_add(vs_u64(cov, VS_COV_EDGE_PAUSES), 1, __ATOMIC_RELAXED);
+		vs_yield();
+	}
+}
+
+VS_NO_COV static inline uint8_t vs_record_counter_n(unsigned char *cov, size_t idx, uint64_t delta)
+{
+	uint8_t *slot = (uint8_t *)(cov + VS_COV_COUNTERS_OFFSET + idx);
+	uint8_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
+	uint64_t add = delta > 255ull ? 255ull : delta;
+
+	while (cur < 255u) {
+		uint64_t sum = (uint64_t)cur + add;
+		uint8_t next = sum >= 255ull ? 255u : (uint8_t)sum;
+
+		if (__atomic_compare_exchange_n(slot, &cur, next, 1, __ATOMIC_RELAXED,
+						__ATOMIC_RELAXED))
+			return next;
+	}
+	return 255u;
+}
+
 VS_NO_COV static inline void vs_record_counter(size_t idx)
 {
 	unsigned char *cov = vs_cov_region();
 
 	if (!cov || idx >= VS_COV_COUNTERS_LEN)
 		return;
-	uint8_t *slot = (uint8_t *)(cov + VS_COV_COUNTERS_OFFSET + idx);
-	uint8_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
+	(void)vs_record_counter_n(cov, idx, 1u);
+	vs_maybe_edge_pause(cov, idx, vs_effective_edge_pause_ppm(cov));
+}
 
-	while (cur < 255u) {
-		if (__atomic_compare_exchange_n(slot, &cur, (uint8_t)(cur + 1u), 1,
-						__ATOMIC_RELAXED, __ATOMIC_RELAXED))
-			break;
-	}
+VS_NO_COV static inline uint64_t vs_bucket_grant(uint8_t count)
+{
+	if (count >= 255u)
+		return VS_LEASE_FIELD_MASK;
+	uint32_t next;
+
+	if (count < 2u)
+		next = 2u;
+	else if (count < 3u)
+		next = 3u;
+	else if (count < 4u)
+		next = 4u;
+	else if (count < 8u)
+		next = 8u;
+	else if (count < 16u)
+		next = 16u;
+	else if (count < 32u)
+		next = 32u;
+	else if (count < 64u)
+		next = 64u;
+	else if (count < 128u)
+		next = 128u;
+	else
+		next = 255u;
+	return (uint64_t)(next - (uint32_t)count - 1u);
 }
 
 /* ========================================================================= */
@@ -1131,6 +1289,60 @@ VS_EXPORT VS_NO_COV bool notify_coverage(size_t edge)
 	 * counter if called again.
 	 */
 	return false;
+}
+
+VS_EXPORT VS_NO_COV uint64_t instrumentation_request_abi_version(uint64_t requested)
+{
+	return requested < 2ull ? requested : 2ull;
+}
+
+VS_EXPORT VS_NO_COV const uint64_t *coverage_lease_generation_addr(void)
+{
+	static uint64_t fallback_gen = 1ull;
+	unsigned char *cov = vs_cov_region();
+
+	if (!cov)
+		return &fallback_gen;
+	uint64_t *gen = vs_u64(cov, VS_COV_LEASE_GENERATION);
+	uint64_t zero = 0ull;
+
+	(void)__atomic_compare_exchange_n(gen, &zero, 1ull, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+	return gen;
+}
+
+VS_EXPORT VS_NO_COV uint64_t notify_coverage_v2(size_t edge, uint64_t folded_hits)
+{
+	unsigned char *cov = vs_cov_region();
+
+	if (!cov)
+		return (1ull << VS_LEASE_EPOCH_SHIFT) | (VS_LEASE_FIELD_MASK << VS_LEASE_GRANTED_SHIFT) |
+		       VS_LEASE_FIELD_MASK;
+
+	uint64_t delta = folded_hits < 255ull ? folded_hits + 1ull : 255ull;
+	uint8_t count = 255u;
+	uint32_t ppm = vs_effective_edge_pause_ppm(cov);
+
+	if (edge < VS_COV_COUNTERS_LEN) {
+		count = vs_record_counter_n(cov, edge, delta);
+		vs_maybe_edge_pause(cov, edge, ppm);
+	}
+
+	uint64_t grant = vs_bucket_grant(count);
+
+	if (ppm > 0u) {
+		uint64_t eps_cap = ppm >= 500000u ? 0ull : (uint64_t)(1000000u / ppm - 1u);
+
+		if (eps_cap > VS_LEASE_FIELD_MASK)
+			eps_cap = VS_LEASE_FIELD_MASK;
+		if (grant > eps_cap)
+			grant = eps_cap;
+	}
+
+	uint64_t epoch = __atomic_load_n(vs_u64(cov, VS_COV_LEASE_GENERATION), __ATOMIC_ACQUIRE) &
+			 VS_LEASE_EPOCH_MASK;
+
+	return (epoch << VS_LEASE_EPOCH_SHIFT) | ((grant & VS_LEASE_FIELD_MASK) << VS_LEASE_GRANTED_SHIFT) |
+	       (grant & VS_LEASE_FIELD_MASK);
 }
 
 VS_EXPORT VS_NO_COV void __sanitizer_cov_trace_pc_guard_init(uint32_t *start, uint32_t *stop)

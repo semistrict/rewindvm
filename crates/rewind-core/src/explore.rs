@@ -295,6 +295,9 @@ struct RunCoverage {
     /// Per-property catalog declarations and live evaluations observed in this branch.
     #[serde(default)]
     properties: Vec<(String, PropertyBranchObs)>,
+    /// Deterministic `libvoidstar.so` edge pauses injected during this branch.
+    #[serde(default)]
+    edge_pauses: u64,
     /// The region stats, summed over nodes.
     stats: RegionStats,
 }
@@ -581,6 +584,7 @@ enum ExploreResp {
         boot_ms: u64,
         root_guidance: Vec<GuidanceBranchObs>,
         root_properties: Vec<(String, PropertyBranchObs)>,
+        root_edge_pauses: u64,
     },
     Run(Box<std::result::Result<RunResult, String>>),
     /// Warm-root cache restoration failed (missing, corrupt, mismatched key/digest,
@@ -1157,6 +1161,7 @@ impl Sampler {
             .switch_coverage()
             .map(|sc| sc.entries().collect())
             .unwrap_or_default();
+        let edge_pauses = cluster.total_edge_pauses().unwrap_or(0);
         Ok(RunCoverage {
             features,
             point_first_ns: point_first.into_iter().collect(),
@@ -1169,6 +1174,7 @@ impl Sampler {
             syscalls_dropped,
             guidance: Vec::new(),
             properties: Vec::new(),
+            edge_pauses,
             stats,
         })
     }
@@ -1286,6 +1292,9 @@ struct WarmCluster {
     /// up to `self.root`, cloned into every root rewind so warm-up failures
     /// stay visible in branch verdicts (#1365).
     root_observer: InMemoryJudgeObserver,
+    /// Cumulative `libvoidstar.so` edge pauses injected before `self.root`,
+    /// subtracted per branch so warm-up pauses are counted once per campaign.
+    root_edge_pauses: u64,
     node_meta: Vec<(String, NodeRole)>,
     stop_when: StopWhen,
     /// Checkpoints at the moments runs forked their parents, the most
@@ -1843,6 +1852,7 @@ impl WarmCluster {
         };
         let t_finish = rewind_vmm::profile_stats::enabled().then(Instant::now);
         let mut coverage = sampler.finish(&self.cluster, &observer.lifecycle_resets)?;
+        coverage.edge_pauses = coverage.edge_pauses.saturating_sub(self.root_edge_pauses);
         for g in observer.guidance.values() {
             coverage
                 .max_values
@@ -1911,6 +1921,8 @@ struct WarmRootMeta {
     guidance: Vec<GuidanceBranchObs>,
     #[serde(default)]
     properties: BTreeMap<String, PropertyBranchObs>,
+    #[serde(default)]
+    edge_pauses: u64,
 }
 
 /// On-disk envelope for `meta.json`, verifying that observer metadata was not
@@ -2342,6 +2354,7 @@ fn save_warm_root(
             node_slice_ns: root_observer.node_slice_ns().to_vec(),
             guidance: root_observer.guidance.values().cloned().collect(),
             properties: root_observer.properties.clone(),
+            edge_pauses: cluster.total_edge_pauses().unwrap_or(0),
         };
         let meta_bytes = WarmRootEnvelope::seal(&meta)?;
         std::fs::write(tmp_dir.join(WARM_ROOT_META_FILE), &meta_bytes)
@@ -2654,6 +2667,7 @@ fn load_warm_root(
             root_ns,
             root_vm_gens,
             root_observer,
+            root_edge_pauses: meta.edge_pauses,
             node_meta,
             stop_when,
             forks: ForkCache::default(),
@@ -2738,6 +2752,7 @@ impl WarmCluster {
         let root = cluster.checkpoint()?;
         let root_ns = cluster.cluster_ns();
         let root_vm_gens = cluster.node_vm_gens();
+        let root_edge_pauses = cluster.total_edge_pauses().unwrap_or(0);
         let boot_ms = boot_started.elapsed().as_millis() as u64;
         if rewind_vmm::profile_stats::enabled() {
             eprintln!(
@@ -2757,6 +2772,7 @@ impl WarmCluster {
                 root_ns,
                 root_vm_gens,
                 root_observer,
+                root_edge_pauses,
                 node_meta,
                 stop_when,
                 forks: ForkCache::default(),
@@ -2902,6 +2918,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
+            root_edge_pauses: warm.root_edge_pauses,
         },
     )?;
 
@@ -2969,6 +2986,7 @@ struct WorkerHandle {
     root_ns: u64,
     root_guidance: Vec<GuidanceBranchObs>,
     root_properties: Vec<(String, PropertyBranchObs)>,
+    root_edge_pauses: u64,
 }
 
 enum WorkerInitError {
@@ -3045,6 +3063,7 @@ impl WorkerHandle {
             root_ns: 0,
             root_guidance: Vec::new(),
             root_properties: Vec::new(),
+            root_edge_pauses: 0,
         };
         let network_json = serde_json::to_string(&base_config.network)
             .context("encoding explore network config")
@@ -3073,6 +3092,7 @@ impl WorkerHandle {
                 root_ns,
                 root_guidance,
                 root_properties,
+                root_edge_pauses,
                 ..
             }) => {
                 handle.ready = true;
@@ -3080,6 +3100,7 @@ impl WorkerHandle {
                 handle.root_ns = root_ns;
                 handle.root_guidance = root_guidance;
                 handle.root_properties = root_properties;
+                handle.root_edge_pauses = root_edge_pauses;
                 Ok(handle)
             }
             Some(ExploreResp::WarmRootError(e)) => Err(WorkerInitError::WarmRootCorrupt(anyhow!(
@@ -3349,6 +3370,9 @@ pub struct SearchResult {
     /// Campaign-level property catalog & evaluation summary across all branches.
     #[serde(default)]
     pub properties: BTreeMap<String, PropertySummary>,
+    /// Cumulative deterministic `libvoidstar.so` edge pauses across all branches.
+    #[serde(default)]
+    pub edge_pauses: u64,
     /// Distinct concurrent cross-node probe pairs observed across the search.
     #[serde(default)]
     pub cross_node_pairs: usize,
@@ -3670,6 +3694,7 @@ struct Search<'a> {
     guidance_hashes: BTreeMap<u64, rewind_trace::sdk::GuidanceKind>,
     guidance: BTreeMap<String, (u64, GuidanceSummary)>,
     properties: BTreeMap<String, PropertySummary>,
+    edge_pauses: u64,
     syscall_arches: BTreeMap<u16, u32>,
     syscalls_dropped: u64,
     outcomes: Vec<BranchOutcome>,
@@ -3721,6 +3746,7 @@ impl<'a> Search<'a> {
             guidance_hashes: BTreeMap::new(),
             guidance: BTreeMap::new(),
             properties: BTreeMap::new(),
+            edge_pauses: 0,
             syscall_arches: BTreeMap::new(),
             syscalls_dropped: 0,
             outcomes: Vec::new(),
@@ -4804,9 +4830,11 @@ impl<'a> Search<'a> {
         &mut self,
         root_guidance: &[GuidanceBranchObs],
         root_properties: &[(String, PropertyBranchObs)],
+        root_edge_pauses: u64,
     ) {
         self.merge_guidance(root_guidance);
         self.merge_properties(root_properties, false);
+        self.edge_pauses = self.edge_pauses.saturating_add(root_edge_pauses);
     }
 
     /// Takes a finished run in: its features into the virgin map, and the
@@ -4840,6 +4868,7 @@ impl<'a> Search<'a> {
         }
         self.merge_guidance(&coverage.guidance);
         self.merge_properties(&coverage.properties, true);
+        self.edge_pauses = self.edge_pauses.saturating_add(coverage.edge_pauses);
         self.syscalls_dropped = self.syscalls_dropped.max(coverage.syscalls_dropped);
         let mut organic_points = BTreeSet::new();
         let mut run_points: HashMap<(u16, Point), u64> = HashMap::new();
@@ -5364,6 +5393,7 @@ impl<'a> Search<'a> {
             max_probes,
             guidance,
             properties,
+            edge_pauses: self.edge_pauses,
             cross_node_pairs,
             switch_features,
             syscall_features,
@@ -5853,7 +5883,11 @@ impl ExplorePool {
         let first_wave = self.workers.len();
         let mut search_state = Search::new(cfg, self.root_ns(), first_wave, self.node_count);
         if let Some(w0) = self.workers.first() {
-            search_state.seed_warm_root(&w0.root_guidance, &w0.root_properties);
+            search_state.seed_warm_root(
+                &w0.root_guidance,
+                &w0.root_properties,
+                w0.root_edge_pauses,
+            );
         }
         let budget_deadline_mono_ns = cfg.time_budget.map(|b| {
             rewind_vmm::monotonic_now_ns()
@@ -6335,6 +6369,8 @@ pub struct MinimizedReproducer {
     pub warm_until_signal: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub quiesce_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub edge_pause_ppm: u32,
     pub root_ns: u64,
     pub seed: u64,
     /// Exact resolved guest boot epoch (seconds since Unix epoch) used to
@@ -6431,6 +6467,10 @@ impl MinimizedReproducer {
 }
 
 fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
@@ -6631,6 +6671,7 @@ fn prepare_verified_reproducer_template(
     }
     let mut base_cfg =
         template.materialize_config(repro.seed, 0, 0..u64::MAX, false, false, false);
+    base_cfg.network.edge_pause_ppm = repro.edge_pause_ppm;
     let (boot_until_ns, quiesce_at_ns) = if repro.warm_until_signal.is_some() {
         let q = apply_quiesce_faults(&mut base_cfg, 0, repro.quiesce_ms)?;
         (q.unwrap_or(0), q)
@@ -6775,6 +6816,7 @@ pub fn replay_minimized_reproducer_with_record(
             actual_root_ns,
             repro.warm_until_signal.as_deref(),
             repro.quiesce_ms,
+            repro.edge_pause_ppm,
             effective_timeout,
             &outcome,
         )?
@@ -6923,6 +6965,7 @@ pub fn minimize_reproducer_artifact(
             actual_root_ns,
             repro.warm_until_signal.as_deref(),
             repro.quiesce_ms,
+            repro.edge_pause_ppm,
             effective_timeout,
             &min_outcome,
         )?
@@ -8163,6 +8206,9 @@ pub struct ExploreSpecOptions {
     /// (`must_hit: true`) property was never reached or any `Sometimes` /
     /// `Reachable` property was never true across all explored branches.
     pub strict_properties: bool,
+    /// Deterministic `libvoidstar.so` edge-pause probability in parts per
+    /// million (`0..=1_000_000`; `0` disables).
+    pub edge_pause_ppm: u32,
     pub record_failure: bool,
     /// Minimize the first failing lineage on the warm worker pool and compute
     /// its passing-sibling divergence diff.
@@ -8298,6 +8344,10 @@ pub struct ExploreReport {
     /// and Python SDK callers share one authoritative outcome.
     #[serde(default)]
     pub verdict: String,
+    /// Cumulative deterministic `libvoidstar.so` edge pauses injected across
+    /// all explored branches.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub edge_pauses: u64,
     /// Distinct concurrent cross-node probe pairs observed across the search.
     #[serde(default)]
     pub cross_node_pairs: usize,
@@ -8409,6 +8459,7 @@ fn record_failing_lineage(
     root_until_ns: u64,
     warm_until_signal: Option<&str>,
     quiesce_ms: u64,
+    edge_pause_ppm: u32,
     wall_timeout: Option<Duration>,
     fail: &BranchOutcome,
 ) -> Result<Option<String>> {
@@ -8423,7 +8474,10 @@ fn record_failing_lineage(
     } else {
         apply_quiesce_faults(&mut base_prep.cluster_config, root_until_ns, quiesce_ms)?
     };
-    if quiesce_at_ns.is_some() {
+    if edge_pause_ppm > 0 {
+        base_prep.cluster_config.network.edge_pause_ppm = edge_pause_ppm;
+    }
+    if quiesce_at_ns.is_some() || edge_pause_ppm > 0 {
         base_prep.manifest.network_json = serde_json::to_value(&base_prep.cluster_config.network)?;
     }
     let mut session = crate::cluster_session::ClusterSession::start_prepared(
@@ -8506,6 +8560,12 @@ pub fn explore_cluster_spec(
     {
         bail!("warm_until_signal must not be empty");
     }
+    if opts.edge_pause_ppm > 1_000_000 {
+        bail!(
+            "edge_pause_ppm ({}) must be in 0..=1_000_000",
+            opts.edge_pause_ppm
+        );
+    }
     let run_opts = ClusterRunOptions {
         seed: opts.seed,
         schedule: 0,
@@ -8526,6 +8586,7 @@ pub fn explore_cluster_spec(
         PreparedClusterTemplate::prepare(home, guest, spec, spec_dir, spec_source, &run_opts)?;
     let mut base_cfg =
         template.materialize_config(opts.seed, 0, 0..u64::MAX, false, false, false);
+    base_cfg.network.edge_pause_ppm = opts.edge_pause_ppm;
     let (boot_until_ns, quiesce_at_ns) = if opts.warm_until_signal.is_some() {
         let q = apply_quiesce_faults(&mut base_cfg, 0, opts.quiesce_ms)?;
         (q.unwrap_or(0), q)
@@ -8690,6 +8751,7 @@ pub fn explore_cluster_spec(
                     warm_ms: effective_warm_ms,
                     warm_until_signal: opts.warm_until_signal.clone(),
                     quiesce_ms: opts.quiesce_ms,
+                    edge_pause_ppm: opts.edge_pause_ppm,
                     root_ns: pool.root_ns(),
                     seed: opts.seed,
                     epoch: template.base_manifest().epoch,
@@ -8750,6 +8812,7 @@ pub fn explore_cluster_spec(
                 warm_ms: effective_warm_ms,
                 warm_until_signal: opts.warm_until_signal.clone(),
                 quiesce_ms: opts.quiesce_ms,
+                edge_pause_ppm: opts.edge_pause_ppm,
                 root_ns: actual_root_ns,
                 seed: opts.seed,
                 epoch: template.base_manifest().epoch,
@@ -8827,6 +8890,7 @@ pub fn explore_cluster_spec(
                 actual_root_ns,
                 opts.warm_until_signal.as_deref(),
                 opts.quiesce_ms,
+                opts.edge_pause_ppm,
                 opts.wall_timeout,
                 target,
             )?;
@@ -8877,6 +8941,7 @@ pub fn explore_cluster_spec(
         strict_properties: opts.strict_properties,
         properties_failed,
         verdict,
+        edge_pauses: found.edge_pauses,
         cross_node_pairs: found.cross_node_pairs,
         switch_features: found.switch_features,
         syscall_features: found.syscall_features,
@@ -8975,6 +9040,7 @@ mod tests {
                 boot_ms: 120,
                 root_guidance: Vec::new(),
                 root_properties: Vec::new(),
+                root_edge_pauses: 0,
             },
         )
         .expect("writing a frame");
@@ -10345,6 +10411,7 @@ mod tests {
             root_ns: 0,
             root_guidance: Vec::new(),
             root_properties: Vec::new(),
+            root_edge_pauses: 0,
         };
         assert!(read_frame::<_, ExploreResp>(&mut handle_eof.stdout).unwrap().is_none());
         drop(handle_eof);
@@ -10375,6 +10442,7 @@ mod tests {
             root_ns: 0,
             root_guidance: Vec::new(),
             root_properties: Vec::new(),
+            root_edge_pauses: 0,
         };
         let t0 = Instant::now();
         drop(handle_hung);
@@ -11718,6 +11786,7 @@ mod tests {
             warm_ms: 50,
             warm_until_signal: None,
             quiesce_ms: 0,
+            edge_pause_ppm: 0,
             root_ns: 50_000_000,
             seed: 7,
             epoch: 1_700_000_000,
@@ -12227,6 +12296,7 @@ mod tests {
             node_slice_ns: vec![0],
             guidance: Vec::new(),
             properties: BTreeMap::new(),
+            edge_pauses: 0,
         };
         let reset_entry = |meta: &WarmRootMeta, kf: Option<&[u8]>| {
             std::fs::write(
