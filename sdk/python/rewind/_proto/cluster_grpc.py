@@ -207,6 +207,14 @@ class ClusterServiceBase(abc.ABC):
         pass
 
     @abc.abstractmethod
+    async def PullImages(self, stream: 'grpclib.server.Stream[cluster_pb2.PullImagesRequest, cluster_pb2.JsonResponse]') -> None:
+        pass
+
+    @abc.abstractmethod
+    async def FromCompose(self, stream: 'grpclib.server.Stream[cluster_pb2.FromComposeRequest, cluster_pb2.JsonResponse]') -> None:
+        pass
+
+    @abc.abstractmethod
     async def ReplayReproducer(self, stream: 'grpclib.server.Stream[cluster_pb2.ReplayReproducerRequest, cluster_pb2.JsonResponse]') -> None:
         pass
 
@@ -550,6 +558,18 @@ class ClusterServiceBase(abc.ABC):
                 self.Explore,
                 grpclib.const.Cardinality.UNARY_UNARY,
                 cluster_pb2.ExploreRequest,
+                cluster_pb2.JsonResponse,
+            ),
+            '/rewind.cluster.v1.ClusterService/PullImages': grpclib.const.Handler(
+                self.PullImages,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                cluster_pb2.PullImagesRequest,
+                cluster_pb2.JsonResponse,
+            ),
+            '/rewind.cluster.v1.ClusterService/FromCompose': grpclib.const.Handler(
+                self.FromCompose,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                cluster_pb2.FromComposeRequest,
                 cluster_pb2.JsonResponse,
             ),
             '/rewind.cluster.v1.ClusterService/ReplayReproducer': grpclib.const.Handler(
@@ -928,6 +948,18 @@ class ClusterServiceStub:
             channel,
             '/rewind.cluster.v1.ClusterService/Explore',
             cluster_pb2.ExploreRequest,
+            cluster_pb2.JsonResponse,
+        )
+        self.PullImages = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/rewind.cluster.v1.ClusterService/PullImages',
+            cluster_pb2.PullImagesRequest,
+            cluster_pb2.JsonResponse,
+        )
+        self.FromCompose = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/rewind.cluster.v1.ClusterService/FromCompose',
+            cluster_pb2.FromComposeRequest,
             cluster_pb2.JsonResponse,
         )
         self.ReplayReproducer = grpclib.client.UnaryUnaryMethod(

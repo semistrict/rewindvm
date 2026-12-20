@@ -182,11 +182,25 @@ pub struct NodeSpecFile {
     /// Nix installables (e.g. `nixpkgs#redis`, `.#my-server`) or `/nix/store/...`
     /// paths whose closure is packed into a cached EROFS image and mounted at
     /// `/nix/store`, with each package's `bin/` prepended to `PATH`.
-    /// Mutually exclusive with `root`.
+    /// Mutually exclusive with `root` and `image`.
     #[serde(default)]
     pub packages: Vec<String>,
+    /// OCI/Docker container image reference (e.g. `"valkey/valkey:9.2"`,
+    /// `"ghcr.io/org/app:tag"`, `"oci-archive:./img.tar"`, `"oci-dir:./oci"`,
+    /// or `"docker-daemon:my-app:dev"`). Pulled/unpacked deterministically into
+    /// a cached EROFS root with OCI `Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`User`
+    /// defaults applied automatically. Mutually exclusive with `root` and
+    /// `packages`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Optional entrypoint override for `image`-backed nodes (mirrors Docker
+    /// and Compose: `None` keeps the image's `Entrypoint`, `Some([])` clears
+    /// it, `Some([...])` replaces it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint: Option<Vec<String>>,
     #[serde(default)]
     pub cwd: Option<String>,
+    #[serde(default)]
     pub command: Vec<String>,
     #[serde(default)]
     pub env: Vec<String>,

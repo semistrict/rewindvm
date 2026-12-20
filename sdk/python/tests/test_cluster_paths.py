@@ -32,6 +32,8 @@ def _import_cluster():
                     setattr(self, k, v)
 
         pb2.ExploreRequest = _Msg
+        pb2.PullImagesRequest = _Msg
+        pb2.FromComposeRequest = _Msg
         pb2.ReplayReproducerRequest = _Msg
         pb2.MinimizeReproducerRequest = _Msg
         pb2.OpenInspectionRequest = _Msg
@@ -185,6 +187,79 @@ class ExploreSitesFromPathTest(unittest.TestCase):
 
         disabled_params = self._run_explore_capture(True, None, warm_cache=False)
         self.assertFalse(disabled_params["warm_cache"])
+
+    def test_oci_image_and_compose_host_path_resolution(self) -> None:
+        cwd = os.getcwd()
+        captured = {}
+
+        class _FakeStub:
+            async def PullImages(self, req):
+                captured["pull"] = (getattr(req, "spec_path", None), list(req.images))
+                return SimpleNamespace(json=json.dumps({"images": []}))
+
+            async def FromCompose(self, req):
+                captured["from_compose"] = (req.path, getattr(req, "out_path", None))
+                return SimpleNamespace(json=json.dumps({"spec": {}, "out_path": None}))
+
+        class _FakeGrpc:
+            def __init__(self, local: bool) -> None:
+                self.is_local_target = local
+
+            async def invoke(self, fn):
+                return await fn(_FakeStub())
+
+        for is_local in (True, False):
+            c = self.cluster_mod.Cluster.__new__(self.cluster_mod.Cluster)
+            c._grpc = _FakeGrpc(is_local)
+            c._nodes = []
+            c._started = False
+            c.add_node("svc", image="oci-archive:./img.tar")
+            c.add_node("hub", image="valkey/valkey:9.2")
+            expected_archive = (
+                f"oci-archive:{os.path.join(cwd, './img.tar')}"
+                if is_local
+                else "oci-archive:./img.tar"
+            )
+            self.assertEqual(c._nodes[0]["image"], expected_archive)
+            self.assertEqual(c._nodes[0]["command"], [])
+            self.assertEqual(c._nodes[1]["image"], "valkey/valkey:9.2")
+
+            with self.assertRaises(ValueError):
+                c.add_node("bad_mix", image="alpine:3.21", root="./r")
+            with self.assertRaises(ValueError):
+                c.add_node("bad_empty")
+
+            asyncio.run(
+                c.pull(
+                    spec_path="docker-compose.yml",
+                    images=["oci-dir:./layout", "alpine:3.21"],
+                )
+            )
+            asyncio.run(c.from_compose("docker-compose.yml", output="out/cluster.json"))
+            if is_local:
+                self.assertEqual(
+                    captured["pull"],
+                    (
+                        os.path.join(cwd, "docker-compose.yml"),
+                        [f"oci-dir:{os.path.join(cwd, './layout')}", "alpine:3.21"],
+                    ),
+                )
+                self.assertEqual(
+                    captured["from_compose"],
+                    (
+                        os.path.join(cwd, "docker-compose.yml"),
+                        os.path.join(cwd, "out/cluster.json"),
+                    ),
+                )
+            else:
+                self.assertEqual(
+                    captured["pull"],
+                    ("docker-compose.yml", ["oci-dir:./layout", "alpine:3.21"]),
+                )
+                self.assertEqual(
+                    captured["from_compose"],
+                    ("docker-compose.yml", "out/cluster.json"),
+                )
 
 
 if __name__ == "__main__":

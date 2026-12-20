@@ -15,9 +15,12 @@ rewind-store = { path = "../rewind-store" }
 rewind-vmm = { path = "../rewind-vmm" }
 # Keyframes on disk.
 bincode = "1"
-# .rwd exports: a zstd-compressed tar.
+# .rwd exports and OCI container layers: tar, zstd, and pure-Rust gzip.
 tar = "0.4"
 zstd = "0.13"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# docker-compose.yml / compose.yaml parsing.
+serde_yaml_ng = "0.10"
 # .rwd exports from https URLs. rustls with compiled-in root certificates,
 # so the static release binary needs nothing from the host.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
