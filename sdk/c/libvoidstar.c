@@ -880,6 +880,23 @@ VS_NO_COV static void vs_buf_append(char *out, size_t *pos, size_t cap, const ch
 	}
 }
 
+VS_NO_COV static void vs_buf_append_u64(char *out, size_t *pos, size_t cap, uint64_t val)
+{
+	char tmp[24];
+	size_t n = 0;
+
+	if (val == 0u) {
+		tmp[n++] = '0';
+	} else {
+		while (val > 0u && n < sizeof tmp) {
+			tmp[n++] = (char)('0' + (val % 10u));
+			val /= 10u;
+		}
+	}
+	while (n > 0u && *pos + 1u < cap)
+		out[(*pos)++] = tmp[--n];
+}
+
 VS_NO_COV static void vs_json_skip_ws(const char *s, size_t len, size_t *pos)
 {
 	while (*pos < len) {
@@ -1103,10 +1120,12 @@ VS_NO_COV static int vs_json_read_guidance_data(const char *s, size_t len, size_
 		return 1;
 	}
 
-	/* Oversized guidance_data: salvage numeric left/right if present. */
+	/* Oversized guidance_data: salvage numeric left/right or boolean counts. */
 	size_t p = start + 1u;
 	char left_num[64];
 	char right_num[64];
+	uint64_t bool_true = 0;
+	uint64_t bool_false = 0;
 
 	left_num[0] = '\0';
 	right_num[0] = '\0';
@@ -1126,6 +1145,18 @@ VS_NO_COV static int vs_json_read_guidance_data(const char *s, size_t len, size_
 		if (p >= end || s[p] != ':')
 			break;
 		p++;
+		vs_json_skip_ws(s, end, &p);
+		if (p < end && (s[p] == 't' || s[p] == 'f')) {
+			int bval = 0;
+
+			if (vs_json_read_bool(s, end, &p, &bval)) {
+				if (bval)
+					bool_true++;
+				else
+					bool_false++;
+				continue;
+			}
+		}
 		if (vs_streq(k, "left"))
 			(void)vs_json_read_number(s, end, &p, left_num, sizeof left_num);
 		else if (vs_streq(k, "right"))
@@ -1133,16 +1164,47 @@ VS_NO_COV static int vs_json_read_guidance_data(const char *s, size_t len, size_
 		else
 			vs_json_skip_value(s, end, &p);
 	}
-	if (left_num[0] == '\0' || right_num[0] == '\0')
-		return 0;
 	size_t n = 0;
 
-	vs_buf_append(dst, &n, cap, "{\"left\":");
-	vs_buf_append(dst, &n, cap, left_num);
-	vs_buf_append(dst, &n, cap, ",\"right\":");
-	vs_buf_append(dst, &n, cap, right_num);
-	vs_buf_append(dst, &n, cap, "}");
-	if (n >= cap)
+	if (left_num[0] != '\0' && right_num[0] != '\0') {
+		vs_buf_append(dst, &n, cap, "{\"left\":");
+		vs_buf_append(dst, &n, cap, left_num);
+		vs_buf_append(dst, &n, cap, ",\"right\":");
+		vs_buf_append(dst, &n, cap, right_num);
+		vs_buf_append(dst, &n, cap, "}");
+	} else if (bool_true > 0 || bool_false > 0) {
+		if (bool_true + bool_false <= 128u) {
+			vs_buf_append(dst, &n, cap, "{");
+			int first = 1;
+
+			for (uint64_t i = 0; i < bool_true; i++) {
+				if (!first)
+					vs_buf_append(dst, &n, cap, ",");
+				first = 0;
+				vs_buf_append(dst, &n, cap, "\"t");
+				vs_buf_append_u64(dst, &n, cap, i);
+				vs_buf_append(dst, &n, cap, "\":true");
+			}
+			for (uint64_t i = 0; i < bool_false; i++) {
+				if (!first)
+					vs_buf_append(dst, &n, cap, ",");
+				first = 0;
+				vs_buf_append(dst, &n, cap, "\"f");
+				vs_buf_append_u64(dst, &n, cap, i);
+				vs_buf_append(dst, &n, cap, "\":false");
+			}
+			vs_buf_append(dst, &n, cap, "}");
+		} else {
+			vs_buf_append(dst, &n, cap, "{\"_true_count\":");
+			vs_buf_append_u64(dst, &n, cap, bool_true);
+			vs_buf_append(dst, &n, cap, ",\"_false_count\":");
+			vs_buf_append_u64(dst, &n, cap, bool_false);
+			vs_buf_append(dst, &n, cap, "}");
+		}
+	} else {
+		return 0;
+	}
+	if (n + 1u >= cap || dst[n - 1u] != '}')
 		return 0;
 	dst[n] = '\0';
 	return 1;

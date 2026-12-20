@@ -166,6 +166,59 @@ fn push_card(out: &mut String, label: &str, value: &str) {
     );
 }
 
+fn render_template(template: &str, replacements: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("}}") {
+            let key = &after_open[..close];
+            if let Some((_, val)) = replacements.iter().find(|(k, _)| *k == key) {
+                out.push_str(val);
+            } else {
+                out.push_str(&rest[open..open + 2 + close + 2]);
+            }
+            rest = &after_open[close + 2..];
+        } else {
+            out.push_str(&rest[open..]);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Validates before a long campaign begins that `path` is not an existing
+/// directory and its parent directory can be created and written to.
+pub fn preflight_scorecard_path(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        anyhow::bail!("report_html path must not be empty");
+    }
+    if path.is_dir() {
+        anyhow::bail!("report_html path {} is a directory", path.display());
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating parent directory for {}", path.display()))?;
+    }
+    let seq = SCORECARD_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let probe = path.with_file_name(format!(
+        ".{}.preflight-{}-{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("scorecard.html"),
+        std::process::id(),
+        seq
+    ));
+    std::fs::write(&probe, b"")
+        .with_context(|| format!("verifying scorecard destination {}", path.display()))?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
 /// Renders a self-contained offline HTML campaign scorecard for `report`.
 pub fn render_campaign_scorecard_html(report: &ExploreReport) -> String {
     let (verdict_class, verdict_label) = match report.verdict.as_str() {
@@ -240,16 +293,22 @@ pub fn render_campaign_scorecard_html(report: &ExploreReport) -> String {
     let properties_section = render_properties_section(&report.properties);
     let guidance_section = render_guidance_section(report);
     let failures_section = render_failures_section(report);
+    let escaped_title = escape_html(&report.name);
+    let escaped_subtitle = escape_html(&subtitle);
 
-    SCORECARD_HTML_TEMPLATE
-        .replace("{{TITLE}}", &escape_html(&report.name))
-        .replace("{{SUBTITLE}}", &escape_html(&subtitle))
-        .replace("{{VERDICT_CLASS}}", verdict_class)
-        .replace("{{VERDICT_LABEL}}", verdict_label)
-        .replace("{{SUMMARY_CARDS}}", &cards)
-        .replace("{{PROPERTIES_SECTION}}", &properties_section)
-        .replace("{{GUIDANCE_SECTION}}", &guidance_section)
-        .replace("{{FAILURES_SECTION}}", &failures_section)
+    render_template(
+        SCORECARD_HTML_TEMPLATE,
+        &[
+            ("TITLE", &escaped_title),
+            ("SUBTITLE", &escaped_subtitle),
+            ("VERDICT_CLASS", verdict_class),
+            ("VERDICT_LABEL", verdict_label),
+            ("SUMMARY_CARDS", &cards),
+            ("PROPERTIES_SECTION", &properties_section),
+            ("GUIDANCE_SECTION", &guidance_section),
+            ("FAILURES_SECTION", &failures_section),
+        ],
+    )
 }
 
 fn render_properties_section(properties: &BTreeMap<String, PropertySummary>) -> String {
@@ -554,6 +613,7 @@ mod tests {
             reproducer_path: Some("/tmp/repro.json".to_string()),
             recorded_run_id: Some("deadbeef".to_string()),
             report_html_path: None,
+            report_html_error: None,
             growth: Vec::new(),
             corpus: Vec::new(),
             outcomes: Vec::new(),
@@ -570,6 +630,8 @@ mod tests {
             std::process::id()
         ));
         let out_path = tmp_dir.join("scorecard.html");
+        preflight_scorecard_path(&out_path).expect("preflight scorecard path");
+        assert!(preflight_scorecard_path(&tmp_dir).is_err(), "directory must be rejected");
         write_campaign_scorecard_html_atomic(&out_path, &report).expect("write scorecard");
         let html = std::fs::read_to_string(&out_path).expect("read scorecard");
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -581,5 +643,25 @@ mod tests {
         assert!(html.contains("rewind cluster replay-repro /tmp/repro.json --record"));
         assert!(html.contains("lag_max"));
         assert!(html.contains("42.5"));
+
+        // Single-pass substitution must not re-expand template placeholders
+        // embedded inside guest/spec names.
+        let mut tricky = report;
+        tricky.name = "cluster {{FAILURES_SECTION}}".to_string();
+        tricky.properties.insert(
+            "prop_{{GUIDANCE_SECTION}}".to_string(),
+            prop(PropertyKind::Always, true, 1, 1, 0),
+        );
+        let tricky_html = render_campaign_scorecard_html(&tricky);
+        assert!(tricky_html.contains("cluster {{FAILURES_SECTION}}"));
+        assert!(tricky_html.contains("prop_{{GUIDANCE_SECTION}}"));
+        assert_eq!(
+            tricky_html.matches("<h2>Failures &amp; Reproducers</h2>").count(),
+            1
+        );
+        assert_eq!(
+            tricky_html.matches("<h2>Guidance Frontier</h2>").count(),
+            1
+        );
     }
 }

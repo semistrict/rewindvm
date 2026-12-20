@@ -10112,6 +10112,12 @@ impl Cluster {
             FaultAction::Buggify => self.push_buggify()?,
             FaultAction::EdgePause => {
                 self.push_edge_pause_always()?;
+                // Revoke cached v2 coverage leases when enabling/updating a
+                // non-zero pause rate so hot loops immediately drop their
+                // large grants and start sampling pauses. Transitions back to
+                // ppm == 0 do not need revocation: shorter leases naturally
+                // hit the slow path once, see ppm == 0 (no pause), and refresh
+                // to full bucket grants.
                 if self.switch.config().edge_pause_ppm > 0 {
                     self.bump_active_lease_generations()?;
                 }

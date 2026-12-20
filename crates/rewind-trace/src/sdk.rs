@@ -303,14 +303,20 @@ pub fn parse_antithesis_guidance(text: &str) -> Option<AntithesisGuidance> {
             })
         }
         "boolean" => {
-            let mut true_count = 0u64;
-            let mut false_count = 0u64;
+            let mut true_count = data
+                .get("_true_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let mut false_count = data
+                .get("_false_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             for v in data.values() {
                 if let Some(b) = v.as_bool() {
                     if b {
-                        true_count += 1;
+                        true_count = true_count.saturating_add(1);
                     } else {
-                        false_count += 1;
+                        false_count = false_count.saturating_add(1);
                     }
                 }
             }
@@ -997,6 +1003,18 @@ mod tests {
         )
         .expect("bs");
         assert_eq!(bs.score, 2);
+
+        // Compacted oversized boolean guidance counts (`_true_count` / `_false_count`).
+        let bc_max = parse_antithesis_guidance(
+            r#"{"antithesis_guidance":{"guidance_type":"boolean","id":"huge all","message":"huge all","maximize":true,"hit":true,"guidance_data":{"_true_count":140,"_false_count":20}}}"#,
+        )
+        .expect("bc_max");
+        assert_eq!(bc_max.score, 140);
+        let bc_min = parse_antithesis_guidance(
+            r#"{"antithesis_guidance":{"guidance_type":"boolean","id":"huge some","message":"huge some","maximize":false,"hit":true,"guidance_data":{"_true_count":140,"_false_count":20}}}"#,
+        )
+        .expect("bc_min");
+        assert_eq!(bc_min.score, 20);
 
         // Catalog (`hit: false`) and unsupported `json` guidance return None.
         assert_eq!(

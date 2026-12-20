@@ -3667,4 +3667,70 @@ mod tests {
         // Draining clears the buffer.
         assert!(sw.take_recorded_nemesis_faults().is_empty());
     }
+
+    #[test]
+    fn set_edge_pause_emits_action_clamps_and_survives_checkpoint_restore() {
+        let cfg = NetSwitchConfig {
+            faults: vec![
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::SetEdgePause {
+                        ppm: 2_500_000,
+                        adaptive: true,
+                    },
+                },
+                ScheduledFault {
+                    at_ns: 20_000_000,
+                    at_step: None,
+                    kind: FaultKind::SetEdgePause {
+                        ppm: 1_000_000,
+                        adaptive: true,
+                    },
+                },
+                ScheduledFault {
+                    at_ns: 30_000_000,
+                    at_step: None,
+                    kind: FaultKind::SetEdgePause {
+                        ppm: 0,
+                        adaptive: false,
+                    },
+                },
+            ],
+            ..NetSwitchConfig::default()
+        };
+        let mut sw = NetSwitch::new(cfg);
+        let mut ev = Vec::new();
+        let mut actions = Vec::new();
+        let mut noop = NoopFaultHooks;
+
+        // First transition clamps ppm to 1_000_000 and emits FaultAction::EdgePause.
+        sw.fire_due_timed_faults_with(10_000_000, &mut ev, &mut actions, &mut noop)
+            .expect("first SetEdgePause");
+        assert_eq!(actions, vec![(10_000_000, FaultAction::EdgePause)]);
+        assert_eq!(sw.config().edge_pause_ppm, 1_000_000);
+        assert!(sw.config().edge_pause_adaptive);
+
+        // Snapshot switch config + state after enabling adaptive EPS-lite.
+        let snap_cfg = sw.config().clone();
+        let snap = sw.snapshot();
+
+        // Identical (ppm, adaptive) is a no-op with no redundant action.
+        actions.clear();
+        sw.fire_due_timed_faults_with(20_000_000, &mut ev, &mut actions, &mut noop)
+            .expect("duplicate SetEdgePause");
+        assert!(actions.is_empty(), "identical config should not emit action");
+
+        // Disabling emits FaultAction::EdgePause and resets config.
+        sw.fire_due_timed_faults_with(30_000_000, &mut ev, &mut actions, &mut noop)
+            .expect("disable SetEdgePause");
+        assert_eq!(actions, vec![(30_000_000, FaultAction::EdgePause)]);
+        assert_eq!(sw.config().edge_pause_ppm, 0);
+        assert!(!sw.config().edge_pause_adaptive);
+
+        // Restoring the snapshot restores the earlier edge-pause config.
+        let restored = NetSwitch::restore(snap_cfg, snap);
+        assert_eq!(restored.config().edge_pause_ppm, 1_000_000);
+        assert!(restored.config().edge_pause_adaptive);
+    }
 }

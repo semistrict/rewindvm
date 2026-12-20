@@ -6188,7 +6188,7 @@ impl ExplorePool {
             });
         if summary.error.is_none()
             && summary.trials < max_trials
-            && !deadline.is_some_and(|dl| Instant::now() >= dl)
+            && !deadline_expired(deadline)
             && let Some(first_nem_ns) = summary
                 .outcome
                 .lineage
@@ -6222,11 +6222,9 @@ impl ExplorePool {
                     );
                 }
                 Ok(Err(run_err)) => {
-                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                        summary.incomplete = true;
-                    } else {
+                    summary.incomplete = true;
+                    if !deadline_expired(deadline) {
                         summary.error_trials += 1;
-                        summary.incomplete = true;
                         summary.error = Some(run_err);
                     }
                 }
@@ -6236,9 +6234,7 @@ impl ExplorePool {
                     summary.error = Some(err.to_string());
                 }
             }
-        } else if deadline.is_some_and(|dl| Instant::now() >= dl)
-            && summary.outcome.lineage.iter().any(|s| s.nemesis)
-        {
+        } else if deadline_expired(deadline) && summary.outcome.lineage.iter().any(|s| s.nemesis) {
             summary.incomplete = true;
         }
         summary
@@ -6295,6 +6291,10 @@ impl ExplorePool {
 
 /// Default cap on candidate replays during automatic failure minimization.
 const MAX_MINIMIZE_TRIALS: usize = 64;
+
+fn deadline_expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|dl| Instant::now() >= dl)
+}
 
 fn effective_minimize_timeout(
     wall_timeout: Option<Duration>,
@@ -7194,7 +7194,7 @@ fn try_materialize_and_minimize_nemesis(
     else {
         return summary;
     };
-    if summary.trials >= max_trials || deadline.is_some_and(|dl| Instant::now() >= dl) {
+    if summary.trials >= max_trials || deadline_expired(deadline) {
         summary.incomplete = true;
         return summary;
     }
@@ -7210,8 +7210,10 @@ fn try_materialize_and_minimize_nemesis(
     };
     summary.trials += 1;
     if mat_out.error.is_some() {
-        summary.error_trials += 1;
         summary.incomplete = true;
+        if !deadline_expired(deadline) {
+            summary.error_trials += 1;
+        }
         return summary;
     }
     if !outcome_matches_failure(&mat_out, fail) {
@@ -7360,7 +7362,7 @@ fn minimize_lineage_with(
             error: None,
         };
     }
-    if max_trials == 0 || deadline.is_some_and(|dl| Instant::now() >= dl) {
+    if max_trials == 0 || deadline_expired(deadline) {
         return MinimizeSummary {
             outcome: best_outcome,
             materialized_mutations: None,
@@ -7385,7 +7387,7 @@ fn minimize_lineage_with(
         if transport_error.is_some() || cands.is_empty() {
             return Vec::new();
         }
-        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        if deadline_expired(deadline) {
             *budget_exhausted = true;
             return Vec::new();
         }
@@ -7400,6 +7402,7 @@ fn minimize_lineage_with(
             to_run.truncate(budget);
         }
         let batch = eval_batch(&to_run);
+        let expired_after_batch = deadline_expired(deadline);
         let mut completed = 0usize;
         let mut winners = Vec::new();
         for (orig_idx, (cand, maybe_out)) in to_run.into_iter().zip(batch.outcomes).enumerate() {
@@ -7408,7 +7411,11 @@ fn minimize_lineage_with(
             };
             completed += 1;
             if out.error.is_some() {
-                *error_trials += 1;
+                if expired_after_batch {
+                    *budget_exhausted = true;
+                } else {
+                    *error_trials += 1;
+                }
                 continue;
             }
             if !outcome_matches_failure(&out, fail) {
@@ -7423,7 +7430,7 @@ fn minimize_lineage_with(
             *error_trials += 1;
             *transport_error = Some(err);
         }
-        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        if expired_after_batch {
             *budget_exhausted = true;
         }
         winners
@@ -8546,6 +8553,10 @@ pub struct ExploreReport {
     /// `--report-html` / `report_html`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_html_path: Option<String>,
+    /// Non-fatal error writing the optional HTML scorecard after exploration
+    /// completed (preserved here so the full `ExploreReport` is never lost).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_html_error: Option<String>,
     pub growth: Vec<GrowthPoint>,
     pub corpus: Vec<CorpusEntry>,
     pub outcomes: Vec<BranchOutcome>,
@@ -8723,6 +8734,9 @@ pub fn explore_cluster_spec(
             opts.edge_pause_ppm
         );
     }
+    if let Some(ref html_path) = opts.report_html {
+        crate::scorecard::preflight_scorecard_path(html_path)?;
+    }
     let run_opts = ClusterRunOptions {
         seed: opts.seed,
         schedule: 0,
@@ -8866,8 +8880,11 @@ pub fn explore_cluster_spec(
     let first_failure = found.outcomes.iter().find(|o| o.failed()).cloned();
     let first_error = found.outcomes.iter().find(|o| o.error.is_some()).cloned();
 
-    let do_minimize =
-        (opts.minimize || opts.minimize_out.is_some()) && found.aborted_reason.is_none();
+    let do_minimize = (opts.minimize
+        || opts.minimize_out.is_some()
+        || opts.minimize_max_trials.is_some()
+        || opts.minimize_budget.is_some())
+        && found.aborted_reason.is_none();
     let minimized_failure = if do_minimize {
         if let Some(fail) = first_failure.as_ref() {
             let min_started = Instant::now();
@@ -8884,9 +8901,7 @@ pub fn explore_cluster_spec(
             );
             let min_outcome = min_summary.outcome;
             let node_names: Vec<String> = base_cfg.nodes.iter().map(|n| n.name.clone()).collect();
-            let divergence = if min_summary.error.is_none()
-                && !min_deadline.is_some_and(|dl| Instant::now() >= dl)
-            {
+            let divergence = if min_summary.error.is_none() && !deadline_expired(min_deadline) {
                 let diff_timeout = effective_minimize_timeout(opts.wall_timeout, min_deadline);
                 match pool.diff_failure_divergence(
                     &min_outcome,
@@ -8897,17 +8912,15 @@ pub fn explore_cluster_spec(
                 ) {
                     Ok(diff) => diff,
                     Err(err) => {
-                        if min_deadline.is_some_and(|dl| Instant::now() >= dl) {
-                            min_summary.incomplete = true;
-                        } else {
-                            min_summary.incomplete = true;
+                        min_summary.incomplete = true;
+                        if !deadline_expired(min_deadline) {
                             min_summary.error = Some(err.to_string());
                         }
                         None
                     }
                 }
             } else {
-                if min_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                if deadline_expired(min_deadline) {
                     min_summary.incomplete = true;
                 }
                 None
@@ -9136,13 +9149,20 @@ pub fn explore_cluster_spec(
         reproducer_path: exported_reproducer_path,
         recorded_run_id,
         report_html_path: None,
+        report_html_error: None,
         growth: found.growth,
         corpus: found.corpus,
         outcomes: found.outcomes,
     };
     if let Some(ref html_path) = opts.report_html {
-        crate::scorecard::write_campaign_scorecard_html_atomic(html_path, &report)?;
-        report.report_html_path = Some(html_path.display().to_string());
+        match crate::scorecard::write_campaign_scorecard_html_atomic(html_path, &report) {
+            Ok(()) => {
+                report.report_html_path = Some(html_path.display().to_string());
+            }
+            Err(err) => {
+                report.report_html_error = Some(err.to_string());
+            }
+        }
     }
     Ok(report)
 }
@@ -13560,5 +13580,102 @@ mod tests {
             saw_set_edge_pause_fault,
             "expected guided fork to emit BranchFault::SetEdgePause"
         );
+    }
+
+    #[test]
+    fn legacy_reproducer_and_minimized_failure_json_decode_without_new_fields() {
+        let mut repro = MinimizedReproducer {
+            format_version: MINIMIZED_REPRODUCER_VERSION,
+            name: "legacy".into(),
+            spec: ClusterSpecFile {
+                name: "legacy".into(),
+                slice_us: None,
+                max_virtual_ms: None,
+                mem_mib: None,
+                cores: None,
+                stop_when: None,
+                packages: Vec::new(),
+                network: Default::default(),
+                faults: Vec::new(),
+                nemesis: None,
+                nodes: Vec::new(),
+            },
+            spec_dir: "/tmp".into(),
+            spec_source: "legacy.json".into(),
+            warm_ms: 10,
+            warm_until_signal: None,
+            quiesce_ms: 0,
+            edge_pause_ppm: 50_000,
+            edge_pause_adaptive: false,
+            root_ns: 10_000_000,
+            seed: 1,
+            epoch: 1_700_000_000,
+            cpu: CpuModel::V3,
+            clock: ClockSource::Exits,
+            mem_mib_override: None,
+            cores_override: None,
+            max_virtual_ms_override: None,
+            wall_timeout_ms: None,
+            base_cluster_id: "0123456789abcdef".into(),
+            node_inputs: Vec::new(),
+            branch_template: BranchConfig::default(),
+            lineage: Vec::new(),
+            stop: ClusterStop::Completed,
+            failure_reasons: vec!["node n0: failed".into()],
+            divergence: None,
+        };
+        let mut val = serde_json::to_value(&repro).expect("serialize");
+        val.as_object_mut().unwrap().remove("edge_pause_adaptive");
+        let decoded: MinimizedReproducer =
+            serde_json::from_value(val).expect("legacy reproducer JSON must decode");
+        assert!(!decoded.edge_pause_adaptive);
+        assert_eq!(decoded.edge_pause_ppm, 50_000);
+
+        repro.edge_pause_adaptive = true;
+        let roundtrip: MinimizedReproducer =
+            serde_json::from_str(&serde_json::to_string(&repro).unwrap()).unwrap();
+        assert!(roundtrip.edge_pause_adaptive);
+
+        let min_json = serde_json::json!({
+            "original_steps": 2,
+            "minimized_steps": 1,
+            "original_mutations": 3,
+            "minimized_mutations": 1,
+            "trials": 4,
+            "elapsed_ms": 10,
+            "outcome": {
+                "seed": 1,
+                "schedule": 1,
+                "passed": false,
+                "stop": "completed",
+                "cluster_ns": 100,
+                "cluster_step": 1,
+                "wall_ms": 1,
+                "rewind_us": 1,
+                "pages_rewritten": 0,
+                "failure_reasons": ["node n0: failed"],
+                "depth": 0,
+                "lineage": [],
+                "features": 0,
+                "new_features": 0,
+                "at_ms": 1
+            }
+        });
+        let min_decoded: MinimizedFailure =
+            serde_json::from_value(min_json).expect("legacy MinimizedFailure JSON must decode");
+        assert_eq!(min_decoded.materialized_mutations, None);
+
+        // Legacy NetSwitchConfig JSON without edge_pause_adaptive still decodes.
+        let mut net_val = serde_json::to_value(NetSwitchConfig {
+            edge_pause_ppm: 50_000,
+            edge_pause_adaptive: true,
+            ..NetSwitchConfig::default()
+        })
+        .expect("serialize NetSwitchConfig");
+        net_val.as_object_mut().unwrap().remove("edge_pause_adaptive");
+        let legacy_net: NetSwitchConfig =
+            serde_json::from_value(net_val).expect("legacy NetSwitchConfig JSON must decode");
+        assert_eq!(legacy_net.edge_pause_ppm, 50_000);
+        assert!(!legacy_net.edge_pause_adaptive);
     }
 }

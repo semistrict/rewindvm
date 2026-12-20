@@ -333,11 +333,11 @@ pub(crate) struct ClusterExploreArgs {
     /// the earliest probe, network, and console divergence against its passing sibling.
     #[arg(long)]
     pub(crate) minimize: bool,
-    /// Cap candidate replays during inline `--minimize` (defaults to 64).
+    /// Cap candidate replays during inline `--minimize` (defaults to 64; implies `--minimize`).
     #[arg(long = "minimize-max-trials", value_name = "N")]
     pub(crate) minimize_max_trials: Option<usize>,
     /// Cap wall-clock duration in seconds for inline `--minimize` (keeps
-    /// `--time-budget` + `--minimize` bounded).
+    /// `--time-budget` + `--minimize` bounded; implies `--minimize`).
     #[arg(long = "minimize-budget", value_name = "SECS")]
     pub(crate) minimize_budget: Option<u64>,
     /// Write the minimized reproducer JSON artifact to this path (implies `--minimize`).
@@ -1605,6 +1605,9 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         }
         if let Some(ref path) = report.report_html_path {
             println!("  scorecard: {path}");
+        }
+        if let Some(ref err) = report.report_html_error {
+            eprintln!("  warning: failed to write HTML scorecard: {err}");
         }
     }
 
