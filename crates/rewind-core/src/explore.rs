@@ -74,6 +74,7 @@ pub enum BranchFault {
     Restart { node: usize },
     StepClock { node: usize, delta_ns: u64 },
     SetClockDrift { node: usize, drift_ppm: i32 },
+    SetEdgePause { ppm: u32, adaptive: bool },
 }
 
 impl BranchFault {
@@ -103,6 +104,10 @@ impl BranchFault {
             BranchFault::SetClockDrift { node, drift_ppm } => FaultKind::SetClockDrift {
                 node: *node,
                 drift_ppm: *drift_ppm,
+            },
+            BranchFault::SetEdgePause { ppm, adaptive } => FaultKind::SetEdgePause {
+                ppm: *ppm,
+                adaptive: *adaptive,
             },
         }
     }
@@ -136,6 +141,10 @@ impl BranchFault {
             FaultKind::SetClockDrift { node, drift_ppm } => Some(BranchFault::SetClockDrift {
                 node: *node,
                 drift_ppm: *drift_ppm,
+            }),
+            FaultKind::SetEdgePause { ppm, adaptive } => Some(BranchFault::SetEdgePause {
+                ppm: *ppm,
+                adaptive: *adaptive,
             }),
             _ => None,
         }
@@ -3233,6 +3242,46 @@ impl std::str::FromStr for ExploreMode {
     }
 }
 
+/// Controls how EPS-lite deterministic edge-triggered `sched_yield` pausing
+/// behaves inside instrumented guests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgePauseMode {
+    /// Pause uniformly at the configured `edge_pause_ppm` on every edge visit.
+    #[default]
+    Uniform,
+    /// Decay pause probability on hot edges (`count <= 4`: full ppm, `<= 16`:
+    /// `ppm / 4`, `< 255`: `ppm / 32`, `255`: `0`) and allow guided exploration
+    /// to mutate `SetEdgePause` dynamically across child forks.
+    Adaptive,
+}
+
+impl EdgePauseMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EdgePauseMode::Uniform => "uniform",
+            EdgePauseMode::Adaptive => "adaptive",
+        }
+    }
+
+    pub fn is_adaptive(self) -> bool {
+        matches!(self, EdgePauseMode::Adaptive)
+    }
+}
+
+impl std::str::FromStr for EdgePauseMode {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "uniform" => Ok(EdgePauseMode::Uniform),
+            "adaptive" => Ok(EdgePauseMode::Adaptive),
+            other => {
+                bail!("unknown edge_pause_mode {other:?} (expected `uniform` or `adaptive`)")
+            }
+        }
+    }
+}
+
 /// Settings of one search.
 #[derive(Clone, Debug)]
 pub struct SearchConfig {
@@ -3257,6 +3306,11 @@ pub struct SearchConfig {
     pub abort_on_systematic_failure: bool,
     /// Per-run wall-clock limit.
     pub wall_timeout: Option<Duration>,
+    /// Enable the guided MOpt `MutOp::EdgePause` operator to dynamically inject
+    /// `BranchFault::SetEdgePause` across child forks.
+    pub edge_pause_adaptive: bool,
+    /// Baseline `edge_pause_ppm` configured on the cluster switch.
+    pub base_edge_pause_ppm: u32,
 }
 
 /// Minimum completed branches before the systematic-failure circuit breaker
@@ -3605,6 +3659,7 @@ enum MutOp {
     ClockStep,
     ClockDrift,
     FlipBuggify,
+    EdgePause,
 }
 
 /// A run to make: its lineage and the entry it forks.
@@ -4431,6 +4486,9 @@ impl<'a> Search<'a> {
         if buggify_on {
             ops.push(MutOp::FlipBuggify);
         }
+        if self.cfg.edge_pause_adaptive {
+            ops.push(MutOp::EdgePause);
+        }
         ops
     }
 
@@ -4733,6 +4791,22 @@ impl<'a> Search<'a> {
                 }
                 _ => {}
             }
+        }
+        if op == MutOp::EdgePause {
+            // When base edge pausing is 0, mutated forks sample active rare-edge
+            // pause rates; when base is already non-zero, also allow dialing back
+            // to 0 to explore fast unpaused interleavings alongside higher rates.
+            const FROM_ZERO: [u32; 3] = [25_000, 100_000, 250_000];
+            const FROM_ACTIVE: [u32; 4] = [0, 25_000, 100_000, 250_000];
+            let ppm = if self.cfg.base_edge_pause_ppm == 0 {
+                FROM_ZERO[(self.next_u64() % FROM_ZERO.len() as u64) as usize]
+            } else {
+                FROM_ACTIVE[(self.next_u64() % FROM_ACTIVE.len() as u64) as usize]
+            };
+            step.faults.push(BranchFault::SetEdgePause {
+                ppm,
+                adaptive: true,
+            });
         }
         lineage.push(step);
         Job {
@@ -6371,6 +6445,8 @@ pub struct MinimizedReproducer {
     pub quiesce_ms: u64,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub edge_pause_ppm: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edge_pause_adaptive: bool,
     pub root_ns: u64,
     pub seed: u64,
     /// Exact resolved guest boot epoch (seconds since Unix epoch) used to
@@ -6672,6 +6748,7 @@ fn prepare_verified_reproducer_template(
     let mut base_cfg =
         template.materialize_config(repro.seed, 0, 0..u64::MAX, false, false, false);
     base_cfg.network.edge_pause_ppm = repro.edge_pause_ppm;
+    base_cfg.network.edge_pause_adaptive = repro.edge_pause_adaptive;
     let (boot_until_ns, quiesce_at_ns) = if repro.warm_until_signal.is_some() {
         let q = apply_quiesce_faults(&mut base_cfg, 0, repro.quiesce_ms)?;
         (q.unwrap_or(0), q)
@@ -6817,6 +6894,7 @@ pub fn replay_minimized_reproducer_with_record(
             repro.warm_until_signal.as_deref(),
             repro.quiesce_ms,
             repro.edge_pause_ppm,
+            repro.edge_pause_adaptive,
             effective_timeout,
             &outcome,
         )?
@@ -6966,6 +7044,7 @@ pub fn minimize_reproducer_artifact(
             repro.warm_until_signal.as_deref(),
             repro.quiesce_ms,
             repro.edge_pause_ppm,
+            repro.edge_pause_adaptive,
             effective_timeout,
             &min_outcome,
         )?
@@ -8209,6 +8288,8 @@ pub struct ExploreSpecOptions {
     /// Deterministic `libvoidstar.so` edge-pause probability in parts per
     /// million (`0..=1_000_000`; `0` disables).
     pub edge_pause_ppm: u32,
+    /// Uniform vs adaptive rare-edge decay + MOpt-guided per-fork pausing.
+    pub edge_pause_mode: EdgePauseMode,
     pub record_failure: bool,
     /// Minimize the first failing lineage on the warm worker pool and compute
     /// its passing-sibling divergence diff.
@@ -8460,6 +8541,7 @@ fn record_failing_lineage(
     warm_until_signal: Option<&str>,
     quiesce_ms: u64,
     edge_pause_ppm: u32,
+    edge_pause_adaptive: bool,
     wall_timeout: Option<Duration>,
     fail: &BranchOutcome,
 ) -> Result<Option<String>> {
@@ -8474,10 +8556,11 @@ fn record_failing_lineage(
     } else {
         apply_quiesce_faults(&mut base_prep.cluster_config, root_until_ns, quiesce_ms)?
     };
-    if edge_pause_ppm > 0 {
+    if edge_pause_ppm > 0 || edge_pause_adaptive {
         base_prep.cluster_config.network.edge_pause_ppm = edge_pause_ppm;
+        base_prep.cluster_config.network.edge_pause_adaptive = edge_pause_adaptive;
     }
-    if quiesce_at_ns.is_some() || edge_pause_ppm > 0 {
+    if quiesce_at_ns.is_some() || edge_pause_ppm > 0 || edge_pause_adaptive {
         base_prep.manifest.network_json = serde_json::to_value(&base_prep.cluster_config.network)?;
     }
     let mut session = crate::cluster_session::ClusterSession::start_prepared(
@@ -8587,6 +8670,7 @@ pub fn explore_cluster_spec(
     let mut base_cfg =
         template.materialize_config(opts.seed, 0, 0..u64::MAX, false, false, false);
     base_cfg.network.edge_pause_ppm = opts.edge_pause_ppm;
+    base_cfg.network.edge_pause_adaptive = opts.edge_pause_mode.is_adaptive();
     let (boot_until_ns, quiesce_at_ns) = if opts.warm_until_signal.is_some() {
         let q = apply_quiesce_faults(&mut base_cfg, 0, opts.quiesce_ms)?;
         (q.unwrap_or(0), q)
@@ -8698,6 +8782,8 @@ pub fn explore_cluster_spec(
         max_failure_groups: opts.max_failure_groups,
         abort_on_systematic_failure: opts.abort_on_systematic_failure,
         wall_timeout: opts.wall_timeout,
+        edge_pause_adaptive: opts.edge_pause_mode.is_adaptive(),
+        base_edge_pause_ppm: opts.edge_pause_ppm,
     };
     let started = Instant::now();
     let found = pool.search(&cfg, on_outcome)?;
@@ -8752,6 +8838,7 @@ pub fn explore_cluster_spec(
                     warm_until_signal: opts.warm_until_signal.clone(),
                     quiesce_ms: opts.quiesce_ms,
                     edge_pause_ppm: opts.edge_pause_ppm,
+                    edge_pause_adaptive: opts.edge_pause_mode.is_adaptive(),
                     root_ns: pool.root_ns(),
                     seed: opts.seed,
                     epoch: template.base_manifest().epoch,
@@ -8813,6 +8900,7 @@ pub fn explore_cluster_spec(
                 warm_until_signal: opts.warm_until_signal.clone(),
                 quiesce_ms: opts.quiesce_ms,
                 edge_pause_ppm: opts.edge_pause_ppm,
+                edge_pause_adaptive: opts.edge_pause_mode.is_adaptive(),
                 root_ns: actual_root_ns,
                 seed: opts.seed,
                 epoch: template.base_manifest().epoch,
@@ -8891,6 +8979,7 @@ pub fn explore_cluster_spec(
                 opts.warm_until_signal.as_deref(),
                 opts.quiesce_ms,
                 opts.edge_pause_ppm,
+                opts.edge_pause_mode.is_adaptive(),
                 opts.wall_timeout,
                 target,
             )?;
@@ -9239,6 +9328,8 @@ mod tests {
             max_failure_groups: None,
             abort_on_systematic_failure: false,
             wall_timeout: None,
+            edge_pause_adaptive: false,
+            base_edge_pause_ppm: 0,
         }
     }
 
@@ -9415,6 +9506,7 @@ mod tests {
                     }
                     BranchFault::StepClock { .. } => panic!("clock_step_prob_ppm is 0"),
                     BranchFault::SetClockDrift { .. } => panic!("clock_drift_prob_ppm is 0"),
+                    BranchFault::SetEdgePause { .. } => panic!("edge_pause_adaptive is false"),
                 }
             }
             // Credit `MutOp::Isolate` with wins to verify MOpt adaptation.
@@ -9953,6 +10045,8 @@ mod tests {
                 max_failure_groups: None,
                 abort_on_systematic_failure: false,
                 wall_timeout: None,
+                edge_pause_adaptive: false,
+                base_edge_pause_ppm: 0,
             };
             let mut s = Search::new(&cfg, ROOT_NS, WORKERS, 1);
             let mut bursts: Vec<Option<Burst>> = (0..WORKERS).map(|_| None).collect();
@@ -11787,6 +11881,7 @@ mod tests {
             warm_until_signal: None,
             quiesce_ms: 0,
             edge_pause_ppm: 0,
+            edge_pause_adaptive: false,
             root_ns: 50_000_000,
             seed: 7,
             epoch: 1_700_000_000,
@@ -13288,5 +13383,62 @@ mod tests {
         assert!(!unmet.iter().any(|u| u.contains("always_optional")));
         assert!(!unmet.iter().any(|u| u.contains("sometimes_hit")));
         assert!(!unmet.iter().any(|u| u.contains("unreachable_ok")));
+    }
+
+    #[test]
+    fn edge_pause_mode_parses_and_rejects_invalid() {
+        assert_eq!(
+            "uniform".parse::<EdgePauseMode>().unwrap(),
+            EdgePauseMode::Uniform
+        );
+        assert_eq!(
+            "adaptive".parse::<EdgePauseMode>().unwrap(),
+            EdgePauseMode::Adaptive
+        );
+        assert!("invalid".parse::<EdgePauseMode>().is_err());
+    }
+
+    #[test]
+    fn guided_search_emits_set_edge_pause_only_when_adaptive() {
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.max_branches = 40;
+        cfg.edge_pause_adaptive = true;
+        cfg.base_edge_pause_ppm = 0;
+
+        let mut s = Search::new(&cfg, 0, 1, 2);
+        let j0 = s.next_job().unwrap();
+        s.take(j0, result(&[(feature(1), 100), (feature(2), 500)], 1_000));
+
+        let mut saw_edge_pause_op = false;
+        let mut saw_set_edge_pause_fault = false;
+        for _ in 0..39 {
+            let Some(job) = s.next_job() else { break };
+            if job.op == Some(MutOp::EdgePause) {
+                saw_edge_pause_op = true;
+            }
+            for step in &job.lineage {
+                for fault in &step.faults {
+                    if let BranchFault::SetEdgePause { ppm, adaptive } = fault {
+                        saw_set_edge_pause_fault = true;
+                        assert!(*adaptive, "adaptive flag should stay enabled");
+                        assert!(
+                            *ppm <= 1_000_000,
+                            "edge pause ppm must stay in valid range: {ppm}"
+                        );
+                        let fk = fault.to_fault_kind();
+                        assert_eq!(BranchFault::from_fault_kind(&fk).as_ref(), Some(fault));
+                    }
+                }
+            }
+            s.take(job, result(&[(feature(1), 100)], 1_000));
+        }
+        assert!(
+            saw_edge_pause_op,
+            "expected MOpt to select MutOp::EdgePause when edge_pause_adaptive=true"
+        );
+        assert!(
+            saw_set_edge_pause_fault,
+            "expected guided fork to emit BranchFault::SetEdgePause"
+        );
     }
 }

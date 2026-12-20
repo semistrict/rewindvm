@@ -140,7 +140,10 @@ Fallback API:
   reset or post-fork counter clearing. Pass `--edge-pause-ppm <0..1000000>`
   (or `edge_pause_ppm=...` in Python, or `REWIND_EDGE_PAUSE_PPM` in guest env)
   to inject deterministic, seed-keyed `sched_yield` pauses at sampled coverage
-  edges (`ExploreReport.edge_pauses`). Because it uses direct Linux syscalls
+  edges (`ExploreReport.edge_pauses`), and `--edge-pause-mode adaptive` (or
+  `edge_pause_mode="adaptive"`) to decay pause probability on hot loops while
+  letting guided exploration mutate `SetEdgePause` across child forks. Because
+  it uses direct Linux syscalls
   and links with `-nostdlib`, the same `.so` loads inside glibc, musl,
   distroless, and NixOS containers. Set `REWIND_NO_LIBVOIDSTAR=1` (or point
   `ANTITHESIS_SDK_LOCAL_OUTPUT` at a file path other than `/dev/rewind`) to

@@ -55,6 +55,7 @@
 #define VS_COV_LEASE_GENERATION 88u
 #define VS_COV_EDGE_PAUSE_PPM 96u
 #define VS_COV_EDGE_PAUSES 104u
+#define VS_COV_EDGE_PAUSE_MODE 112u
 #define VS_COV_MODULES_OFFSET 0x800u
 #define VS_COV_MODULE_SIZE 32u
 #define VS_COV_MODULES 64u
@@ -768,6 +769,20 @@ VS_NO_COV static inline uint32_t vs_effective_edge_pause_ppm(unsigned char *cov)
 	return vs_env_edge_pause_ppm();
 }
 
+VS_NO_COV static inline uint32_t vs_adaptive_edge_pause_ppm(uint32_t base_ppm, uint32_t mode,
+							    uint8_t count)
+{
+	if (base_ppm == 0u || mode == 0u)
+		return base_ppm;
+	if (count <= 4u)
+		return base_ppm;
+	if (count <= 16u)
+		return base_ppm / 4u;
+	if (count < 255u)
+		return base_ppm / 32u;
+	return 0u;
+}
+
 VS_NO_COV static inline void vs_maybe_edge_pause(unsigned char *cov, size_t idx, uint32_t ppm)
 {
 	static uint64_t eps_ordinal;
@@ -807,8 +822,11 @@ VS_NO_COV static inline void vs_record_counter(size_t idx)
 
 	if (!cov || idx >= VS_COV_COUNTERS_LEN)
 		return;
-	(void)vs_record_counter_n(cov, idx, 1u);
-	vs_maybe_edge_pause(cov, idx, vs_effective_edge_pause_ppm(cov));
+	uint8_t count = vs_record_counter_n(cov, idx, 1u);
+	uint32_t base_ppm = vs_effective_edge_pause_ppm(cov);
+	uint32_t mode = __atomic_load_n(vs_u32(cov, VS_COV_EDGE_PAUSE_MODE), __ATOMIC_RELAXED);
+
+	vs_maybe_edge_pause(cov, idx, vs_adaptive_edge_pause_ppm(base_ppm, mode, count));
 }
 
 VS_NO_COV static inline uint64_t vs_bucket_grant(uint8_t count)
@@ -1534,17 +1552,20 @@ VS_EXPORT VS_NO_COV uint64_t notify_coverage_v2(size_t edge, uint64_t folded_hit
 
 	uint64_t delta = folded_hits < 255ull ? folded_hits + 1ull : 255ull;
 	uint8_t count = 255u;
-	uint32_t ppm = vs_effective_edge_pause_ppm(cov);
+	uint32_t base_ppm = vs_effective_edge_pause_ppm(cov);
+	uint32_t mode = __atomic_load_n(vs_u32(cov, VS_COV_EDGE_PAUSE_MODE), __ATOMIC_RELAXED);
+	uint32_t eff_ppm = base_ppm;
 
 	if (edge < VS_COV_COUNTERS_LEN) {
 		count = vs_record_counter_n(cov, edge, delta);
-		vs_maybe_edge_pause(cov, edge, ppm);
+		eff_ppm = vs_adaptive_edge_pause_ppm(base_ppm, mode, count);
+		vs_maybe_edge_pause(cov, edge, eff_ppm);
 	}
 
 	uint64_t grant = vs_bucket_grant(count);
 
-	if (ppm > 0u) {
-		uint64_t eps_cap = ppm >= 500000u ? 0ull : (uint64_t)(1000000u / ppm - 1u);
+	if (eff_ppm > 0u) {
+		uint64_t eps_cap = eff_ppm >= 500000u ? 0ull : (uint64_t)(1000000u / eff_ppm - 1u);
 
 		if (eps_cap > VS_LEASE_FIELD_MASK)
 			eps_cap = VS_LEASE_FIELD_MASK;

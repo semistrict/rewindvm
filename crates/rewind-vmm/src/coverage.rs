@@ -130,6 +130,11 @@ pub const HDR_EDGE_PAUSE_PPM: usize = 96;
 /// Cumulative deterministic `sched_yield` edge pauses injected by
 /// `libvoidstar.so` inside this guest, `u64`.
 pub const HDR_EDGE_PAUSES: usize = 104;
+/// Deterministic `libvoidstar.so` edge-pause mode, `u32`: `0` = uniform
+/// probability on every edge hit, `1` = adaptive rare-edge decay (full rate
+/// on cold edges `count <= 4`, decaying on warm/hot loops and skipping
+/// saturated edges `count == 255`).
+pub const HDR_EDGE_PAUSE_MODE: usize = 112;
 
 pub const MODULES_OFFSET: usize = 0x800;
 pub const MODULE_SIZE: usize = 32;

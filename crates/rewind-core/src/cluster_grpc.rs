@@ -1015,6 +1015,8 @@ struct ExploreParams {
     #[serde(default)]
     edge_pause_ppm: u32,
     #[serde(default)]
+    edge_pause_mode: Option<String>,
+    #[serde(default)]
     record_failure: bool,
     #[serde(default)]
     minimize: bool,
@@ -2188,6 +2190,10 @@ fn handle_worker_op(
                 params.sancov.as_deref(),
                 params.sancov_nodes,
             )?;
+            let edge_pause_mode = match params.edge_pause_mode.as_deref() {
+                Some(raw) => raw.parse::<crate::explore::EdgePauseMode>()?,
+                None => crate::explore::EdgePauseMode::Uniform,
+            };
             let opts = ExploreSpecOptions {
                 mode: params.mode,
                 warm_ms: params.warm_ms,
@@ -2217,6 +2223,7 @@ fn handle_worker_op(
                 abort_on_systematic_failure: params.abort_on_systematic_failure,
                 strict_properties: params.strict_properties,
                 edge_pause_ppm: params.edge_pause_ppm,
+                edge_pause_mode,
                 record_failure: params.record_failure,
                 minimize: params.minimize,
                 minimize_out: params.minimize_out.map(|p| resolve_path(p, defaults)),
