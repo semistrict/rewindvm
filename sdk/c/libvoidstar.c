@@ -993,12 +993,150 @@ VS_NO_COV static void vs_json_skip_value(const char *s, size_t len, size_t *pos)
 	}
 }
 
+/* Reads one JSON number token into `dst` (null-terminated). Returns 1 on success. */
+VS_NO_COV static int vs_json_read_number(const char *s, size_t len, size_t *pos, char *dst,
+					 size_t cap)
+{
+	vs_json_skip_ws(s, len, pos);
+	size_t start = *pos;
+
+	if (start >= len)
+		return 0;
+	if (s[*pos] == '-')
+		(*pos)++;
+	int digits = 0;
+
+	while (*pos < len && s[*pos] >= '0' && s[*pos] <= '9') {
+		(*pos)++;
+		digits = 1;
+	}
+	if (!digits) {
+		*pos = start;
+		return 0;
+	}
+	if (*pos < len && s[*pos] == '.') {
+		(*pos)++;
+		int frac = 0;
+
+		while (*pos < len && s[*pos] >= '0' && s[*pos] <= '9') {
+			(*pos)++;
+			frac = 1;
+		}
+		if (!frac) {
+			*pos = start;
+			return 0;
+		}
+	}
+	if (*pos < len && (s[*pos] == 'e' || s[*pos] == 'E')) {
+		(*pos)++;
+		if (*pos < len && (s[*pos] == '+' || s[*pos] == '-'))
+			(*pos)++;
+		int exp_digits = 0;
+
+		while (*pos < len && s[*pos] >= '0' && s[*pos] <= '9') {
+			(*pos)++;
+			exp_digits = 1;
+		}
+		if (!exp_digits) {
+			*pos = start;
+			return 0;
+		}
+	}
+	size_t n = *pos - start;
+
+	if (dst && cap > 0) {
+		if (n + 1u > cap)
+			return 0;
+		for (size_t i = 0; i < n; i++)
+			dst[i] = s[start + i];
+		dst[n] = '\0';
+	}
+	return 1;
+}
+
+/*
+ * Copies one balanced JSON object `{...}` into `dst` if it fits in `cap`
+ * (sanitizing CR/LF to space). If the object exceeds `cap`, falls back to
+ * extracting numeric `left`/`right` fields into `{"left":...,"right":...}`.
+ * Returns 1 when a valid JSON object was written into `dst`.
+ */
+VS_NO_COV static int vs_json_read_guidance_data(const char *s, size_t len, size_t *pos, char *dst,
+						size_t cap)
+{
+	vs_json_skip_ws(s, len, pos);
+	if (*pos >= len || s[*pos] != '{')
+		return 0;
+	size_t start = *pos;
+
+	vs_json_skip_value(s, len, pos);
+	size_t end = *pos;
+
+	if (end <= start + 1u || s[end - 1u] != '}')
+		return 0;
+	size_t raw_len = end - start;
+
+	if (raw_len + 1u <= cap) {
+		for (size_t i = 0; i < raw_len; i++) {
+			char c = s[start + i];
+
+			dst[i] = (c == '\n' || c == '\r') ? ' ' : c;
+		}
+		dst[raw_len] = '\0';
+		return 1;
+	}
+
+	/* Oversized guidance_data: salvage numeric left/right if present. */
+	size_t p = start + 1u;
+	char left_num[64];
+	char right_num[64];
+
+	left_num[0] = '\0';
+	right_num[0] = '\0';
+	while (p < end) {
+		vs_json_skip_ws(s, end, &p);
+		if (p >= end || s[p] == '}')
+			break;
+		if (s[p] == ',') {
+			p++;
+			continue;
+		}
+		char k[32];
+
+		if (!vs_json_read_string(s, end, &p, k, sizeof k))
+			break;
+		vs_json_skip_ws(s, end, &p);
+		if (p >= end || s[p] != ':')
+			break;
+		p++;
+		if (vs_streq(k, "left"))
+			(void)vs_json_read_number(s, end, &p, left_num, sizeof left_num);
+		else if (vs_streq(k, "right"))
+			(void)vs_json_read_number(s, end, &p, right_num, sizeof right_num);
+		else
+			vs_json_skip_value(s, end, &p);
+	}
+	if (left_num[0] == '\0' || right_num[0] == '\0')
+		return 0;
+	size_t n = 0;
+
+	vs_buf_append(dst, &n, cap, "{\"left\":");
+	vs_buf_append(dst, &n, cap, left_num);
+	vs_buf_append(dst, &n, cap, ",\"right\":");
+	vs_buf_append(dst, &n, cap, right_num);
+	vs_buf_append(dst, &n, cap, "}");
+	if (n >= cap)
+		return 0;
+	dst[n] = '\0';
+	return 1;
+}
+
 /*
  * Rewrites an oversized (> 4095 byte) Antithesis JSON payload into a compact,
- * guaranteed-valid JSON line keeping the core assertion/lifecycle fields and
- * `"details":{"_truncated":true}` so `/dev/rewind` never silently drops a
- * failing assertion with a large `details` map. Returns bytes written
- * (excluding trailing '\n'), or 0 if `data` is not a recognizable JSON object.
+ * guaranteed-valid JSON line keeping the core assertion, guidance, or lifecycle
+ * fields and `"details":{"_truncated":true}` so `/dev/rewind` never silently
+ * drops a failing assertion or guidance event with bulky metadata. Returns
+ * bytes written (excluding trailing '\n'), or 0 if `data` is not a recognizable
+ * JSON object.
  */
 VS_NO_COV static size_t vs_compact_oversized_json(const char *s, size_t len, char *out, size_t cap)
 {
@@ -1091,6 +1229,82 @@ VS_NO_COV static size_t vs_compact_oversized_json(const char *s, size_t len, cha
 			vs_buf_append(out, &n, cap, "\"");
 		}
 		vs_buf_append(out, &n, cap, ",\"details\":{\"_truncated\":true}}}");
+		return n;
+	}
+
+	if (vs_streq(top_key, "antithesis_guidance") && pos < len && s[pos] == '{') {
+		int has_hit = 0, hit = 0;
+		int has_max = 0, maximize = 0;
+		int has_data = 0;
+		char guidance_type[32];
+		char id[256];
+		char msg[256];
+		char data_obj[2048];
+
+		guidance_type[0] = '\0';
+		id[0] = '\0';
+		msg[0] = '\0';
+		data_obj[0] = '\0';
+		pos++;
+
+		while (pos < len) {
+			vs_json_skip_ws(s, len, &pos);
+			if (pos >= len || s[pos] == '}')
+				break;
+			if (s[pos] == ',') {
+				pos++;
+				continue;
+			}
+			char key[64];
+
+			if (!vs_json_read_string(s, len, &pos, key, sizeof key))
+				break;
+			vs_json_skip_ws(s, len, &pos);
+			if (pos >= len || s[pos] != ':')
+				break;
+			pos++;
+			if (vs_streq(key, "hit")) {
+				has_hit = vs_json_read_bool(s, len, &pos, &hit);
+			} else if (vs_streq(key, "maximize")) {
+				has_max = vs_json_read_bool(s, len, &pos, &maximize);
+			} else if (vs_streq(key, "guidance_type")) {
+				(void)vs_json_read_string(s, len, &pos, guidance_type,
+							  sizeof guidance_type);
+			} else if (vs_streq(key, "id")) {
+				(void)vs_json_read_string(s, len, &pos, id, sizeof id);
+			} else if (vs_streq(key, "message")) {
+				(void)vs_json_read_string(s, len, &pos, msg, sizeof msg);
+			} else if (vs_streq(key, "guidance_data")) {
+				has_data = vs_json_read_guidance_data(s, len, &pos, data_obj,
+								      sizeof data_obj);
+			} else {
+				vs_json_skip_value(s, len, &pos);
+			}
+		}
+
+		if (!has_hit || !has_max || !has_data || guidance_type[0] == '\0' ||
+		    (id[0] == '\0' && msg[0] == '\0'))
+			return 0;
+
+		vs_buf_append(out, &n, cap, "{\"antithesis_guidance\":{\"guidance_type\":\"");
+		vs_buf_append(out, &n, cap, guidance_type);
+		vs_buf_append(out, &n, cap, "\",\"hit\":");
+		vs_buf_append(out, &n, cap, hit ? "true" : "false");
+		vs_buf_append(out, &n, cap, ",\"maximize\":");
+		vs_buf_append(out, &n, cap, maximize ? "true" : "false");
+		if (id[0] != '\0') {
+			vs_buf_append(out, &n, cap, ",\"id\":\"");
+			vs_buf_append(out, &n, cap, id);
+			vs_buf_append(out, &n, cap, "\"");
+		}
+		if (msg[0] != '\0') {
+			vs_buf_append(out, &n, cap, ",\"message\":\"");
+			vs_buf_append(out, &n, cap, msg);
+			vs_buf_append(out, &n, cap, "\"");
+		}
+		vs_buf_append(out, &n, cap, ",\"guidance_data\":");
+		vs_buf_append(out, &n, cap, data_obj);
+		vs_buf_append(out, &n, cap, "}}");
 		return n;
 	}
 

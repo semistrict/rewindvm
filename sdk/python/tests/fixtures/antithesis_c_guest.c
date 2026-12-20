@@ -113,6 +113,31 @@ int main(void)
 			 "\"display_type\":\"Always\",\"condition\":false,"
 			 "\"id\":\"c_oversized_invariant\",\"message\":\"c_oversized_invariant\"}}");
 		emit(big);
+	} else if (mode && strcmp(mode, "oversized_guidance") == 0) {
+		/* Emit >6 KiB numeric and boolean antithesis_guidance payloads with bulky
+		 * location metadata to verify libvoidstar compacts them cleanly. */
+		static char big[7168];
+		size_t p = (size_t)snprintf(
+			big, sizeof big,
+			"{\"antithesis_guidance\":{\"location\":{\"id\":\"decoy\",\"pad\":\"");
+		for (size_t i = 0; i < 5200 && p + 512 < sizeof big; i++)
+			big[p++] = (char)('a' + (i % 26));
+		snprintf(big + p, sizeof big - p,
+			 "\"},\"guidance_type\":\"numeric\",\"hit\":true,\"maximize\":true,"
+			 "\"id\":\"c_oversized_num\",\"message\":\"c_oversized_num\","
+			 "\"guidance_data\":{\"left\":6.5,\"right\":10.0}}}");
+		emit(big);
+
+		p = (size_t)snprintf(
+			big, sizeof big,
+			"{\"antithesis_guidance\":{\"location\":{\"pad\":\"");
+		for (size_t i = 0; i < 5200 && p + 512 < sizeof big; i++)
+			big[p++] = (char)('a' + (i % 26));
+		snprintf(big + p, sizeof big - p,
+			 "\"},\"guidance_type\":\"boolean\",\"hit\":true,\"maximize\":true,"
+			 "\"id\":\"c_oversized_bool\",\"message\":\"c_oversized_bool\","
+			 "\"guidance_data\":{\"a\":true,\"b\":false,\"c\":true}}}");
+		emit(big);
 	} else if (mode && strcmp(mode, "branch") == 0 && (post & 3u) == 0u) {
 		snprintf(line, sizeof line,
 			 "{\"antithesis_assert\":{\"hit\":true,\"must_hit\":true,"
