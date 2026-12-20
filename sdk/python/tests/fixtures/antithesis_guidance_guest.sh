@@ -11,9 +11,13 @@ printf '%s\n' '{"antithesis_assert":{"hit":false,"must_hit":true,"assert_type":"
 printf '%s\n' '{"antithesis_assert":{"hit":false,"must_hit":true,"assert_type":"reachability","condition":false,"id":"reachable_never","message":"reachable_never"}}' > "$OUT"
 printf '%s\n' '{"antithesis_assert":{"hit":false,"must_hit":false,"assert_type":"reachability","condition":false,"id":"unreachable_safe","message":"unreachable_safe"}}' > "$OUT"
 
+# Pre-warm-root Sometimes hit (must be counted once in the campaign, NOT once per branch).
+printf '%s\n' '{"antithesis_assert":{"hit":true,"must_hit":true,"assert_type":"sometimes","condition":true,"id":"sometimes_warmup_only","message":"sometimes_warmup_only"}}' > "$OUT"
+
 # Signal warm-root readiness after catalog registration so child branches
 # inherit registered properties across warm-root snapshots.
 printf '%s\n' '{"antithesis_setup":{"status":"complete","details":{"suite":"guidance_catalog"}}}' > "$OUT"
+sleep 0.01
 
 # Numeric guidance (maximize: true -> best left - right = -3.0).
 printf '%s\n' '{"antithesis_guidance":{"guidance_type":"numeric","id":"lag_margin","message":"lag_margin","hit":true,"maximize":true,"guidance_data":{"left":2.0,"right":10.0}}}' > "$OUT"

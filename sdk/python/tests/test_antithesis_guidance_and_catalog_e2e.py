@@ -137,6 +137,8 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
             report = json.loads(base_res.stdout)
             self.assertEqual(report["failed"], 0, report)
             self.assertFalse(report.get("strict_properties", False), report)
+            self.assertFalse(report.get("properties_failed", False), report)
+            self.assertEqual(report.get("verdict"), "passed", report)
             self.assertEqual(report.get("max_probes", {}), {}, report)
 
             guidance = report.get("guidance", {})
@@ -164,6 +166,11 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
             ):
                 self.assertIn(pid, props, report)
                 self.assertTrue(props[pid]["registered"], props[pid])
+
+            self.assertIn("sometimes_warmup_only", props, report)
+            self.assertEqual(props["sometimes_warmup_only"]["hits"], 1, props["sometimes_warmup_only"])
+            self.assertEqual(props["sometimes_warmup_only"]["true_hits"], 1, props["sometimes_warmup_only"])
+            self.assertEqual(props["sometimes_warmup_only"]["branches_true"], 0, props["sometimes_warmup_only"])
 
             unmet = report.get("unmet_properties", [])
             self.assertEqual(len(unmet), 2, unmet)
@@ -196,6 +203,8 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
             self.assertNotEqual(strict_fail.returncode, 0, strict_fail.stdout)
             strict_report = json.loads(strict_fail.stdout)
             self.assertTrue(strict_report["strict_properties"], strict_report)
+            self.assertTrue(strict_report["properties_failed"], strict_report)
+            self.assertEqual(strict_report["verdict"], "failed", strict_report)
             self.assertEqual(len(strict_report["unmet_properties"]), 2, strict_report)
 
             # 3. With --strict-properties and all required properties satisfied: exits 0.
@@ -228,6 +237,8 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
             )
             ok_report = json.loads(strict_ok.stdout)
             self.assertTrue(ok_report["strict_properties"], ok_report)
+            self.assertFalse(ok_report.get("properties_failed", False), ok_report)
+            self.assertEqual(ok_report["verdict"], "passed", ok_report)
             self.assertEqual(ok_report.get("unmet_properties", []), [], ok_report)
 
             # 4. Python SDK parity via Cluster.explore(..., strict_properties=True).
@@ -263,6 +274,8 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
 
                 sdk_report = asyncio.run(_run_sdk())
                 self.assertTrue(sdk_report["strict_properties"], sdk_report)
+                self.assertTrue(sdk_report["properties_failed"], sdk_report)
+                self.assertEqual(sdk_report["verdict"], "failed", sdk_report)
                 self.assertAlmostEqual(sdk_report["guidance"]["lag_margin"]["best_value"], -3.0)
                 self.assertEqual(len(sdk_report["unmet_properties"]), 2, sdk_report)
             finally:

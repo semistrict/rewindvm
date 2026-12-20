@@ -579,6 +579,8 @@ enum ExploreResp {
         root_ns: u64,
         root_step: u64,
         boot_ms: u64,
+        root_guidance: Vec<GuidanceBranchObs>,
+        root_properties: Vec<(String, PropertyBranchObs)>,
     },
     Run(Box<std::result::Result<RunResult, String>>),
     /// Warm-root cache restoration failed (missing, corrupt, mismatched key/digest,
@@ -1648,7 +1650,7 @@ impl WarmCluster {
             }
             None => (
                 self.cluster.rewind(self.root)?,
-                self.root_observer.clone(),
+                self.root_observer.clone_for_branch(),
                 Sampler::new(self.edge_buckets, self.edge_node_mask.clone()),
                 0,
             ),
@@ -2893,6 +2895,13 @@ pub fn run_explore_worker_stdio() -> Result<()> {
             root_ns: warm.root_ns,
             root_step: warm.cluster.cluster_step(),
             boot_ms,
+            root_guidance: warm.root_observer.guidance.values().cloned().collect(),
+            root_properties: warm
+                .root_observer
+                .properties
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
         },
     )?;
 
@@ -2958,6 +2967,8 @@ struct WorkerHandle {
     ready: bool,
     boot_ms: u64,
     root_ns: u64,
+    root_guidance: Vec<GuidanceBranchObs>,
+    root_properties: Vec<(String, PropertyBranchObs)>,
 }
 
 enum WorkerInitError {
@@ -3032,6 +3043,8 @@ impl WorkerHandle {
             ready: false,
             boot_ms: 0,
             root_ns: 0,
+            root_guidance: Vec::new(),
+            root_properties: Vec::new(),
         };
         let network_json = serde_json::to_string(&base_config.network)
             .context("encoding explore network config")
@@ -3056,11 +3069,17 @@ impl WorkerHandle {
         .map_err(WorkerInitError::Fatal)?;
         match read_frame::<_, ExploreResp>(&mut handle.stdout).map_err(WorkerInitError::Fatal)? {
             Some(ExploreResp::Ready {
-                boot_ms, root_ns, ..
+                boot_ms,
+                root_ns,
+                root_guidance,
+                root_properties,
+                ..
             }) => {
                 handle.ready = true;
                 handle.boot_ms = boot_ms;
                 handle.root_ns = root_ns;
+                handle.root_guidance = root_guidance;
+                handle.root_properties = root_properties;
                 Ok(handle)
             }
             Some(ExploreResp::WarmRootError(e)) => Err(WorkerInitError::WarmRootCorrupt(anyhow!(
@@ -4710,6 +4729,86 @@ impl<'a> Search<'a> {
             .collect()
     }
 
+    fn merge_guidance(&mut self, obs: &[GuidanceBranchObs]) {
+        for g in obs {
+            self.guidance_hashes.insert(guidance_hash(&g.id), g.kind);
+            self.guidance
+                .entry(g.id.clone())
+                .and_modify(|(best_score, summary)| {
+                    summary.hits = summary.hits.saturating_add(g.hits);
+                    if g.best_score > *best_score {
+                        *best_score = g.best_score;
+                        summary.best_value = g.best_value;
+                    }
+                })
+                .or_insert_with(|| {
+                    (
+                        g.best_score,
+                        GuidanceSummary {
+                            kind: g.kind,
+                            maximize: g.maximize,
+                            best_value: g.best_value,
+                            hits: g.hits,
+                        },
+                    )
+                });
+        }
+    }
+
+    fn merge_properties(&mut self, props: &[(String, PropertyBranchObs)], count_branch: bool) {
+        for (id, prop) in props {
+            let entry = self
+                .properties
+                .entry(id.clone())
+                .or_insert_with(|| PropertySummary {
+                    kind: prop.kind,
+                    must_hit: prop.must_hit,
+                    registered: prop.registered,
+                    hits: 0,
+                    true_hits: 0,
+                    false_hits: 0,
+                    branches_hit: 0,
+                    branches_true: 0,
+                    branches_false: 0,
+                });
+            if prop.must_hit {
+                entry.must_hit = true;
+                if entry.kind == rewind_trace::sdk::PropertyKind::AlwaysOrUnreachable
+                    && prop.kind == rewind_trace::sdk::PropertyKind::Always
+                {
+                    entry.kind = rewind_trace::sdk::PropertyKind::Always;
+                }
+            }
+            entry.registered |= prop.registered;
+            entry.hits = entry.hits.saturating_add(prop.hits);
+            entry.true_hits = entry.true_hits.saturating_add(prop.true_hits);
+            entry.false_hits = entry.false_hits.saturating_add(prop.false_hits);
+            if count_branch {
+                if prop.hits > 0 {
+                    entry.branches_hit += 1;
+                }
+                if prop.true_hits > 0 {
+                    entry.branches_true += 1;
+                }
+                if prop.false_hits > 0 {
+                    entry.branches_false += 1;
+                }
+            }
+        }
+    }
+
+    /// Seeds campaign-level warm-root guidance and property observations once
+    /// before branches execute, so pre-fork warm-up activity is never counted
+    /// again per branch.
+    fn seed_warm_root(
+        &mut self,
+        root_guidance: &[GuidanceBranchObs],
+        root_properties: &[(String, PropertyBranchObs)],
+    ) {
+        self.merge_guidance(root_guidance);
+        self.merge_properties(root_properties, false);
+    }
+
     /// Takes a finished run in: its features into the virgin map, and the
     /// run into the corpus if it set any new one or reached a rare feature
     /// meaningfully earlier.
@@ -4739,66 +4838,8 @@ impl<'a> Search<'a> {
                 self.syscall_arches.entry(node).or_insert(arch);
             }
         }
-        for g in &coverage.guidance {
-            self.guidance_hashes.insert(guidance_hash(&g.id), g.kind);
-            self.guidance
-                .entry(g.id.clone())
-                .and_modify(|(best_score, summary)| {
-                    summary.hits = summary.hits.saturating_add(g.hits);
-                    if g.best_score > *best_score {
-                        *best_score = g.best_score;
-                        summary.best_value = g.best_value;
-                    }
-                })
-                .or_insert_with(|| {
-                    (
-                        g.best_score,
-                        GuidanceSummary {
-                            kind: g.kind,
-                            maximize: g.maximize,
-                            best_value: g.best_value,
-                            hits: g.hits,
-                        },
-                    )
-                });
-        }
-        for (id, prop) in &coverage.properties {
-            let entry = self
-                .properties
-                .entry(id.clone())
-                .or_insert_with(|| PropertySummary {
-                    kind: prop.kind,
-                    must_hit: prop.must_hit,
-                    registered: prop.registered,
-                    hits: 0,
-                    true_hits: 0,
-                    false_hits: 0,
-                    branches_hit: 0,
-                    branches_true: 0,
-                    branches_false: 0,
-                });
-            if prop.must_hit {
-                entry.must_hit = true;
-                if entry.kind == rewind_trace::sdk::PropertyKind::AlwaysOrUnreachable
-                    && prop.kind == rewind_trace::sdk::PropertyKind::Always
-                {
-                    entry.kind = rewind_trace::sdk::PropertyKind::Always;
-                }
-            }
-            entry.registered |= prop.registered;
-            entry.hits = entry.hits.saturating_add(prop.hits);
-            entry.true_hits = entry.true_hits.saturating_add(prop.true_hits);
-            entry.false_hits = entry.false_hits.saturating_add(prop.false_hits);
-            if prop.hits > 0 {
-                entry.branches_hit += 1;
-            }
-            if prop.true_hits > 0 {
-                entry.branches_true += 1;
-            }
-            if prop.false_hits > 0 {
-                entry.branches_false += 1;
-            }
-        }
+        self.merge_guidance(&coverage.guidance);
+        self.merge_properties(&coverage.properties, true);
         self.syscalls_dropped = self.syscalls_dropped.max(coverage.syscalls_dropped);
         let mut organic_points = BTreeSet::new();
         let mut run_points: HashMap<(u16, Point), u64> = HashMap::new();
@@ -5810,7 +5851,10 @@ impl ExplorePool {
         mut on_outcome: impl FnMut(&BranchOutcome),
     ) -> Result<SearchResult> {
         let first_wave = self.workers.len();
-        let search_state = Search::new(cfg, self.root_ns(), first_wave, self.node_count);
+        let mut search_state = Search::new(cfg, self.root_ns(), first_wave, self.node_count);
+        if let Some(w0) = self.workers.first() {
+            search_state.seed_warm_root(&w0.root_guidance, &w0.root_properties);
+        }
         let budget_deadline_mono_ns = cfg.time_budget.map(|b| {
             rewind_vmm::monotonic_now_ns()
                 .saturating_add(b.as_nanos().min(u128::from(u64::MAX)) as u64)
@@ -8245,6 +8289,15 @@ pub struct ExploreReport {
     /// Whether `--strict-properties` was enabled for this campaign.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strict_properties: bool,
+    /// True when `strict_properties` is enabled and `unmet_properties` is
+    /// non-empty; shared authority across CLI, gRPC, and Python SDK.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub properties_failed: bool,
+    /// Campaign-level verdict (`"passed"`, `"failed"`, or `"error"`), taking
+    /// both branch failures and `properties_failed` into account so CLI, gRPC,
+    /// and Python SDK callers share one authoritative outcome.
+    #[serde(default)]
+    pub verdict: String,
     /// Distinct concurrent cross-node probe pairs observed across the search.
     #[serde(default)]
     pub cross_node_pairs: usize,
@@ -8784,6 +8837,17 @@ pub fn explore_cluster_spec(
         .first()
         .and_then(|g| g.recorded_run_id.clone());
 
+    let failed = total_branches - passed - errors;
+    let unmet_properties = compute_unmet_properties(&found.properties);
+    let properties_failed = opts.strict_properties && !unmet_properties.is_empty();
+    let verdict = if failed > 0 || properties_failed {
+        "failed".to_string()
+    } else if errors > 0 {
+        "error".to_string()
+    } else {
+        "passed".to_string()
+    };
+
     Ok(ExploreReport {
         name: spec.name.clone(),
         mode: opts.mode.as_str().to_string(),
@@ -8797,7 +8861,7 @@ pub fn explore_cluster_spec(
         branches_per_sec,
         total_branches,
         passed,
-        failed: total_branches - passed - errors,
+        failed,
         features: found.features,
         points: found.points,
         corpus_size: found.corpus.len(),
@@ -8808,9 +8872,11 @@ pub fn explore_cluster_spec(
         probes: found.probes,
         max_probes: found.max_probes,
         guidance: found.guidance,
-        unmet_properties: compute_unmet_properties(&found.properties),
+        unmet_properties,
         properties: found.properties,
         strict_properties: opts.strict_properties,
+        properties_failed,
+        verdict,
         cross_node_pairs: found.cross_node_pairs,
         switch_features: found.switch_features,
         syscall_features: found.syscall_features,
@@ -8907,6 +8973,8 @@ mod tests {
                 root_ns: 50_000_000,
                 root_step: 42,
                 boot_ms: 120,
+                root_guidance: Vec::new(),
+                root_properties: Vec::new(),
             },
         )
         .expect("writing a frame");
@@ -8917,6 +8985,7 @@ mod tests {
                 root_ns: 50_000_000,
                 root_step: 42,
                 boot_ms: 120,
+                ..
             })
         ));
     }
@@ -10274,6 +10343,8 @@ mod tests {
             ready: false,
             boot_ms: 0,
             root_ns: 0,
+            root_guidance: Vec::new(),
+            root_properties: Vec::new(),
         };
         assert!(read_frame::<_, ExploreResp>(&mut handle_eof.stdout).unwrap().is_none());
         drop(handle_eof);
@@ -10302,6 +10373,8 @@ mod tests {
             ready: false,
             boot_ms: 0,
             root_ns: 0,
+            root_guidance: Vec::new(),
+            root_properties: Vec::new(),
         };
         let t0 = Instant::now();
         drop(handle_hung);

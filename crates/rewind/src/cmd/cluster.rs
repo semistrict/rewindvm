@@ -1563,9 +1563,8 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         }
     }
 
-    let unmet_failed = report.strict_properties && !report.unmet_properties.is_empty();
     Ok(explore_exit_code(
-        report.failed + usize::from(unmet_failed),
+        report.failed + usize::from(report.properties_failed),
         report.errors,
     ))
 }

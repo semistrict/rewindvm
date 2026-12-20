@@ -144,8 +144,10 @@ Fallback API:
     Startup catalog declarations (`hit: false`) and evaluations aggregate across
     every explored branch into `ExploreReport.properties` and
     `unmet_properties` (pass `--strict-properties` or
-    `strict_properties=True` to fail when a `Sometimes` / `Reachable` property
-    was never true or a `must_hit` `Always` property was never reached).
+    `strict_properties=True` to set `ExploreReport.properties_failed = true`,
+    `ExploreReport.verdict = "failed"`, and a non-zero CLI exit code when a
+    `Sometimes` / `Reachable` property was never true or a `must_hit` `Always`
+    property was never reached).
   - `antithesis_guidance` (`numeric` and `boolean`, `hit: true`) feeds directly
     into `rewind cluster explore`'s guided hill-climbing frontier so rich
     assertions (`always_less_than`, `always_greater_than`, `sometimes_all`,

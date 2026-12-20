@@ -5184,9 +5184,6 @@ pub(crate) enum LifecycleResetKind {
     Restart,
 }
 
-/// Zero-I/O observer that tracks exit statuses, failed SDK assertions, and
-/// node crash/restart lifecycle boundaries on the fly for fast in-memory
-/// exploration trials, plus optional post-fork network and console trace
 /// One per-`(node, id)` best Antithesis guidance observation recorded in a branch.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct GuidanceBranchObs {
@@ -5211,6 +5208,9 @@ pub(crate) struct PropertyBranchObs {
     pub(crate) false_hits: u64,
 }
 
+/// Zero-I/O observer that tracks exit statuses, failed SDK assertions, and
+/// node crash/restart lifecycle boundaries on the fly for fast in-memory
+/// exploration trials, plus optional post-fork network and console trace
 /// capture for divergence diffing.
 #[derive(Clone)]
 pub(crate) struct InMemoryJudgeObserver {
@@ -5279,6 +5279,22 @@ impl InMemoryJudgeObserver {
     pub(crate) fn set_stop_on_signal(&mut self, name: Option<String>) {
         self.stop_on_signal = name;
         self.signal_matched = false;
+    }
+
+    /// Clones a warm-root observer for a fresh branch rewind: preserves warm-up
+    /// exit statuses, failed assertions, lifecycle boundaries, and property
+    /// catalog registrations (`kind`, `must_hit`, `registered`), while resetting
+    /// warm-up evaluation counts (`hits`, `true_hits`, `false_hits`) and
+    /// `guidance` so pre-branch warm-up counts are not re-added on every branch.
+    pub(crate) fn clone_for_branch(&self) -> Self {
+        let mut out = self.clone();
+        out.guidance.clear();
+        for prop in out.properties.values_mut() {
+            prop.hits = 0;
+            prop.true_hits = 0;
+            prop.false_hits = 0;
+        }
+        out
     }
 
     pub(crate) fn signal_matched(&self) -> bool {
