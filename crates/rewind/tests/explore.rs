@@ -127,6 +127,8 @@ fn explore_record_failure_replays_post_warmup_buggify_lineage() {
             disk_mount: None,
             nested_kvm: false,
             files: Vec::new(),
+            aliases: Vec::new(),
+            extra_hosts: Vec::new(),
         }],
     };
     let spec_path = home_dir.0.join("cluster.json");
@@ -255,6 +257,8 @@ fn explore_guided_grows_corpus_from_uninstrumented_syscall_coverage() {
         disk_mount: None,
         nested_kvm: false,
         files: Vec::new(),
+        aliases: Vec::new(),
+        extra_hosts: Vec::new(),
     };
 
     let spec = ClusterSpecFile {

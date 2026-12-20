@@ -883,6 +883,7 @@ fn build_files(dir: &Path) -> Result<Vec<JobFile>> {
         files.push(JobFile {
             path: format!("{BUILD_DIR}/{name}"),
             contents,
+            mode: None,
         });
     }
 
@@ -920,6 +921,7 @@ fn env_files(
         files.push(JobFile {
             path,
             contents: v.clone(),
+            mode: None,
         });
     }
 
@@ -927,6 +929,7 @@ fn env_files(
         files.push(JobFile {
             path: format!("{BUILD_DIR}/{name}"),
             contents: validity_registration(closure),
+            mode: None,
         });
     }
     files
@@ -996,10 +999,12 @@ fn structured_files(
         JobFile {
             path: sh,
             contents: String::from_utf8(attrs.shell.clone()).context(".attrs.sh is not UTF-8")?,
+            mode: None,
         },
         JobFile {
             path: json,
             contents: String::from_utf8(attrs.json.clone()).context(".attrs.json is not UTF-8")?,
+            mode: None,
         },
     ])
 }

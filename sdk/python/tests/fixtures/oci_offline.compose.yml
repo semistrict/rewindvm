@@ -7,15 +7,28 @@ x-rewind:
 services:
   probe:
     image: oci-archive:./test-app.tar
+    hostname: probe-host.local
     command: ["custom-arg"]
     environment:
       OVERRIDE_ME: from_compose
       EXTRA_VAR: ok
       CHECK_BIND_CONF: "1"
       CHECK_VOLUME: "1"
+    networks:
+      default:
+        aliases:
+          - probe.alias
+    extra_hosts:
+      - "peer.ext:10.0.0.99"
     volumes:
       - probe_data:/data
       - ./app.conf:/etc/app.conf:ro
+      - ./run.sh:/app/run.sh
+      - ./secret.key:/app/secret.key
     labels:
       rewind.role: driver
       rewind.disk_mib: "16"
+  optional_tool:
+    image: oci-archive:./test-app.tar
+    profiles:
+      - tools

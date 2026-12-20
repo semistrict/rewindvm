@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use rewind_core::cluster::{
@@ -235,9 +235,9 @@ pub(crate) struct ClusterExploreArgs {
     /// sites, sanitizer edges); `flat`: a seed sweep of the root.
     #[arg(long, default_value = "guided")]
     pub(crate) mode: rewind_core::explore::ExploreMode,
-    /// The most runs to make.
-    #[arg(long, default_value_t = 32)]
-    pub(crate) branches: usize,
+    /// Maximum runs to execute (defaults to 32, or uncapped when `--time-budget` is set).
+    #[arg(long)]
+    pub(crate) branches: Option<usize>,
     /// Stop starting runs after this many seconds of wall time.
     #[arg(long = "time-budget", value_name = "SECONDS")]
     pub(crate) time_budget: Option<u64>,
@@ -562,6 +562,9 @@ pub(crate) struct ClusterVideoArgs {
 pub(crate) struct ClusterLogsArgs {
     /// Cluster run id, prefix, name, or `@N`.
     pub(crate) cluster: String,
+    /// Optional positional node name (shorthand for `--node <NAME>`).
+    #[arg(value_name = "NODE", conflicts_with = "node")]
+    pub(crate) node_pos: Option<String>,
     /// Node name inside the cluster run (omit to print all nodes with prefixes).
     #[arg(long, value_name = "NAME")]
     pub(crate) node: Option<String>,
@@ -1302,14 +1305,15 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         sancov_nodes,
     )?;
 
+    let time_budget = args.time_budget.map(Duration::from_secs);
     let opts = ExploreSpecOptions {
         mode: args.mode,
         warm_ms: args.warm_ms,
         warm_until_signal: args.warm_until_signal.clone(),
         quiesce_ms: args.quiesce_ms,
         warm_cache: !args.no_warm_cache,
-        branches: args.branches.max(1),
-        time_budget: args.time_budget.map(Duration::from_secs),
+        branches: rewind_core::explore::effective_explore_branches(args.branches, time_budget),
+        time_budget,
         sample_ms: args.sample_ms,
         edge_buckets: args.edge_buckets,
         sancov_filter,
@@ -1345,6 +1349,11 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
     };
 
     let print_progress = !args.json;
+    let progress_started = Instant::now();
+    let mut last_progress = progress_started;
+    let mut progress_done = 0usize;
+    let mut progress_failed = 0usize;
+    let mut progress_errors = 0usize;
     let report = explore_cluster_spec(
         home,
         &guest,
@@ -1353,6 +1362,12 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         &spec_source,
         &opts,
         |o| {
+            progress_done += 1;
+            if o.error.is_some() {
+                progress_errors += 1;
+            } else if !o.passed {
+                progress_failed += 1;
+            }
             if print_progress && !o.passed {
                 let reason = o
                     .failure_reasons
@@ -1366,6 +1381,16 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                     o.cluster_ns as f64 / 1_000_000.0,
                     reason
                 );
+            }
+            if print_progress && last_progress.elapsed() >= Duration::from_secs(5) {
+                eprintln!(
+                    "  [explore {:.1}s] branches={} failed={} errors={}",
+                    progress_started.elapsed().as_secs_f64(),
+                    progress_done,
+                    progress_failed,
+                    progress_errors
+                );
+                last_progress = Instant::now();
             }
         },
     )?;
@@ -1436,6 +1461,23 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                 "  warning: {} instrumented module(s) found no room in the coverage region; \
                  their edges were not counted",
                 report.sancov.modules_full
+            );
+        }
+        if args.buggify && report.buggify_sites == 0 && report.total_branches > 0 {
+            println!(
+                "  warning: --buggify was enabled, but no guest registered any BUGGIFY site \
+                 (build guests with the Rewind C/Rust/Go BUGGIFY macros to inject fault sites)"
+            );
+        }
+        if args.edge_pause_ppm > 0
+            && report.sancov.sancov_modules == 0
+            && report.total_branches > 0
+        {
+            println!(
+                "  warning: --edge-pause-ppm={} was set, but no guest loaded any \
+                 SanCov-instrumented module (edge pauses require coverage-instrumented binaries \
+                 using libvoidstar.so)",
+                args.edge_pause_ppm
             );
         }
         if !report.probes.is_empty() {
@@ -1559,54 +1601,7 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                 println!("  reproducer: {path}");
             }
             if let Some(ref diff) = min.divergence {
-                let earliest = match (&diff.earliest_kind, diff.earliest_ns) {
-                    (Some(k), Some(ns)) => format!("{k} @ {:.1}ms", ns as f64 / 1e6),
-                    (Some(k), None) => k.clone(),
-                    _ => "none".into(),
-                };
-                let mut notes = Vec::new();
-                if !diff.boundary_reached {
-                    notes.push("fork boundary not reached".to_string());
-                }
-                if diff.trace_truncated {
-                    notes.push(format!("truncated: {}", diff.truncated_streams.join(",")));
-                }
-                let suffix = if notes.is_empty() {
-                    String::new()
-                } else {
-                    format!(" [{}]", notes.join("; "))
-                };
-                println!(
-                    "  divergence from {:.1}ms (earliest: {earliest}){suffix}:",
-                    diff.fork_at_ns as f64 / 1e6
-                );
-                if let Some(ref p) = diff.first_probe {
-                    println!(
-                        "    probe @ {:.1}ms ({}): pass={} | fail={}",
-                        p.at_ns as f64 / 1e6,
-                        p.node,
-                        p.passing.as_deref().unwrap_or("<none>"),
-                        p.failing.as_deref().unwrap_or("<none>")
-                    );
-                }
-                if let Some(ref n) = diff.first_net_event {
-                    println!(
-                        "    network @ {:.1}ms: pass={} | fail={}",
-                        n.at_ns as f64 / 1e6,
-                        n.passing.as_deref().unwrap_or("<none>"),
-                        n.failing.as_deref().unwrap_or("<none>")
-                    );
-                }
-                if let Some(ref l) = diff.first_log {
-                    println!(
-                        "    log @ {:.1}ms ({} #{}): pass={} | fail={}",
-                        l.at_ns as f64 / 1e6,
-                        l.node,
-                        l.line_index,
-                        l.passing.as_deref().unwrap_or("<none>"),
-                        l.failing.as_deref().unwrap_or("<none>")
-                    );
-                }
+                print_divergence_diff(diff);
             }
         }
         if report.failure_groups.len() > 1 {
@@ -1654,6 +1649,57 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         report.failed + usize::from(report.properties_failed),
         report.errors,
     ))
+}
+
+fn print_divergence_diff(diff: &rewind_core::explore::DivergenceDiff) {
+    let earliest = match (&diff.earliest_kind, diff.earliest_ns) {
+        (Some(k), Some(ns)) => format!("{k} @ {:.1}ms", ns as f64 / 1e6),
+        (Some(k), None) => k.clone(),
+        _ => "none".into(),
+    };
+    let mut notes = Vec::new();
+    if !diff.boundary_reached {
+        notes.push("fork boundary not reached".to_string());
+    }
+    if diff.trace_truncated {
+        notes.push(format!("truncated: {}", diff.truncated_streams.join(",")));
+    }
+    let suffix = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", notes.join("; "))
+    };
+    println!(
+        "  divergence from {:.1}ms (earliest: {earliest}){suffix}:",
+        diff.fork_at_ns as f64 / 1e6
+    );
+    if let Some(ref p) = diff.first_probe {
+        println!(
+            "    probe @ {:.1}ms ({}): pass={} | fail={}",
+            p.at_ns as f64 / 1e6,
+            p.node,
+            p.passing.as_deref().unwrap_or("<none>"),
+            p.failing.as_deref().unwrap_or("<none>")
+        );
+    }
+    if let Some(ref n) = diff.first_net_event {
+        println!(
+            "    network @ {:.1}ms: pass={} | fail={}",
+            n.at_ns as f64 / 1e6,
+            n.passing.as_deref().unwrap_or("<none>"),
+            n.failing.as_deref().unwrap_or("<none>")
+        );
+    }
+    if let Some(ref l) = diff.first_log {
+        println!(
+            "    log @ {:.1}ms ({} #{}): pass={} | fail={}",
+            l.at_ns as f64 / 1e6,
+            l.node,
+            l.line_index,
+            l.passing.as_deref().unwrap_or("<none>"),
+            l.failing.as_deref().unwrap_or("<none>")
+        );
+    }
 }
 
 fn explore_exit_code(failed: usize, errors: usize) -> ExitCode {
@@ -1854,7 +1900,9 @@ fn cmd_minimize(home: &Home, args: ClusterMinimizeArgs) -> Result<ExitCode> {
     let repro = rewind_core::explore::MinimizedReproducer::load(&args.path)?;
     let default_jobs = rewind_core::explore::default_explore_jobs(repro.spec.nodes.len());
     let jobs = args.jobs.unwrap_or(default_jobs).max(1);
-    let report = rewind_core::explore::minimize_reproducer_artifact(
+    let print_progress = !args.json;
+    let mut last_progress = Instant::now();
+    let report = rewind_core::explore::minimize_reproducer_artifact_with_progress(
         home,
         &guest,
         &repro,
@@ -1863,6 +1911,18 @@ fn cmd_minimize(home: &Home, args: ClusterMinimizeArgs) -> Result<ExitCode> {
         args.timeout.map(Duration::from_secs),
         args.out.as_deref(),
         args.record,
+        |p| {
+            if print_progress && last_progress.elapsed() >= Duration::from_secs(5) {
+                eprintln!(
+                    "  [minimize {:.1}s] trials={} steps={} mutations={}",
+                    p.elapsed_ms as f64 / 1000.0,
+                    p.trials,
+                    p.best_steps,
+                    p.best_mutations
+                );
+                last_progress = Instant::now();
+            }
+        },
     )?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1899,6 +1959,9 @@ fn cmd_minimize(home: &Home, args: ClusterMinimizeArgs) -> Result<ExitCode> {
             "  steps: {} -> {}, mutations: {}",
             report.original_steps, report.minimized_steps, mut_summary,
         );
+        if let Some(ref diff) = report.divergence {
+            print_divergence_diff(diff);
+        }
         if let Some(path) = &report.reproducer_path {
             println!("  wrote: {path}");
         }
@@ -2017,8 +2080,9 @@ fn cmd_net(home: &Home, args: ClusterNetArgs) -> Result<ExitCode> {
 
 fn cmd_logs(home: &Home, args: ClusterLogsArgs) -> Result<ExitCode> {
     let run = ClusterRun::find(home, &args.cluster)?;
-    let target_nodes: Vec<String> = match &args.node {
-        Some(name) => vec![name.clone()],
+    let selected_node = args.node.as_deref().or(args.node_pos.as_deref());
+    let target_nodes: Vec<String> = match selected_node {
+        Some(name) => vec![name.to_string()],
         None => run.manifest.nodes.iter().map(|n| n.name.clone()).collect(),
     };
     let multi = target_nodes.len() > 1;

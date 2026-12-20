@@ -497,6 +497,9 @@ pub enum Output {
 pub struct JobFile {
     pub path: String,
     pub contents: String,
+    /// Optional POSIX permission bits (`0o7777` mask) applied after writing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
 }
 
 /// The hash of a file tree serialized as a NAR, `sha256:` and the digest

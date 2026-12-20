@@ -262,6 +262,63 @@ class ExploreSitesFromPathTest(unittest.TestCase):
                     ("docker-compose.yml", "out/cluster.json"),
                 )
 
+    def test_add_node_file_modes_aliases_extra_hosts_and_explore_branches(self) -> None:
+        captured: list = []
+
+        class _StubGrpc:
+            is_local_target = True
+
+            async def invoke(self, fn):
+                class _Stub:
+                    async def Explore(self, req):
+                        captured.append(json.loads(req.params_json))
+                        return SimpleNamespace(json='{"total_branches":1,"passed":1,"failed":0}')
+
+                return await fn(_Stub())
+
+        c = self.cluster_mod.Cluster.__new__(self.cluster_mod.Cluster)
+        c.name = "demo"
+        c._mem_mib = 256
+        c._cores = 1
+        c._stop_when = "all"
+        c._max_virtual_ms = 5000
+        c._slice_us = None
+        c._seed = None
+        c._epoch = None
+        c._network = {}
+        c._links = []
+        c._faults = []
+        c._nemesis = None
+        c._packages = []
+        c._nodes = []
+        c._started = False
+        c._grpc = _StubGrpc()
+        c.add_node(
+            "n1",
+            ["/bin/sh"],
+            image="alpine:3.21",
+            files={
+                "/etc/plain.conf": "a=1\n",
+                "/app/run.sh": ("#!/bin/sh\necho ok\n", 0o755),
+                "/app/secret.key": {"contents": "top", "mode": 0o600},
+            },
+            aliases=["leader.local", "n1.internal"],
+            extra_hosts=["peer.ext:10.0.0.99"],
+        )
+        node = c._nodes[0]
+        by_path = {f["path"]: f for f in node["files"]}
+        self.assertNotIn("mode", by_path["/etc/plain.conf"])
+        self.assertEqual(by_path["/app/run.sh"]["mode"], 0o755)
+        self.assertEqual(by_path["/app/secret.key"]["mode"], 0o600)
+        self.assertEqual(node["aliases"], ["leader.local", "n1.internal"])
+        self.assertEqual(node["extra_hosts"], ["peer.ext:10.0.0.99"])
+
+        asyncio.run(c.explore(time_budget_ms=5000))
+        asyncio.run(c.explore(branches=12, time_budget_ms=5000))
+        self.assertNotIn("branches", captured[0])
+        self.assertEqual(captured[0]["time_budget_ms"], 5000)
+        self.assertEqual(captured[1]["branches"], 12)
+
 
 if __name__ == "__main__":
     unittest.main()

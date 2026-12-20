@@ -153,6 +153,8 @@ fn nested_probe_spec(root: &Path) -> ClusterSpecFile {
                 disk_mount: None,
                 nested_kvm: true,
                 files: Vec::new(),
+                aliases: Vec::new(),
+                extra_hosts: Vec::new(),
             },
             NodeSpecFile {
                 name: "peer".into(),
@@ -182,6 +184,8 @@ fn nested_probe_spec(root: &Path) -> ClusterSpecFile {
                 disk_mount: None,
                 nested_kvm: false,
                 files: Vec::new(),
+                aliases: Vec::new(),
+                extra_hosts: Vec::new(),
             },
         ],
     }
@@ -474,7 +478,10 @@ fn nested_kvm_x86_full_linux_l2_nested_rewind() {
             files: vec![rewind_trace::cluster::NodeFileSpec {
                 path: "/tmp/nested_rewind_x86.sh".into(),
                 contents: script.into(),
+                mode: None,
             }],
+            aliases: Vec::new(),
+            extra_hosts: Vec::new(),
         }],
     };
 

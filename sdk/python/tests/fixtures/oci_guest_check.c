@@ -39,6 +39,37 @@ static int file_absent(const char *path) {
     return 1;
 }
 
+static int file_contains(const char *path, const char *needle) {
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        fprintf(stderr, "FAIL: missing file %s (errno=%d)\n", path, errno);
+        return 0;
+    }
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    if (!strstr(buf, needle)) {
+        fprintf(stderr, "FAIL: %s missing expected substring '%s'\n", path, needle);
+        return 0;
+    }
+    return 1;
+}
+
+static int file_mode_equals(const char *path, mode_t expected) {
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        fprintf(stderr, "FAIL: stat %s failed (errno=%d)\n", path, errno);
+        return 0;
+    }
+    if ((st.st_mode & 0777) != expected) {
+        fprintf(stderr, "FAIL: %s expected mode %04o, got %04o\n",
+                path, (unsigned)expected, (unsigned)(st.st_mode & 0777));
+        return 0;
+    }
+    return 1;
+}
+
 static int env_equals(const char *key, const char *expected) {
     const char *val = getenv(key);
     if (!val || strcmp(val, expected) != 0) {
@@ -111,6 +142,14 @@ int main(int argc, char **argv) {
 
     if (getenv("CHECK_BIND_CONF") != NULL) {
         ok &= file_equals("/etc/app.conf", "mode=sim");
+        ok &= file_mode_equals("/etc/app.conf", 0444);
+        ok &= file_equals("/app/run.sh", "#!/bin/sh");
+        ok &= file_mode_equals("/app/run.sh", 0755);
+        ok &= file_equals("/app/secret.key", "secret");
+        ok &= file_mode_equals("/app/secret.key", 0600);
+        ok &= file_contains("/etc/hosts", "probe-host.local");
+        ok &= file_contains("/etc/hosts", "probe.alias");
+        ok &= file_contains("/etc/hosts", "10.0.0.99 peer.ext");
     }
 
     if (getenv("CHECK_VOLUME") != NULL) {

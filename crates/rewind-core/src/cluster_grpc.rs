@@ -931,14 +931,14 @@ struct NodeStartParams {
     nested_kvm: bool,
     #[serde(default)]
     files: Vec<NodeFileSpec>,
+    #[serde(default)]
+    aliases: Vec<String>,
+    #[serde(default)]
+    extra_hosts: Vec<String>,
 }
 
 fn default_cluster_name() -> String {
     "cluster".into()
-}
-
-fn default_explore_branches() -> usize {
-    32
 }
 
 fn default_true() -> bool {
@@ -981,8 +981,7 @@ struct ExploreParams {
 
     #[serde(default = "default_explore_mode")]
     mode: crate::explore::ExploreMode,
-    #[serde(default = "default_explore_branches")]
-    branches: usize,
+    branches: Option<usize>,
     time_budget_ms: Option<u64>,
     #[serde(default = "default_explore_sample_ms")]
     sample_ms: u64,
@@ -1069,6 +1068,8 @@ fn node_start_to_spec(n: NodeStartParams, defaults: &ServeDefaults) -> NodeSpecF
         disk_mount: n.disk_mount,
         nested_kvm: n.nested_kvm,
         files: n.files,
+        aliases: n.aliases,
+        extra_hosts: n.extra_hosts,
     }
 }
 
@@ -2247,14 +2248,15 @@ fn handle_worker_op(
                 Some(raw) => raw.parse::<crate::explore::EdgePauseMode>()?,
                 None => crate::explore::EdgePauseMode::Uniform,
             };
+            let time_budget = params.time_budget_ms.map(Duration::from_millis);
             let opts = ExploreSpecOptions {
                 mode: params.mode,
                 warm_ms: params.warm_ms,
                 warm_until_signal: params.warm_until_signal,
                 quiesce_ms: params.quiesce_ms,
                 warm_cache: params.warm_cache,
-                branches: params.branches.max(1),
-                time_budget: params.time_budget_ms.map(Duration::from_millis),
+                branches: crate::explore::effective_explore_branches(params.branches, time_budget),
+                time_budget,
                 sample_ms: params.sample_ms,
                 edge_buckets: params.edge_buckets,
                 sancov_filter,

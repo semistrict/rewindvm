@@ -1,0 +1,28 @@
+name: etcd-polish
+services:
+  n1:
+    image: alpine:3.21
+    hostname: etcd-1.internal
+    restart: unless-stopped
+    networks:
+      sim:
+        aliases:
+          - leader.local
+          - etcd.cluster
+    extra_hosts:
+      - "peer.ext:10.0.0.99"
+      - "dns.ext=10.0.0.100"
+    volumes:
+      - ./run.sh:/app/run.sh
+      - ./secret.key:/app/secret.key
+      - ./app.conf:/etc/app.conf:ro
+      - type: bind
+        source: ./ro-script.sh
+        target: /app/ro-script.sh
+        read_only: true
+  debug_tool:
+    image: alpine:3.21
+    profiles:
+      - debug
+    extra_hosts:
+      map.ext: 10.0.0.101

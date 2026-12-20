@@ -1152,6 +1152,52 @@ fn basic_auth_header_for_registry(registry: &str) -> Option<String> {
     None
 }
 
+/// Formats a non-2xx OCI Distribution / registry token HTTP response into a
+/// compact, human-readable error instead of dumping raw JSON payloads.
+fn format_registry_error(status: u16, body: &str) -> String {
+    let trimmed = body.trim();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(errs) = val.get("errors").and_then(|v| v.as_array()) {
+            let parts: Vec<String> = errs
+                .iter()
+                .filter_map(|e| {
+                    let code = e.get("code").and_then(|v| v.as_str()).unwrap_or("");
+                    let msg = e.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                    match (code.is_empty(), msg.is_empty()) {
+                        (false, false) => Some(format!("{code}: {msg}")),
+                        (false, true) => Some(code.to_string()),
+                        (true, false) => Some(msg.to_string()),
+                        (true, true) => None,
+                    }
+                })
+                .collect();
+            if !parts.is_empty() {
+                return format!("HTTP {status} ({})", parts.join("; "));
+            }
+        }
+        for key in ["details", "message", "error_description", "error"] {
+            if let Some(msg) = val
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return format!("HTTP {status} ({})", msg.trim());
+            }
+        }
+    }
+    if trimmed.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        let single_line: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        let preview = if single_line.len() > 200 {
+            format!("{}...", &single_line[..single_line.floor_char_boundary(200)])
+        } else {
+            single_line
+        };
+        format!("HTTP {status}: {preview}")
+    }
+}
+
 fn fetch_manifest_with_auth(
     agent: &ureq::Agent,
     registry: &str,
@@ -1167,7 +1213,10 @@ fn fetch_manifest_with_auth(
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         let body = resp.into_body().read_to_string().unwrap_or_default();
-        bail!("OCI registry GET {url} failed with HTTP {status}: {body}");
+        bail!(
+            "OCI registry GET {url} failed with {}",
+            format_registry_error(status, &body)
+        );
     }
     let header_digest = resp
         .headers()
@@ -1199,7 +1248,10 @@ fn fetch_blob_bytes(
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         let body = resp.into_body().read_to_string().unwrap_or_default();
-        bail!("OCI blob GET {url} failed with HTTP {status}: {body}");
+        bail!(
+            "OCI blob GET {url} failed with {}",
+            format_registry_error(status, &body)
+        );
     }
     resp.into_body()
         .with_config()
@@ -1225,7 +1277,10 @@ fn fetch_blob_to_file(
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         let body = resp.into_body().read_to_string().unwrap_or_default();
-        bail!("OCI layer GET {url} failed with HTTP {status}: {body}");
+        bail!(
+            "OCI layer GET {url} failed with {}",
+            format_registry_error(status, &body)
+        );
     }
     let mut reader = resp.into_body().into_reader();
     let mut out = File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
@@ -1326,7 +1381,10 @@ fn fetch_bearer_token(agent: &ureq::Agent, www_auth: &str, registry: &str) -> Re
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         let body = resp.into_body().read_to_string().unwrap_or_default();
-        bail!("OCI token endpoint {token_url} returned HTTP {status}: {body}");
+        bail!(
+            "OCI token endpoint {token_url} returned {}",
+            format_registry_error(status, &body)
+        );
     }
     let body_bytes = resp
         .into_body()
@@ -2807,5 +2865,26 @@ mod tests {
         assert_eq!(merged3.argv, vec!["/bin/sh", "-c", "echo hi"]);
         assert_eq!(merged3.cwd, "/app");
         assert_eq!((merged3.uid, merged3.gid), (0, 0));
+    }
+
+    #[test]
+    fn formats_oci_registry_errors_compactly() {
+        let oci_json =
+            r#"{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown","detail":{}}]}"#;
+        assert_eq!(
+            format_registry_error(404, oci_json),
+            "HTTP 404 (MANIFEST_UNKNOWN: manifest unknown)"
+        );
+        let auth_json = r#"{"details":"incorrect username or password"}"#;
+        assert_eq!(
+            format_registry_error(401, auth_json),
+            "HTTP 401 (incorrect username or password)"
+        );
+        assert_eq!(format_registry_error(502, "   "), "HTTP 502");
+        let long_html = format!("<html>{}</html>", "x".repeat(300));
+        let formatted = format_registry_error(500, &long_html);
+        assert!(formatted.starts_with("HTTP 500: <html>"));
+        assert!(formatted.ends_with("..."));
+        assert!(formatted.len() < 230);
     }
 }

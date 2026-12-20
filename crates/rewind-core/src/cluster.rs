@@ -1965,6 +1965,12 @@ pub fn prepare_cluster(
             None => Ipv4Addr::from(base_ip_u32 + (idx as u32) + 1).to_string(),
         };
         hosts.push((ip.clone(), n.name.clone()));
+        for alias in &n.aliases {
+            let trimmed = alias.trim();
+            if !trimmed.is_empty() && trimmed != n.name {
+                hosts.push((ip.clone(), trimmed.to_string()));
+            }
+        }
         resolved_ips.push(ip);
         roles.push(parse_role(n.role.as_deref())?);
     }
@@ -2316,8 +2322,33 @@ pub fn prepare_cluster(
             .map(|f| JobFile {
                 path: f.path.clone(),
                 contents: f.contents.clone(),
+                mode: f.mode,
             })
             .collect();
+        let mut node_hosts = hosts.clone();
+        for raw_host in &n.extra_hosts {
+            let Some((h, ip_str)) = raw_host
+                .split_once(':')
+                .or_else(|| raw_host.split_once('='))
+            else {
+                bail!(
+                    "node {:?} extra_hosts entry {raw_host:?} must be formatted as `HOST:IP` or `HOST=IP`",
+                    n.name
+                );
+            };
+            let host = h.trim();
+            let ip_trimmed = ip_str.trim();
+            if host.is_empty() {
+                bail!("node {:?} extra_hosts entry {raw_host:?} has an empty hostname", n.name);
+            }
+            let _: Ipv4Addr = ip_trimmed.parse().with_context(|| {
+                format!(
+                    "node {:?} extra_hosts entry {raw_host:?} has invalid IPv4 {ip_trimmed:?}",
+                    n.name
+                )
+            })?;
+            node_hosts.push((ip_trimmed.to_string(), host.to_string()));
+        }
         let job = Job {
             program: None,
             argv,
@@ -2338,7 +2369,7 @@ pub fn prepare_cluster(
                 ip: resolved_ips[idx].clone(),
                 prefix_len,
                 gateway: None,
-                hosts: hosts.clone(),
+                hosts: node_hosts,
             }),
             disk_mount: if n.disk_mib.is_some() || n.disk_image.is_some() {
                 match n.disk_mount.as_deref() {
@@ -2697,6 +2728,7 @@ struct ClusterRecorder {
     init_marks: Vec<rewind_trace::InitMarks>,
     net_log: NetLogWriter<File>,
     echo: bool,
+    echo_bufs: Vec<[String; 2]>,
     error: Option<anyhow::Error>,
 }
 
@@ -2718,11 +2750,25 @@ impl ClusterRecorder {
             traces,
             net_log: NetLogWriter::new(net_file),
             echo,
+            echo_bufs: vec![[String::new(), String::new()]; n],
             error: None,
         })
     }
 
-    fn flush(self) -> Result<Vec<Option<i32>>> {
+    fn flush(mut self) -> Result<Vec<Option<i32>>> {
+        if self.echo {
+            for (idx, bufs) in self.echo_bufs.iter_mut().enumerate() {
+                let name = &self.node_names[idx];
+                if !bufs[0].is_empty() {
+                    println!("[{name}] {}", bufs[0].trim_end_matches('\r'));
+                    bufs[0].clear();
+                }
+                if !bufs[1].is_empty() {
+                    eprintln!("[{name}] {}", bufs[1].trim_end_matches('\r'));
+                    bufs[1].clear();
+                }
+            }
+        }
         if let Some(err) = self.error {
             return Err(err);
         }
@@ -2746,12 +2792,17 @@ impl ClusterObserver for ClusterRecorder {
             EventKind::Output { fd, bytes } if self.echo => {
                 let text = String::from_utf8_lossy(bytes);
                 let name = &self.node_names[node];
-                for line in text.lines() {
+                let slot = usize::from(*fd == 2);
+                let buf = &mut self.echo_bufs[node][slot];
+                buf.push_str(&text);
+                while let Some(pos) = buf.find('\n') {
+                    let line = buf[..pos].trim_end_matches('\r');
                     if *fd == 2 {
                         eprintln!("[{name}] {line}");
                     } else {
                         println!("[{name}] {line}");
                     }
+                    buf.drain(..=pos);
                 }
             }
             EventKind::Mark { .. } => {
@@ -8594,5 +8645,46 @@ mod keyframe_file_tests {
         assert_eq!(restored.guidance.len(), 3);
         assert_eq!(restored.properties.len(), 3);
         assert_eq!(restored.guidance[&(0, "lag".into())].best_value, -1.0);
+    }
+
+    #[test]
+    fn job_file_mode_none_omits_field_for_legacy_hash_compatibility() {
+        let legacy = JobFile {
+            path: "/etc/a.conf".into(),
+            contents: "k=v\n".into(),
+            mode: None,
+        };
+        let json = serde_json::to_string(&legacy).unwrap();
+        assert!(!json.contains("mode"), "legacy JSON must omit mode: {json}");
+        let with_mode = JobFile {
+            path: "/app/run.sh".into(),
+            contents: "#!/bin/sh\n".into(),
+            mode: Some(0o755),
+        };
+        let json_mode = serde_json::to_string(&with_mode).unwrap();
+        assert!(json_mode.contains("\"mode\":493"), "expected mode 0755: {json_mode}");
+    }
+
+    #[test]
+    fn cluster_recorder_line_buffer_merges_split_newline_chunks() {
+        let mut buf = String::new();
+        let mut emitted = Vec::new();
+        let mut feed = |chunk: &str| {
+            buf.push_str(chunk);
+            while let Some(pos) = buf.find('\n') {
+                let line = buf[..pos].trim_end_matches('\r').to_string();
+                buf.drain(..=pos);
+                emitted.push(line);
+            }
+        };
+        // Python unbuffered print() sends text and "\n" in two separate writes.
+        feed("hello");
+        feed("\n");
+        feed("world\n");
+        feed("partial");
+        if !buf.is_empty() {
+            emitted.push(std::mem::take(&mut buf));
+        }
+        assert_eq!(emitted, vec!["hello", "world", "partial"]);
     }
 }

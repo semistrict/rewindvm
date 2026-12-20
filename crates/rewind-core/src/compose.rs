@@ -13,8 +13,9 @@
 //!   crash-consistent ext4 disks; relative UTF-8 file bind mounts map to
 //!   inline `files`), `labels` (`rewind.*`), and per-service `x-rewind`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -134,6 +135,8 @@ pub fn parse_compose_str(
         bail!("Compose file defines no `services`");
     }
 
+    warn_unsupported_keys("top-level Compose", &compose.extra, &["version", "volumes"]);
+
     let x_cluster = compose.x_rewind.unwrap_or_default();
     let cluster_name = compose
         .name
@@ -148,9 +151,25 @@ pub fn parse_compose_str(
         network.subnet = extract_top_level_subnet(&compose.networks);
     }
 
+    let active_profiles = active_compose_profiles(&dotenv);
     let mut nodes = Vec::with_capacity(compose.services.len());
     for (svc_name, svc) in &compose.services {
+        if !svc.profiles.is_empty()
+            && !svc.profiles.iter().any(|p| active_profiles.contains(p))
+        {
+            continue;
+        }
+        warn_unsupported_keys(
+            &format!("Compose service {svc_name:?}"),
+            &svc.extra,
+            &["container_name"],
+        );
         nodes.push(convert_service(svc_name, svc, base_dir, &dotenv)?);
+    }
+    if nodes.is_empty() {
+        bail!(
+            "Compose file has no enabled services (all services require a matching `COMPOSE_PROFILES` entry)"
+        );
     }
 
     Ok(ClusterSpecFile {
@@ -166,6 +185,42 @@ pub fn parse_compose_str(
         nemesis: x_cluster.nemesis,
         nodes,
     })
+}
+
+fn active_compose_profiles(dotenv: &HashMap<String, String>) -> HashSet<String> {
+    lookup_compose_var("COMPOSE_PROFILES", dotenv)
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn warn_unsupported_keys(scope: &str, extra: &BTreeMap<String, Value>, benign: &[&str]) {
+    let ignored: Vec<&str> = extra
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !k.starts_with("x-") && !benign.contains(k))
+        .collect();
+    if !ignored.is_empty() {
+        eprintln!(
+            "warning: {scope} ignores unsupported key(s): {}",
+            ignored.join(", ")
+        );
+    }
+}
+
+fn join_clean(base_dir: &Path, rel: &Path) -> PathBuf {
+    if rel.is_absolute() {
+        return rel.to_path_buf();
+    }
+    let stripped = rel.strip_prefix(".").unwrap_or(rel);
+    if base_dir == Path::new(".") || base_dir.as_os_str().is_empty() {
+        stripped.to_path_buf()
+    } else {
+        base_dir.join(stripped)
+    }
 }
 
 fn load_project_dotenv(base_dir: &Path) -> Result<HashMap<String, String>> {
@@ -213,6 +268,8 @@ struct ComposeFile {
     networks: BTreeMap<String, Option<ComposeTopNetwork>>,
     #[serde(default, rename = "x-rewind")]
     x_rewind: Option<ComposeClusterRewind>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -262,6 +319,12 @@ struct ComposeService {
     #[serde(default)]
     build: Option<Value>,
     #[serde(default)]
+    hostname: Option<String>,
+    #[serde(default)]
+    profiles: Vec<String>,
+    #[serde(default)]
+    extra_hosts: Option<EnvOrMap>,
+    #[serde(default)]
     entrypoint: Option<StringOrList>,
     #[serde(default)]
     command: Option<StringOrList>,
@@ -285,6 +348,8 @@ struct ComposeService {
     deploy: Option<ComposeDeploy>,
     #[serde(default, rename = "x-rewind")]
     x_rewind: Option<ComposeNodeRewind>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -421,6 +486,8 @@ enum ServiceNetworks {
 struct ServiceNetworkConfig {
     #[serde(default)]
     ipv4_address: Option<String>,
+    #[serde(default)]
+    aliases: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -437,6 +504,8 @@ struct ComposeLongVolume {
     #[serde(default)]
     source: Option<String>,
     target: String,
+    #[serde(default)]
+    read_only: bool,
 }
 
 fn extract_top_level_subnet(
@@ -511,11 +580,7 @@ fn convert_service(
         for raw_path in paths {
             let expanded = expand_compose_vars(&raw_path, dotenv)?;
             let p = expand_tilde_path(&expanded);
-            let resolved = if p.is_absolute() {
-                p
-            } else {
-                base_dir.join(p)
-            };
+            let resolved = join_clean(base_dir, &p);
             for (k, v) in parse_env_file(&resolved)
                 .with_context(|| format!("service {name:?} env_file {}", resolved.display()))?
             {
@@ -631,6 +696,21 @@ fn convert_service(
         .or(label_parse(&labels, "rewind.clock_drift_ppm")?)
         .unwrap_or(0);
 
+    let mut aliases = Vec::new();
+    if let Some(h) = &svc.hostname {
+        let expanded = expand_compose_vars(h, dotenv)?;
+        let trimmed = expanded.trim();
+        if !trimmed.is_empty() && trimmed != name {
+            aliases.push(trimmed.to_string());
+        }
+    }
+    for alias in extract_service_aliases(svc.networks.as_ref(), dotenv)? {
+        if alias != name && !aliases.iter().any(|a| a == &alias) {
+            aliases.push(alias);
+        }
+    }
+    let extra_hosts = parse_extra_hosts(svc.extra_hosts.as_ref(), dotenv)?;
+
     Ok(NodeSpecFile {
         name: name.to_string(),
         ip,
@@ -659,6 +739,8 @@ fn convert_service(
         disk_mount,
         nested_kvm: x.and_then(|xr| xr.nested_kvm).unwrap_or(false),
         files,
+        aliases,
+        extra_hosts,
     })
 }
 
@@ -703,6 +785,52 @@ fn extract_service_ipv4(networks: Option<&ServiceNetworks>) -> Option<String> {
         }
     }
     None
+}
+
+fn extract_service_aliases(
+    networks: Option<&ServiceNetworks>,
+    dotenv: &HashMap<String, String>,
+) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let Some(ServiceNetworks::Map(map)) = networks else {
+        return Ok(out);
+    };
+    for cfg in map.values().flatten() {
+        for raw in &cfg.aliases {
+            let expanded = expand_compose_vars(raw, dotenv)?;
+            let trimmed = expanded.trim();
+            if !trimmed.is_empty() && !out.iter().any(|a| a == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_extra_hosts(
+    spec: Option<&EnvOrMap>,
+    dotenv: &HashMap<String, String>,
+) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let Some(spec) = spec else {
+        return Ok(out);
+    };
+    match spec {
+        EnvOrMap::List(items) => {
+            for item in items {
+                out.push(expand_compose_vars(item, dotenv)?);
+            }
+        }
+        EnvOrMap::Map(map) => {
+            for (host, val) in map {
+                if let Some(ip) = val {
+                    let ip_exp = expand_compose_vars(&ip.to_string_value(), dotenv)?;
+                    out.push(format!("{host}:{ip_exp}"));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn parse_command_spec(
@@ -843,19 +971,31 @@ fn apply_volume(
     disk_mib: &mut Option<u64>,
     files: &mut Vec<NodeFileSpec>,
 ) -> Result<()> {
-    let (kind, source, target) = match vol {
+    let (kind, source, target, read_only) = match vol {
         ComposeVolume::Short(raw) => {
             let expanded = expand_compose_vars(raw, dotenv)?;
             let parts: Vec<&str> = expanded.split(':').collect();
             match parts.as_slice() {
-                [target] => ("volume".to_string(), None, (*target).to_string()),
-                [src, target] | [src, target, _] => {
+                [target] => ("volume".to_string(), None, (*target).to_string(), false),
+                [src, target] => {
                     let is_bind = src.starts_with('.') || src.starts_with('/') || src.starts_with('~');
                     let kind = if is_bind { "bind" } else { "volume" };
                     (
                         kind.to_string(),
                         Some((*src).to_string()),
                         (*target).to_string(),
+                        false,
+                    )
+                }
+                [src, target, opts] => {
+                    let is_bind = src.starts_with('.') || src.starts_with('/') || src.starts_with('~');
+                    let kind = if is_bind { "bind" } else { "volume" };
+                    let ro = opts.split(',').any(|o| o.trim() == "ro");
+                    (
+                        kind.to_string(),
+                        Some((*src).to_string()),
+                        (*target).to_string(),
+                        ro,
                     )
                 }
                 _ => bail!("service {svc_name:?}: invalid volume spec {raw:?}"),
@@ -868,6 +1008,7 @@ fn apply_volume(
                 .map(|s| expand_compose_vars(s, dotenv))
                 .transpose()?,
             expand_compose_vars(&long.target, dotenv)?,
+            long.read_only,
         ),
     };
 
@@ -900,11 +1041,7 @@ fn apply_volume(
                 anyhow::anyhow!("service {svc_name:?}: bind volume for {target:?} is missing source")
             })?;
             let src_path = expand_tilde_path(&src);
-            let resolved = if src_path.is_absolute() {
-                src_path
-            } else {
-                base_dir.join(src_path)
-            };
+            let resolved = join_clean(base_dir, &src_path);
             let meta = fs::metadata(&resolved).with_context(|| {
                 format!(
                     "service {svc_name:?}: bind volume source {} does not exist",
@@ -933,9 +1070,14 @@ fn apply_volume(
                     resolved.display()
                 )
             })?;
+            let mut mode = meta.permissions().mode() & 0o7777;
+            if read_only {
+                mode &= !0o222;
+            }
             files.push(NodeFileSpec {
                 path: target,
                 contents,
+                mode: Some(mode),
             });
             Ok(())
         }
@@ -1290,6 +1432,75 @@ mod tests {
         assert_eq!(
             expand_compose_vars("${REWIND_TEST_UNSET_REQ:-a?b}", &dotenv).unwrap(),
             "a?b"
+        );
+    }
+
+    #[test]
+    fn preserves_bind_mount_modes_ro_profiles_aliases_extra_hosts_and_clean_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TestDir::new("polish");
+        fs::write(dir.path().join("run.sh"), "#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(dir.path().join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.path().join("secret.key"), "top-secret\n").unwrap();
+        fs::set_permissions(
+            dir.path().join("secret.key"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        fs::write(dir.path().join("app.conf"), "mode=sim\n").unwrap();
+        fs::set_permissions(
+            dir.path().join("app.conf"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        fs::write(dir.path().join("ro-script.sh"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(
+            dir.path().join("ro-script.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        let yaml = include_str!("compose_profiles_fixture.yml");
+        // Without COMPOSE_PROFILES, `debug_tool` is excluded.
+        let spec = parse_compose_str(yaml, dir.path(), "fallback").unwrap();
+        assert_eq!(spec.nodes.len(), 1);
+        let n1 = &spec.nodes[0];
+        assert_eq!(n1.name, "n1");
+        assert_eq!(
+            n1.aliases,
+            vec!["etcd-1.internal", "leader.local", "etcd.cluster"]
+        );
+        assert_eq!(n1.extra_hosts, vec!["peer.ext:10.0.0.99", "dns.ext=10.0.0.100"]);
+        let by_path: HashMap<&str, Option<u32>> = n1
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.mode))
+            .collect();
+        assert_eq!(by_path.get("/app/run.sh"), Some(&Some(0o755)));
+        assert_eq!(by_path.get("/app/secret.key"), Some(&Some(0o600)));
+        assert_eq!(by_path.get("/etc/app.conf"), Some(&Some(0o444)));
+        assert_eq!(by_path.get("/app/ro-script.sh"), Some(&Some(0o555)));
+
+        // Enabling COMPOSE_PROFILES=debug via .env includes `debug_tool`.
+        fs::write(dir.path().join(".env"), "COMPOSE_PROFILES=debug\n").unwrap();
+        let spec_with_debug = parse_compose_str(yaml, dir.path(), "fallback").unwrap();
+        assert_eq!(spec_with_debug.nodes.len(), 2);
+        let dbg = spec_with_debug
+            .nodes
+            .iter()
+            .find(|n| n.name == "debug_tool")
+            .unwrap();
+        assert_eq!(dbg.extra_hosts, vec!["map.ext:10.0.0.101"]);
+
+        // Clean path joining must avoid `././` duplication.
+        assert_eq!(
+            join_clean(Path::new("."), Path::new("./cfgdir/app.conf")),
+            PathBuf::from("cfgdir/app.conf")
+        );
+        assert_eq!(
+            join_clean(Path::new("/work/sim"), Path::new("./cfgdir/app.conf")),
+            PathBuf::from("/work/sim/cfgdir/app.conf")
         );
     }
 }

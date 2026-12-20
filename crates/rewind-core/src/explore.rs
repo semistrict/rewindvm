@@ -3431,6 +3431,9 @@ pub struct SearchResult {
     /// Cumulative deterministic `libvoidstar.so` edge pauses across all branches.
     #[serde(default)]
     pub edge_pauses: u64,
+    /// Distinct BUGGIFY site hashes registered by guests across all branches.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub buggify_sites: usize,
     /// Distinct concurrent cross-node probe pairs observed across the search.
     #[serde(default)]
     pub cross_node_pairs: usize,
@@ -3754,6 +3757,7 @@ struct Search<'a> {
     guidance: BTreeMap<String, (u64, GuidanceSummary)>,
     properties: BTreeMap<String, PropertySummary>,
     edge_pauses: u64,
+    buggify_site_hashes: BTreeSet<u64>,
     syscall_arches: BTreeMap<u16, u32>,
     syscalls_dropped: u64,
     outcomes: Vec<BranchOutcome>,
@@ -3806,6 +3810,7 @@ impl<'a> Search<'a> {
             guidance: BTreeMap::new(),
             properties: BTreeMap::new(),
             edge_pauses: 0,
+            buggify_site_hashes: BTreeSet::new(),
             syscall_arches: BTreeMap::new(),
             syscalls_dropped: 0,
             outcomes: Vec::new(),
@@ -4947,6 +4952,9 @@ impl<'a> Search<'a> {
         self.merge_guidance(&coverage.guidance);
         self.merge_properties(&coverage.properties, true);
         self.edge_pauses = self.edge_pauses.saturating_add(coverage.edge_pauses);
+        for site in &coverage.buggify_sites {
+            self.buggify_site_hashes.insert(site.hash);
+        }
         self.syscalls_dropped = self.syscalls_dropped.max(coverage.syscalls_dropped);
         let mut organic_points = BTreeSet::new();
         let mut run_points: HashMap<(u16, Point), u64> = HashMap::new();
@@ -5472,6 +5480,7 @@ impl<'a> Search<'a> {
             guidance,
             properties,
             edge_pauses: self.edge_pauses,
+            buggify_sites: self.buggify_site_hashes.len(),
             cross_node_pairs,
             switch_features,
             syscall_features,
@@ -6179,13 +6188,23 @@ impl ExplorePool {
         wall_timeout: Option<Duration>,
         max_trials: usize,
         deadline: Option<Instant>,
+        on_progress: &mut impl FnMut(MinimizeProgress),
     ) -> MinimizeSummary {
         let root_ns = self.root_ns();
-        let mut summary =
-            minimize_lineage_with(root_ns, fail, max_trials, deadline, &mut |batch| {
+        let started = Instant::now();
+        let mut summary = minimize_lineage_with_progress(
+            root_ns,
+            fail,
+            max_trials,
+            deadline,
+            started,
+            0,
+            on_progress,
+            &mut |batch| {
                 let timeout = effective_minimize_timeout(wall_timeout, deadline);
                 self.run_lineages(batch, template, timeout)
-            });
+            },
+        );
         if summary.error.is_none()
             && summary.trials < max_trials
             && !deadline_expired(deadline)
@@ -6208,13 +6227,15 @@ impl ExplorePool {
                         .trace
                         .map(|t| t.nemesis_faults)
                         .unwrap_or_default();
-                    summary = try_materialize_and_minimize_nemesis(
+                    summary = try_materialize_and_minimize_nemesis_with_progress(
                         root_ns,
                         fail,
                         summary,
                         &nemesis_faults,
                         max_trials,
                         deadline,
+                        started,
+                        on_progress,
                         &mut |batch| {
                             let timeout = effective_minimize_timeout(wall_timeout, deadline);
                             self.run_lineages(batch, template, timeout)
@@ -6960,6 +6981,15 @@ pub fn replay_minimized_reproducer_with_record(
     })
 }
 
+/// Live progress snapshot emitted during lineage delta-debugging.
+#[derive(Clone, Copy, Debug)]
+pub struct MinimizeProgress {
+    pub trials: usize,
+    pub best_steps: usize,
+    pub best_mutations: usize,
+    pub elapsed_ms: u64,
+}
+
 /// Runs standalone post-hoc delta-debugging minimization on an exported
 /// [`MinimizedReproducer`] artifact across a warm OS worker pool, optionally
 /// writing the shrunk artifact atomically to `out_path` and/or recording full
@@ -6977,6 +7007,36 @@ pub fn minimize_reproducer_artifact(
     wall_timeout: Option<Duration>,
     out_path: Option<&Path>,
     record: bool,
+) -> Result<MinimizeReproducerReport> {
+    minimize_reproducer_artifact_with_progress(
+        home,
+        guest,
+        repro,
+        jobs,
+        max_trials,
+        wall_timeout,
+        out_path,
+        record,
+        |_| {},
+    )
+}
+
+/// Variant of [`minimize_reproducer_artifact`] that invokes `on_progress`
+/// after each completed minimization batch.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "standalone reproducer minimization entry point with progress callback"
+)]
+pub fn minimize_reproducer_artifact_with_progress(
+    home: &Home,
+    guest: &Guest,
+    repro: &MinimizedReproducer,
+    jobs: usize,
+    max_trials: Option<usize>,
+    wall_timeout: Option<Duration>,
+    out_path: Option<&Path>,
+    record: bool,
+    mut on_progress: impl FnMut(MinimizeProgress),
 ) -> Result<MinimizeReproducerReport> {
     let min_started = Instant::now();
     let effective_timeout =
@@ -7043,6 +7103,7 @@ pub fn minimize_reproducer_artifact(
         effective_timeout,
         budget,
         None,
+        &mut on_progress,
     );
     let min_outcome = min_summary.outcome;
     let node_names: Vec<String> = base_cfg.nodes.iter().map(|n| n.name.clone()).collect();
@@ -7181,13 +7242,42 @@ fn materialize_nemesis_lineage(
 /// concrete faults fired by nemesis ticks, verifies reproduction, and runs a
 /// second minimization pass (using `ddmin` chunk splitting) over the remaining
 /// trial budget to isolate the minimal concrete fault subset.
+#[cfg(test)]
 fn try_materialize_and_minimize_nemesis(
+    root_ns: u64,
+    fail: &BranchOutcome,
+    summary: MinimizeSummary,
+    nemesis_faults: &[(u64, BranchFault)],
+    max_trials: usize,
+    deadline: Option<Instant>,
+    eval_batch: &mut impl FnMut(&[Vec<LineageStep>]) -> BatchEval,
+) -> MinimizeSummary {
+    try_materialize_and_minimize_nemesis_with_progress(
+        root_ns,
+        fail,
+        summary,
+        nemesis_faults,
+        max_trials,
+        deadline,
+        Instant::now(),
+        &mut |_| {},
+        eval_batch,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal nemesis-materialization minimization helper"
+)]
+fn try_materialize_and_minimize_nemesis_with_progress(
     root_ns: u64,
     fail: &BranchOutcome,
     mut summary: MinimizeSummary,
     nemesis_faults: &[(u64, BranchFault)],
     max_trials: usize,
     deadline: Option<Instant>,
+    started: Instant,
+    on_progress: &mut impl FnMut(MinimizeProgress),
     eval_batch: &mut impl FnMut(&[Vec<LineageStep>]) -> BatchEval,
 ) -> MinimizeSummary {
     let Some((materialized, injected)) =
@@ -7225,7 +7315,16 @@ fn try_materialize_and_minimize_nemesis(
     mat_out.lineage = materialized;
     mat_out.depth = mat_out.lineage.len().saturating_sub(1);
     let remaining = max_trials.saturating_sub(summary.trials);
-    let second = minimize_lineage_with(root_ns, &mat_out, remaining, deadline, eval_batch);
+    let second = minimize_lineage_with_progress(
+        root_ns,
+        &mat_out,
+        remaining,
+        deadline,
+        started,
+        summary.trials,
+        on_progress,
+        eval_batch,
+    );
     MinimizeSummary {
         outcome: second.outcome,
         materialized_mutations: Some(mat_mutations),
@@ -7343,11 +7442,38 @@ fn lineage_mutation_count(lineage: &[LineageStep]) -> usize {
 /// flags, and redundant pre-step baseline waits in a fixpoint loop until no
 /// reduction succeeds (#1595). Preserves verified reductions from completed
 /// candidates even if another worker fails in the same batch (#1582, #1593).
+#[cfg(test)]
 fn minimize_lineage_with(
     root_ns: u64,
     fail: &BranchOutcome,
     max_trials: usize,
     deadline: Option<Instant>,
+    eval_batch: &mut impl FnMut(&[Vec<LineageStep>]) -> BatchEval,
+) -> MinimizeSummary {
+    minimize_lineage_with_progress(
+        root_ns,
+        fail,
+        max_trials,
+        deadline,
+        Instant::now(),
+        0,
+        &mut |_| {},
+        eval_batch,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal delta-debugging loop helper with progress callback"
+)]
+fn minimize_lineage_with_progress(
+    root_ns: u64,
+    fail: &BranchOutcome,
+    max_trials: usize,
+    deadline: Option<Instant>,
+    started: Instant,
+    trial_offset: usize,
+    on_progress: &mut impl FnMut(MinimizeProgress),
     eval_batch: &mut impl FnMut(&[Vec<LineageStep>]) -> BatchEval,
 ) -> MinimizeSummary {
     let mut best_outcome = fail.clone();
@@ -7382,6 +7508,7 @@ fn minimize_lineage_with(
     tested.insert(best.clone());
 
     let mut eval_winners = |cands: Vec<Vec<LineageStep>>,
+                            cur_best: &[LineageStep],
                             trials: &mut usize,
                             error_trials: &mut usize,
                             budget_exhausted: &mut bool,
@@ -7441,6 +7568,17 @@ fn minimize_lineage_with(
         if expired_after_batch {
             *budget_exhausted = true;
         }
+        let best_after = winners
+            .iter()
+            .map(|(_, cand, _)| cand.as_slice())
+            .min_by_key(|cand| (cand.len(), lineage_mutation_count(cand)))
+            .unwrap_or(cur_best);
+        on_progress(MinimizeProgress {
+            trials: trial_offset + *trials,
+            best_steps: best_after.len(),
+            best_mutations: lineage_mutation_count(best_after),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        });
         winners
     };
 
@@ -7486,6 +7624,7 @@ fn minimize_lineage_with(
                 let unique = dedup_cands($cands, &best, &tested);
                 let winners = eval_winners(
                     unique,
+                    &best,
                     &mut trials,
                     &mut error_trials,
                     &mut budget_exhausted,
@@ -7572,6 +7711,7 @@ fn minimize_lineage_with(
             let unique = dedup_cands(cands, &best, &tested);
             let winners = eval_winners(
                 unique,
+                &best,
                 &mut trials,
                 &mut error_trials,
                 &mut budget_exhausted,
@@ -7694,6 +7834,7 @@ fn minimize_lineage_with(
                     }
                     let winners = eval_winners(
                         comp_cands,
+                        &best,
                         &mut trials,
                         &mut error_trials,
                         &mut budget_exhausted,
@@ -8406,6 +8547,28 @@ impl SancovFilter {
     }
 }
 
+/// Default maximum branch count when neither `--branches` nor `--time-budget`
+/// is specified.
+pub const DEFAULT_EXPLORE_BRANCHES: usize = 32;
+
+/// Resolves the effective branch cap shared across CLI, gRPC, and Python SDK.
+///
+/// When `branches` is explicitly specified, it is always honored (clamped to
+/// `>= 1`). When `branches` is omitted (`None`) and `time_budget` is set, the
+/// branch count is uncapped (`usize::MAX`) so time-budgeted campaigns do not
+/// silently stop at 32 branches. When neither is specified, defaults to
+/// [`DEFAULT_EXPLORE_BRANCHES`] (32).
+pub fn effective_explore_branches(
+    branches: Option<usize>,
+    time_budget: Option<Duration>,
+) -> usize {
+    match branches {
+        Some(n) => n.max(1),
+        None if time_budget.is_some() => usize::MAX,
+        None => DEFAULT_EXPLORE_BRANCHES,
+    }
+}
+
 /// Default number of parallel exploration workers scaled by host CPU count and
 /// cluster node count so multi-VM Go/Rust services do not oversubscribe the
 /// host and trigger synthetic wall-clock timeouts.
@@ -8633,6 +8796,9 @@ pub struct ExploreReport {
     /// all explored branches.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub edge_pauses: u64,
+    /// Distinct BUGGIFY site hashes registered by guests across all branches.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub buggify_sites: usize,
     /// Distinct concurrent cross-node probe pairs observed across the search.
     #[serde(default)]
     pub cross_node_pairs: usize,
@@ -9026,6 +9192,7 @@ pub fn explore_cluster_spec(
                 opts.wall_timeout,
                 max_trials,
                 min_deadline,
+                &mut |_| {},
             );
             let min_outcome = min_summary.outcome;
             let node_names: Vec<String> = base_cfg.nodes.iter().map(|n| n.name.clone()).collect();
@@ -9275,6 +9442,7 @@ pub fn explore_cluster_spec(
         properties_failed,
         verdict,
         edge_pauses: found.edge_pauses,
+        buggify_sites: found.buggify_sites,
         cross_node_pairs: found.cross_node_pairs,
         switch_features: found.switch_features,
         syscall_features: found.syscall_features,
@@ -10945,6 +11113,8 @@ mod tests {
                 disk_mount: None,
                 nested_kvm: false,
                 files: Vec::new(),
+                aliases: Vec::new(),
+                extra_hosts: Vec::new(),
             }],
         };
         let src = serde_json::to_string(&spec).expect("encode spec");
@@ -14036,5 +14206,51 @@ mod tests {
         assert!(!retry_sum.outcome.lineage[0].nemesis);
         assert!(!retry_sum.outcome.lineage[0].buggify);
         assert_eq!(retry_sum.outcome.lineage[0].from_ns, root_ns);
+    }
+
+    #[test]
+    fn effective_explore_branches_uncaps_when_time_budget_only() {
+        assert_eq!(effective_explore_branches(None, None), DEFAULT_EXPLORE_BRANCHES);
+        assert_eq!(
+            effective_explore_branches(None, Some(Duration::from_secs(60))),
+            usize::MAX
+        );
+        assert_eq!(
+            effective_explore_branches(Some(10), Some(Duration::from_secs(60))),
+            10
+        );
+        assert_eq!(effective_explore_branches(Some(0), None), 1);
+    }
+
+    #[test]
+    fn search_tracks_distinct_buggify_site_count() {
+        let cfg = config(ExploreMode::Guided);
+        let mut search = Search::new(&cfg, 0, 1, 1);
+        let job = search.next_job().unwrap();
+        let mut res = result(&[], 1000);
+        res.outcome.lineage = job.lineage.clone();
+        res.coverage.buggify_sites = vec![
+            DrawnSite {
+                hash: 111,
+                active: true,
+                first_ns: 10,
+                until_ns: 100,
+            },
+            DrawnSite {
+                hash: 222,
+                active: false,
+                first_ns: 20,
+                until_ns: 100,
+            },
+            DrawnSite {
+                hash: 111,
+                active: false,
+                first_ns: 30,
+                until_ns: 100,
+            },
+        ];
+        search.take(job, res);
+        let finished = search.finish();
+        assert_eq!(finished.buggify_sites, 2);
     }
 }
