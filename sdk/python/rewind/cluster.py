@@ -2032,6 +2032,7 @@ class Cluster:
         abort_on_systematic_failure: bool = True,
         strict_properties: bool = False,
         edge_pause_ppm: int = 0,
+        edge_pause_mode: str = "uniform",
         record_failure: bool = False,
         minimize: bool = False,
         minimize_out: Optional[Union[str, os.PathLike[str]]] = None,
@@ -2059,6 +2060,10 @@ class Cluster:
         if edge_buckets not in ("presence", "afl"):
             raise ClusterError(
                 f"unknown edge_buckets mode {edge_buckets!r} (expected 'presence' or 'afl')"
+            )
+        if edge_pause_mode not in ("uniform", "adaptive"):
+            raise ClusterError(
+                f"unknown edge_pause_mode {edge_pause_mode!r} (expected 'uniform' or 'adaptive')"
             )
         if sancov not in ("all", "services", "service", "none"):
             raise ClusterError(
@@ -2096,6 +2101,7 @@ class Cluster:
             "abort_on_systematic_failure": bool(abort_on_systematic_failure),
             "strict_properties": bool(strict_properties),
             "edge_pause_ppm": int(edge_pause_ppm),
+            "edge_pause_mode": edge_pause_mode,
             "record_failure": bool(record_failure),
             "minimize": bool(minimize),
         }

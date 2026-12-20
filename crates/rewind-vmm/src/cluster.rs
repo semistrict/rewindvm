@@ -4181,13 +4181,18 @@ impl LiveNode {
         self.write_coverage_region(crate::coverage::HDR_BUGGIFY_ENABLED, &cfg.encode())
     }
 
-    /// Writes the host-controlled `libvoidstar.so` edge-pause probability into
-    /// the node's coverage region (`0..=1_000_000`).
-    fn set_edge_pause_ppm(&mut self, ppm: u32) -> Result<()> {
+    /// Writes the host-controlled `libvoidstar.so` edge-pause probability and
+    /// mode into the node's coverage region (`0..=1_000_000`, `adaptive`).
+    fn set_edge_pause(&mut self, ppm: u32, adaptive: bool) -> Result<()> {
         let clamped = ppm.min(1_000_000);
+        let mode: u32 = u32::from(adaptive);
         self.write_coverage_region(
             crate::coverage::HDR_EDGE_PAUSE_PPM,
             &clamped.to_le_bytes(),
+        )?;
+        self.write_coverage_region(
+            crate::coverage::HDR_EDGE_PAUSE_MODE,
+            &mode.to_le_bytes(),
         )
     }
 
@@ -4912,6 +4917,7 @@ struct ClusterFaultHooks<'a> {
     min_skew_ns: i64,
     dirty_log: DirtyLog,
     edge_pause_ppm: u32,
+    edge_pause_adaptive: bool,
 }
 
 impl FaultHooks for ClusterFaultHooks<'_> {
@@ -4937,8 +4943,8 @@ impl FaultHooks for ClusterFaultHooks<'_> {
         let initial_local = (node.cfg.clock_skew_ns - self.min_skew_ns).max(0) as u64;
         node.boot_fresh(cfg, self.dirty_log, boot_ns, initial_local, next_boot)?;
         node.set_buggify(&buggify)?;
-        if self.edge_pause_ppm > 0 {
-            node.set_edge_pause_ppm(self.edge_pause_ppm)?;
+        if self.edge_pause_ppm > 0 || self.edge_pause_adaptive {
+            node.set_edge_pause(self.edge_pause_ppm, self.edge_pause_adaptive)?;
         }
         Ok(node.boot_count)
     }
@@ -6759,6 +6765,7 @@ impl Cluster {
                     min_skew_ns: self.min_skew_ns,
                     dirty_log: self.dirty_log,
                     edge_pause_ppm: self.switch.config().edge_pause_ppm,
+                    edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
                 };
                 let actions = self.switch.apply_immediate_fault_with(
                     at_ns,
@@ -6787,6 +6794,7 @@ impl Cluster {
                         min_skew_ns: self.min_skew_ns,
                         dirty_log: self.dirty_log,
                         edge_pause_ppm: self.switch.config().edge_pause_ppm,
+                        edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
                     };
                     let actions = self.switch.apply_immediate_fault_with(
                         at_ns,
@@ -8532,34 +8540,36 @@ impl Cluster {
         Ok(())
     }
 
-    /// Writes `self.switch.config().edge_pause_ppm` into every live node's
-    /// coverage region when non-zero (leaving legacy zero-configured runs
-    /// untouched).
+    /// Writes `self.switch.config().edge_pause_ppm` and `edge_pause_adaptive`
+    /// into every live node's coverage region when active (leaving legacy
+    /// zero-configured runs untouched).
     fn push_edge_pause_ppm(&mut self) -> Result<()> {
         let ppm = self.switch.config().edge_pause_ppm;
-        if ppm == 0 {
+        let adaptive = self.switch.config().edge_pause_adaptive;
+        if ppm == 0 && !adaptive {
             return Ok(());
         }
+        self.push_edge_pause_always()
+    }
+
+    fn push_edge_pause_always(&mut self) -> Result<()> {
+        let ppm = self.switch.config().edge_pause_ppm;
+        let adaptive = self.switch.config().edge_pause_adaptive;
         for node in &mut self.nodes {
             if node.read_coverage_region()?.is_some() {
-                node.set_edge_pause_ppm(ppm)?;
+                node.set_edge_pause(ppm, adaptive)?;
             }
         }
         Ok(())
     }
 
-    /// Sets [`crate::coverage::HDR_EDGE_PAUSE_PPM`] on every live node's
-    /// coverage region (`0..=1_000_000`) to enable or disable host-controlled
-    /// deterministic `libvoidstar.so` edge pausing.
-    pub fn set_edge_pause_ppm(&mut self, ppm: u32) -> Result<()> {
-        self.switch.set_edge_pause_ppm(ppm);
-        let clamped = ppm.min(1_000_000);
-        for node in &mut self.nodes {
-            if node.read_coverage_region()?.is_some() {
-                node.set_edge_pause_ppm(clamped)?;
-            }
-        }
-        Ok(())
+    /// Sets [`crate::coverage::HDR_EDGE_PAUSE_PPM`] and
+    /// [`crate::coverage::HDR_EDGE_PAUSE_MODE`] on every live node's coverage
+    /// region to enable or disable host-controlled deterministic
+    /// `libvoidstar.so` edge pausing.
+    pub fn set_edge_pause(&mut self, ppm: u32, adaptive: bool) -> Result<()> {
+        self.switch.set_edge_pause(ppm, adaptive);
+        self.push_edge_pause_always()
     }
 
     /// Sums cumulative deterministic edge pauses injected by `libvoidstar.so`
@@ -8738,6 +8748,7 @@ impl Cluster {
             min_skew_ns: self.min_skew_ns,
             dirty_log: self.dirty_log,
             edge_pause_ppm: self.switch.config().edge_pause_ppm,
+            edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
         };
         let actions =
             self.switch
@@ -9062,6 +9073,7 @@ impl Cluster {
                     min_skew_ns: self.min_skew_ns,
                     dirty_log: self.dirty_log,
                     edge_pause_ppm: self.switch.config().edge_pause_ppm,
+                    edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
                 };
                 self.switch.fire_next_pinned_fault_with(
                     self.cluster_ns,
@@ -9997,6 +10009,7 @@ impl Cluster {
                     min_skew_ns: self.min_skew_ns,
                     dirty_log: self.dirty_log,
                     edge_pause_ppm: self.switch.config().edge_pause_ppm,
+                    edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
                 };
                 self.switch.fire_due_timed_faults_with(
                     up_to_ns,
@@ -10097,6 +10110,12 @@ impl Cluster {
                 }
             }
             FaultAction::Buggify => self.push_buggify()?,
+            FaultAction::EdgePause => {
+                self.push_edge_pause_always()?;
+                if self.switch.config().edge_pause_ppm > 0 {
+                    self.bump_active_lease_generations()?;
+                }
+            }
             FaultAction::VsockResponse(idx, conn_id, resp) => {
                 self.deliver_or_defer_vsock_response(idx, at_ns, conn_id, resp)?;
             }

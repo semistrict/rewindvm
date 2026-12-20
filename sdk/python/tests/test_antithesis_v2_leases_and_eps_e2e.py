@@ -136,9 +136,17 @@ class AntithesisV2LeasesUnitTest(unittest.TestCase):
 
         cluster._grpc = type("Grpc", (), {"invoke": AsyncMock(side_effect=_fake_invoke)})()
 
-        res = asyncio.run(cluster.explore(branches=2, edge_pause_ppm=50000))
+        res = asyncio.run(
+            cluster.explore(branches=2, edge_pause_ppm=50000, edge_pause_mode="adaptive")
+        )
         self.assertEqual(captured["params"]["edge_pause_ppm"], 50000)
+        self.assertEqual(captured["params"]["edge_pause_mode"], "adaptive")
         self.assertEqual(res["edge_pauses"], 42)
+
+        from rewind.cluster import ClusterError
+
+        with self.assertRaises(ClusterError):
+            asyncio.run(cluster.explore(branches=1, edge_pause_mode="bogus"))
 
 
 class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
@@ -254,7 +262,88 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
             self.assertEqual(eps_report["failed"], 0, eps_report)
             self.assertEqual(eps_report.get("edge_pauses", 0), 377, eps_report)
 
-            # 3. Record failure with active EPS-lite (--edge-pause-ppm 500000)
+            # 2b. Adaptive EPS-lite (--edge-pause-ppm 1000000 --edge-pause-mode adaptive):
+            #     hot 300-hit edge decays rapidly (and keeps v2 lease caching), cutting
+            #     total pauses far below uniform 377 while still pausing every rare
+            #     post-branch edge (37 per branch == 74+ total).
+            adap_res = subprocess.run(
+                [
+                    rewind_bin,
+                    "cluster",
+                    "explore",
+                    str(eps_spec),
+                    "--mode",
+                    "flat",
+                    "--branches",
+                    "2",
+                    "-j",
+                    "1",
+                    "--warm-until-signal",
+                    "setup_complete",
+                    "--edge-pause-ppm",
+                    "1000000",
+                    "--edge-pause-mode",
+                    "adaptive",
+                    "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                adap_res.returncode,
+                0,
+                f"stderr:\n{adap_res.stderr}\nstdout:\n{adap_res.stdout}",
+            )
+            adap_report = json.loads(adap_res.stdout)
+            self.assertEqual(adap_report["passed"], 2, adap_report)
+            self.assertEqual(adap_report["failed"], 0, adap_report)
+            adap_pauses = adap_report.get("edge_pauses", 0)
+            self.assertGreaterEqual(adap_pauses, 74, adap_report)
+            self.assertLess(adap_pauses, 180, adap_report)
+
+            # 2c. Guided adaptive EPS-lite starting from --edge-pause-ppm 0:
+            #     MutOp::EdgePause injects dynamic SetEdgePause faults across child
+            #     forks, yielding non-zero pauses even with base ppm == 0.
+            guided_adap_res = subprocess.run(
+                [
+                    rewind_bin,
+                    "cluster",
+                    "explore",
+                    str(eps_spec),
+                    "--mode",
+                    "guided",
+                    "--branches",
+                    "8",
+                    "-j",
+                    "1",
+                    "--warm-until-signal",
+                    "setup_complete",
+                    "--sample-ms",
+                    "1",
+                    "--edge-pause-ppm",
+                    "0",
+                    "--edge-pause-mode",
+                    "adaptive",
+                    "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                guided_adap_res.returncode,
+                0,
+                f"stderr:\n{guided_adap_res.stderr}\nstdout:\n{guided_adap_res.stdout}",
+            )
+            guided_adap_report = json.loads(guided_adap_res.stdout)
+            self.assertEqual(guided_adap_report["passed"], 8, guided_adap_report)
+            self.assertEqual(guided_adap_report["failed"], 0, guided_adap_report)
+            self.assertGreater(guided_adap_report.get("edge_pauses", 0), 0, guided_adap_report)
+
+            # 3. Record failure with active adaptive EPS-lite (--edge-pause-ppm 500000)
             #    and verify bit-for-bit deterministic replay (`--machine every`).
             rec_res = subprocess.run(
                 [
@@ -272,6 +361,8 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
                     "setup_complete",
                     "--edge-pause-ppm",
                     "500000",
+                    "--edge-pause-mode",
+                    "adaptive",
                     "--record-failure",
                     "--json",
                 ],
@@ -329,11 +420,13 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
                             jobs=1,
                             warm_until_signal="setup_complete",
                             edge_pause_ppm=1000000,
+                            edge_pause_mode="adaptive",
                         )
 
                 sdk_report = asyncio.run(_run_sdk())
                 self.assertEqual(sdk_report["passed"], 1, sdk_report)
-                self.assertGreaterEqual(sdk_report.get("edge_pauses", 0), 10, sdk_report)
+                self.assertGreaterEqual(sdk_report.get("edge_pauses", 0), 37, sdk_report)
+                self.assertLess(sdk_report.get("edge_pauses", 0), 150, sdk_report)
             finally:
                 if prev_home is None:
                     os.environ.pop("REWIND_HOME", None)

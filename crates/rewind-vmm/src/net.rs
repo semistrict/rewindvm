@@ -160,6 +160,10 @@ pub enum FaultKind {
     /// RNG reseed, disk faults, switch reconfiguration, BUGGIFY, and
     /// immediate/delayed branch faults) for exact replay of explored lineages.
     ApplyBranch { branch: Box<BranchConfig> },
+    /// Updates host-controlled deterministic `libvoidstar.so` edge pausing
+    /// (`ppm` in `0..=1_000_000`; `adaptive` decays pauses on warm/hot loops
+    /// while pausing at full `ppm` on rare/cold edges).
+    SetEdgePause { ppm: u32, adaptive: bool },
 }
 
 fn default_branch_fault_window() -> std::ops::Range<u64> {
@@ -357,6 +361,10 @@ pub struct NetSwitchConfig {
     /// in parts per million (`0..=1_000_000`, `0` disables).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub edge_pause_ppm: u32,
+    /// When `true`, `libvoidstar.so` uses adaptive rare-edge decay
+    /// (`HDR_EDGE_PAUSE_MODE = 1`) instead of uniform edge pausing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edge_pause_adaptive: bool,
 }
 
 impl Default for NetSwitchConfig {
@@ -376,6 +384,7 @@ impl Default for NetSwitchConfig {
             control_nodes: Vec::new(),
             buggify_enabled: false,
             edge_pause_ppm: 0,
+            edge_pause_adaptive: false,
         }
     }
 }
@@ -425,6 +434,9 @@ pub enum FaultAction {
     /// BUGGIFY was turned on or off: every node's coverage region takes
     /// the switch's new settings (see [`NetSwitch::buggify`]).
     Buggify,
+    /// Host-controlled edge pausing was updated: every node's coverage region
+    /// takes the switch's `edge_pause_ppm` and `edge_pause_adaptive`.
+    EdgePause,
     /// Deliver an HTTP response over `virtio-vsock` to `(node, conn_id)`.
     VsockResponse(usize, u64, Vec<u8>),
 }
@@ -1018,9 +1030,10 @@ impl NetSwitch {
         &self.config
     }
 
-    /// Updates the host-controlled `libvoidstar.so` edge-pause probability.
-    pub fn set_edge_pause_ppm(&mut self, ppm: u32) {
+    /// Updates the host-controlled `libvoidstar.so` edge-pause configuration.
+    pub fn set_edge_pause(&mut self, ppm: u32, adaptive: bool) {
         self.config.edge_pause_ppm = ppm.min(1_000_000);
+        self.config.edge_pause_adaptive = adaptive;
     }
 
     /// Captures the switch's full state for a cluster keyframe.
@@ -2216,6 +2229,16 @@ impl NetSwitch {
                     actions.push(FaultAction::Buggify);
                 }
             }
+            FaultKind::SetEdgePause { ppm, adaptive } => {
+                let clamped = (*ppm).min(1_000_000);
+                if self.config.edge_pause_ppm != clamped
+                    || self.config.edge_pause_adaptive != *adaptive
+                {
+                    self.config.edge_pause_ppm = clamped;
+                    self.config.edge_pause_adaptive = *adaptive;
+                    actions.push(FaultAction::EdgePause);
+                }
+            }
             FaultKind::SetDiskFaults { node, faults } => {
                 if *node < self.config.node_count {
                     hooks.on_set_disk_faults(*node, *faults)?;
@@ -2665,6 +2688,7 @@ mod tests {
             control_nodes: Vec::new(),
             buggify_enabled: false,
             edge_pause_ppm: 0,
+            edge_pause_adaptive: false,
         };
 
         let mut a = NetSwitch::new(cfg.clone());
@@ -2840,6 +2864,7 @@ mod tests {
             control_nodes: Vec::new(),
             buggify_enabled: false,
             edge_pause_ppm: 0,
+            edge_pause_adaptive: false,
         };
         let mut ab = NetSwitch::new(cfg.clone());
         let mut ba = NetSwitch::new(cfg);
