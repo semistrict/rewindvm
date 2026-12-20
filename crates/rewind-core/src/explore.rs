@@ -3383,23 +3383,27 @@ pub struct PropertySummary {
 fn compute_unmet_properties(properties: &BTreeMap<String, PropertySummary>) -> Vec<String> {
     let mut unmet = Vec::new();
     for (id, p) in properties {
+        if crate::scorecard::classify_property(p) != crate::scorecard::PropertyStatus::Unmet {
+            continue;
+        }
         match p.kind {
-            rewind_trace::sdk::PropertyKind::Sometimes if p.true_hits == 0 => {
+            rewind_trace::sdk::PropertyKind::Sometimes => {
                 unmet.push(format!(
                     "sometimes \"{id}\" was never true (hits={})",
                     p.hits
                 ));
             }
-            rewind_trace::sdk::PropertyKind::Reachable if p.true_hits == 0 => {
+            rewind_trace::sdk::PropertyKind::Reachable => {
                 unmet.push(format!(
                     "reachable \"{id}\" was never reached (hits={})",
                     p.hits
                 ));
             }
-            rewind_trace::sdk::PropertyKind::Always if p.must_hit && p.hits == 0 => {
+            rewind_trace::sdk::PropertyKind::Always => {
                 unmet.push(format!("always \"{id}\" was never reached (0 hits)"));
             }
-            _ => {}
+            rewind_trace::sdk::PropertyKind::AlwaysOrUnreachable
+            | rewind_trace::sdk::PropertyKind::Unreachable => {}
         }
     }
     unmet
@@ -6165,21 +6169,26 @@ impl ExplorePool {
 
     /// Minimizes `fail` on the warm worker pool using delta debugging over
     /// `LineageStep`s, immediate/delayed faults, forced BUGGIFY sites, and step
-    /// flags while verifying exact failure equivalence. Preserves verified
-    /// progress if a worker exits mid-minimization (#1582).
+    /// flags while verifying exact failure equivalence. Respects both
+    /// `max_trials` and optional wall-clock `deadline`, preserving verified
+    /// progress if a worker exits or a budget expires mid-minimization (#1582).
     fn minimize_failure(
         &mut self,
         fail: &BranchOutcome,
         template: &BranchConfig,
         wall_timeout: Option<Duration>,
         max_trials: usize,
+        deadline: Option<Instant>,
     ) -> MinimizeSummary {
         let root_ns = self.root_ns();
-        let mut summary = minimize_lineage_with(root_ns, fail, max_trials, &mut |batch| {
-            self.run_lineages(batch, template, wall_timeout)
-        });
+        let mut summary =
+            minimize_lineage_with(root_ns, fail, max_trials, deadline, &mut |batch| {
+                let timeout = effective_minimize_timeout(wall_timeout, deadline);
+                self.run_lineages(batch, template, timeout)
+            });
         if summary.error.is_none()
             && summary.trials < max_trials
+            && !deadline.is_some_and(|dl| Instant::now() >= dl)
             && let Some(first_nem_ns) = summary
                 .outcome
                 .lineage
@@ -6187,11 +6196,12 @@ impl ExplorePool {
                 .find(|s| s.nemesis)
                 .map(|s| s.from_ns)
         {
+            let timeout = effective_minimize_timeout(wall_timeout, deadline);
             match self.run_traced_lineage(
                 &summary.outcome.lineage,
                 first_nem_ns,
                 template,
-                wall_timeout,
+                timeout,
             ) {
                 Ok(Ok(traced)) => {
                     let nemesis_faults = traced
@@ -6204,13 +6214,21 @@ impl ExplorePool {
                         summary,
                         &nemesis_faults,
                         max_trials,
-                        &mut |batch| self.run_lineages(batch, template, wall_timeout),
+                        deadline,
+                        &mut |batch| {
+                            let timeout = effective_minimize_timeout(wall_timeout, deadline);
+                            self.run_lineages(batch, template, timeout)
+                        },
                     );
                 }
                 Ok(Err(run_err)) => {
-                    summary.error_trials += 1;
-                    summary.incomplete = true;
-                    summary.error = Some(run_err);
+                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        summary.incomplete = true;
+                    } else {
+                        summary.error_trials += 1;
+                        summary.incomplete = true;
+                        summary.error = Some(run_err);
+                    }
                 }
                 Err(err) => {
                     summary.error_trials += 1;
@@ -6218,6 +6236,10 @@ impl ExplorePool {
                     summary.error = Some(err.to_string());
                 }
             }
+        } else if deadline.is_some_and(|dl| Instant::now() >= dl)
+            && summary.outcome.lineage.iter().any(|s| s.nemesis)
+        {
+            summary.incomplete = true;
         }
         summary
     }
@@ -6273,6 +6295,19 @@ impl ExplorePool {
 
 /// Default cap on candidate replays during automatic failure minimization.
 const MAX_MINIMIZE_TRIALS: usize = 64;
+
+fn effective_minimize_timeout(
+    wall_timeout: Option<Duration>,
+    deadline: Option<Instant>,
+) -> Option<Duration> {
+    let remaining = deadline.map(|dl| dl.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)));
+    match (wall_timeout, remaining) {
+        (Some(w), Some(r)) => Some(w.min(r)),
+        (Some(w), None) => Some(w),
+        (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
+}
 
 /// Current schema version for exported [`MinimizedReproducer`] JSON artifacts.
 pub const MINIMIZED_REPRODUCER_VERSION: u32 = 1;
@@ -6364,6 +6399,12 @@ pub struct MinimizedFailure {
     pub minimized_steps: usize,
     pub original_mutations: usize,
     pub minimized_mutations: usize,
+    /// Total lineage mutation count right after nemesis materialization and
+    /// before the second delta-debugging pass (`None` when nemesis was not
+    /// materialized). Comparing `materialized_mutations -> minimized_mutations`
+    /// shows the true reduction over concrete faults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialized_mutations: Option<usize>,
     /// Number of concrete nemesis-fired faults materialized into explicit
     /// `faults`/`delayed_faults` before delta-debugging (0 if nemesis was not
     /// materialized).
@@ -6632,6 +6673,8 @@ pub struct MinimizeReproducerReport {
     pub minimized_steps: usize,
     pub original_mutations: usize,
     pub minimized_mutations: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialized_mutations: Option<usize>,
     pub nemesis_materialized_faults: usize,
     pub trials: usize,
     pub error_trials: usize,
@@ -6998,6 +7041,7 @@ pub fn minimize_reproducer_artifact(
         &repro.branch_template,
         effective_timeout,
         budget,
+        None,
     );
     let min_outcome = min_summary.outcome;
     let node_names: Vec<String> = base_cfg.nodes.iter().map(|n| n.name.clone()).collect();
@@ -7058,6 +7102,7 @@ pub fn minimize_reproducer_artifact(
         minimized_steps: min_outcome.lineage.len(),
         original_mutations: orig_mutations,
         minimized_mutations: lineage_mutation_count(&min_outcome.lineage),
+        materialized_mutations: min_summary.materialized_mutations,
         nemesis_materialized_faults: min_summary.nemesis_materialized_faults,
         trials: min_summary.trials,
         error_trials: min_summary.error_trials,
@@ -7083,6 +7128,7 @@ struct BatchEval {
 #[derive(Clone, Debug)]
 struct MinimizeSummary {
     outcome: BranchOutcome,
+    materialized_mutations: Option<usize>,
     nemesis_materialized_faults: usize,
     trials: usize,
     error_trials: usize,
@@ -7140,6 +7186,7 @@ fn try_materialize_and_minimize_nemesis(
     mut summary: MinimizeSummary,
     nemesis_faults: &[(u64, BranchFault)],
     max_trials: usize,
+    deadline: Option<Instant>,
     eval_batch: &mut impl FnMut(&[Vec<LineageStep>]) -> BatchEval,
 ) -> MinimizeSummary {
     let Some((materialized, injected)) =
@@ -7147,7 +7194,7 @@ fn try_materialize_and_minimize_nemesis(
     else {
         return summary;
     };
-    if summary.trials >= max_trials {
+    if summary.trials >= max_trials || deadline.is_some_and(|dl| Instant::now() >= dl) {
         summary.incomplete = true;
         return summary;
     }
@@ -7171,12 +7218,14 @@ fn try_materialize_and_minimize_nemesis(
         // Keep the verified pre-materialization reduction untouched.
         return summary;
     }
+    let mat_mutations = lineage_mutation_count(&materialized);
     mat_out.lineage = materialized;
     mat_out.depth = mat_out.lineage.len().saturating_sub(1);
     let remaining = max_trials.saturating_sub(summary.trials);
-    let second = minimize_lineage_with(root_ns, &mat_out, remaining, eval_batch);
+    let second = minimize_lineage_with(root_ns, &mat_out, remaining, deadline, eval_batch);
     MinimizeSummary {
         outcome: second.outcome,
+        materialized_mutations: Some(mat_mutations),
         nemesis_materialized_faults: injected,
         trials: summary.trials + second.trials,
         error_trials: summary.error_trials + second.error_trials,
@@ -7295,6 +7344,7 @@ fn minimize_lineage_with(
     root_ns: u64,
     fail: &BranchOutcome,
     max_trials: usize,
+    deadline: Option<Instant>,
     eval_batch: &mut impl FnMut(&[Vec<LineageStep>]) -> BatchEval,
 ) -> MinimizeSummary {
     let mut best_outcome = fail.clone();
@@ -7302,6 +7352,7 @@ fn minimize_lineage_with(
     if best.is_empty() {
         return MinimizeSummary {
             outcome: best_outcome,
+            materialized_mutations: None,
             nemesis_materialized_faults: 0,
             trials: 0,
             error_trials: 0,
@@ -7309,9 +7360,10 @@ fn minimize_lineage_with(
             error: None,
         };
     }
-    if max_trials == 0 {
+    if max_trials == 0 || deadline.is_some_and(|dl| Instant::now() >= dl) {
         return MinimizeSummary {
             outcome: best_outcome,
+            materialized_mutations: None,
             nemesis_materialized_faults: 0,
             trials: 0,
             error_trials: 0,
@@ -7331,6 +7383,10 @@ fn minimize_lineage_with(
                             transport_error: &mut Option<String>|
      -> Vec<(usize, Vec<LineageStep>, BranchOutcome)> {
         if transport_error.is_some() || cands.is_empty() {
+            return Vec::new();
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            *budget_exhausted = true;
             return Vec::new();
         }
         let budget = max_trials.saturating_sub(*trials);
@@ -7366,6 +7422,9 @@ fn minimize_lineage_with(
         if let Some(err) = batch.transport_error {
             *error_trials += 1;
             *transport_error = Some(err);
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            *budget_exhausted = true;
         }
         winners
     };
@@ -7652,6 +7711,7 @@ fn minimize_lineage_with(
     best_outcome.depth = best.len().saturating_sub(1);
     MinimizeSummary {
         outcome: best_outcome,
+        materialized_mutations: None,
         nemesis_materialized_faults: 0,
         trials,
         error_trials,
@@ -8294,6 +8354,13 @@ pub struct ExploreSpecOptions {
     /// Minimize the first failing lineage on the warm worker pool and compute
     /// its passing-sibling divergence diff.
     pub minimize: bool,
+    /// Optional cap on candidate replays during inline minimization (defaults
+    /// to [`MAX_MINIMIZE_TRIALS`] = 64).
+    pub minimize_max_trials: Option<usize>,
+    /// Optional wall-clock budget for inline minimization (caps candidate
+    /// trials and divergence diffing so `--time-budget` + `--minimize` stays
+    /// bounded).
+    pub minimize_budget: Option<Duration>,
     /// Optional host path to atomically export the minimized reproducer JSON
     /// (implies `minimize`).
     pub minimize_out: Option<PathBuf>,
@@ -8302,6 +8369,9 @@ pub struct ExploreSpecOptions {
     /// can be replayed or minimized later via `rewind cluster replay-repro` /
     /// `rewind cluster minimize`).
     pub repro_out: Option<PathBuf>,
+    /// Optional host path to atomically write a self-contained HTML campaign
+    /// property scorecard.
+    pub report_html: Option<PathBuf>,
     pub wall_timeout: Option<Duration>,
     /// Guest binaries (host paths) whose `rewind_sites` sections list every
     /// probe they have, so the report can name the ones no run reached.
@@ -8472,6 +8542,10 @@ pub struct ExploreReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reproducer_path: Option<String>,
     pub recorded_run_id: Option<String>,
+    /// Path to a self-contained HTML campaign property scorecard written by
+    /// `--report-html` / `report_html`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_html_path: Option<String>,
     pub growth: Vec<GrowthPoint>,
     pub corpus: Vec<CorpusEntry>,
     pub outcomes: Vec<BranchOutcome>,
@@ -8799,30 +8873,43 @@ pub fn explore_cluster_spec(
             let min_started = Instant::now();
             let orig_steps = fail.lineage.len();
             let orig_mutations = lineage_mutation_count(&fail.lineage);
+            let max_trials = opts.minimize_max_trials.unwrap_or(MAX_MINIMIZE_TRIALS);
+            let min_deadline = opts.minimize_budget.map(|b| min_started + b);
             let mut min_summary = pool.minimize_failure(
                 fail,
                 &branch_template,
                 opts.wall_timeout,
-                MAX_MINIMIZE_TRIALS,
+                max_trials,
+                min_deadline,
             );
             let min_outcome = min_summary.outcome;
             let node_names: Vec<String> = base_cfg.nodes.iter().map(|n| n.name.clone()).collect();
-            let divergence = if min_summary.error.is_none() {
+            let divergence = if min_summary.error.is_none()
+                && !min_deadline.is_some_and(|dl| Instant::now() >= dl)
+            {
+                let diff_timeout = effective_minimize_timeout(opts.wall_timeout, min_deadline);
                 match pool.diff_failure_divergence(
                     &min_outcome,
                     &found.outcomes,
                     &node_names,
                     &branch_template,
-                    opts.wall_timeout,
+                    diff_timeout,
                 ) {
                     Ok(diff) => diff,
                     Err(err) => {
-                        min_summary.incomplete = true;
-                        min_summary.error = Some(err.to_string());
+                        if min_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                            min_summary.incomplete = true;
+                        } else {
+                            min_summary.incomplete = true;
+                            min_summary.error = Some(err.to_string());
+                        }
                         None
                     }
                 }
             } else {
+                if min_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    min_summary.incomplete = true;
+                }
                 None
             };
             let reproducer_path = if let Some(out_path) = opts.minimize_out.as_ref() {
@@ -8866,6 +8953,7 @@ pub fn explore_cluster_spec(
                 minimized_steps: min_outcome.lineage.len(),
                 original_mutations: orig_mutations,
                 minimized_mutations: lineage_mutation_count(&min_outcome.lineage),
+                materialized_mutations: min_summary.materialized_mutations,
                 nemesis_materialized_faults: min_summary.nemesis_materialized_faults,
                 trials: min_summary.trials,
                 error_trials: min_summary.error_trials,
@@ -9001,7 +9089,7 @@ pub fn explore_cluster_spec(
         "passed".to_string()
     };
 
-    Ok(ExploreReport {
+    let mut report = ExploreReport {
         name: spec.name.clone(),
         mode: opts.mode.as_str().to_string(),
         workers,
@@ -9047,10 +9135,16 @@ pub fn explore_cluster_spec(
         aborted_reason: found.aborted_reason,
         reproducer_path: exported_reproducer_path,
         recorded_run_id,
+        report_html_path: None,
         growth: found.growth,
         corpus: found.corpus,
         outcomes: found.outcomes,
-    })
+    };
+    if let Some(ref html_path) = opts.report_html {
+        crate::scorecard::write_campaign_scorecard_html_atomic(html_path, &report)?;
+        report.report_html_path = Some(html_path.display().to_string());
+    }
+    Ok(report)
 }
 
 /// Computes the worker-side execution deadline from the per-branch
@@ -11171,7 +11265,7 @@ mod tests {
         };
 
         let fail = mk_outcome(&original, true, &target_reason);
-        let summary = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| BatchEval {
+        let summary = minimize_lineage_with(50_000_000, &fail, 64, None, &mut |batch| BatchEval {
             outcomes: batch
                 .iter()
                 .map(|lin| {
@@ -11204,7 +11298,7 @@ mod tests {
 
         // Warm-up failure reproducible on the unbranched root must collapse to
         // an empty 0-step lineage (#1581).
-        let root_fail = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| BatchEval {
+        let root_fail = minimize_lineage_with(50_000_000, &fail, 64, None, &mut |batch| BatchEval {
             outcomes: batch
                 .iter()
                 .map(|lin| Some(mk_outcome(lin, true, &target_reason)))
@@ -11220,7 +11314,7 @@ mod tests {
         // Partial batch failure (#1582, #1593): worker 1 completes a verified
         // 1-step reduction in the same batch where worker 2 dies; the verified
         // reduction from the surviving worker must be kept!
-        let partial = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| {
+        let partial = minimize_lineage_with(50_000_000, &fail, 64, None, &mut |batch| {
             let mut outcomes = vec![None; batch.len()];
             for (i, lin) in batch.iter().enumerate() {
                 if lin.len() == 1 && lin[0].faults.contains(&essential_fault) {
@@ -11272,7 +11366,7 @@ mod tests {
             },
         ];
         let fp_fail = mk_outcome(&fixpoint_orig, true, &target_reason);
-        let fp_min = minimize_lineage_with(50_000_000, &fp_fail, 64, &mut |batch| BatchEval {
+        let fp_min = minimize_lineage_with(50_000_000, &fp_fail, 64, None, &mut |batch| BatchEval {
             outcomes: batch
                 .iter()
                 .map(|lin| {
@@ -11332,7 +11426,7 @@ mod tests {
         // passes when `buggify` is true without the override, and passes on the
         // empty lineage. Pass 3 must disable `buggify` + clear `force_buggify`
         // together (#1563).
-        let coupled = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| BatchEval {
+        let coupled = minimize_lineage_with(50_000_000, &fail, 64, None, &mut |batch| BatchEval {
             outcomes: batch
                 .iter()
                 .map(|lin| {
@@ -11358,7 +11452,7 @@ mod tests {
 
         // Worker errors during minimization must be counted and mark the
         // summary incomplete (#1562).
-        let errored = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| BatchEval {
+        let errored = minimize_lineage_with(50_000_000, &fail, 64, None, &mut |batch| BatchEval {
             outcomes: batch
                 .iter()
                 .map(|lin| Some(BranchOutcome::errored(lin.clone(), "worker timed out".into())))
@@ -11405,7 +11499,7 @@ mod tests {
 
         // Any shrunk candidate triggers a different failure ("bug B"), so the
         // minimizer must reject it and keep the original 2-step lineage.
-        let kept = minimize_lineage_with(50_000_000, &fail, 64, &mut |batch| BatchEval {
+        let kept = minimize_lineage_with(50_000_000, &fail, 64, None, &mut |batch| BatchEval {
             outcomes: batch
                 .iter()
                 .map(|lin| {
@@ -11422,7 +11516,7 @@ mod tests {
 
         // Hard trial cap must never be exceeded and must flag `incomplete`.
         let mut evaluated = 0usize;
-        let capped = minimize_lineage_with(50_000_000, &fail, 2, &mut |batch| {
+        let capped = minimize_lineage_with(50_000_000, &fail, 2, None, &mut |batch| {
             evaluated += batch.len();
             BatchEval {
                 outcomes: batch
@@ -11440,6 +11534,26 @@ mod tests {
         });
         assert!(capped.trials <= 2 && evaluated <= 2);
         assert!(capped.incomplete);
+
+        // An already-expired wall-clock deadline must stop immediately with
+        // 0 trials and flag `incomplete`.
+        let mut deadline_evals = 0usize;
+        let expired = minimize_lineage_with(
+            50_000_000,
+            &fail,
+            64,
+            Some(Instant::now()),
+            &mut |batch| {
+                deadline_evals += batch.len();
+                BatchEval {
+                    outcomes: Vec::new(),
+                    transport_error: None,
+                }
+            },
+        );
+        assert_eq!(deadline_evals, 0);
+        assert_eq!(expired.trials, 0);
+        assert!(expired.incomplete);
     }
 
     #[test]
@@ -12751,12 +12865,13 @@ mod tests {
             }
         };
 
-        let first = minimize_lineage_with(root_ns, &fail, MAX_MINIMIZE_TRIALS, &mut |batch| {
-            BatchEval {
-                outcomes: batch.iter().map(|c| Some(eval(c))).collect(),
-                transport_error: None,
-            }
-        });
+        let first =
+            minimize_lineage_with(root_ns, &fail, MAX_MINIMIZE_TRIALS, None, &mut |batch| {
+                BatchEval {
+                    outcomes: batch.iter().map(|c| Some(eval(c))).collect(),
+                    transport_error: None,
+                }
+            });
         assert!(first.outcome.lineage[0].nemesis);
 
         let final_sum = try_materialize_and_minimize_nemesis(
@@ -12765,12 +12880,14 @@ mod tests {
             first,
             &nemesis_faults,
             MAX_MINIMIZE_TRIALS,
+            None,
             &mut |batch| BatchEval {
                 outcomes: batch.iter().map(|c| Some(eval(c))).collect(),
                 transport_error: None,
             },
         );
         assert_eq!(final_sum.nemesis_materialized_faults, 24);
+        assert_eq!(final_sum.materialized_mutations, Some(24));
         assert!(!final_sum.incomplete, "ddmin must finish within budget: {final_sum:?}");
         assert_eq!(final_sum.outcome.lineage.len(), 1);
         let step = &final_sum.outcome.lineage[0];
@@ -12820,6 +12937,7 @@ mod tests {
         };
         let pre = MinimizeSummary {
             outcome: fail.clone(),
+            materialized_mutations: None,
             nemesis_materialized_faults: 0,
             trials: 2,
             error_trials: 0,
@@ -12833,6 +12951,7 @@ mod tests {
             pre,
             &[(100_000_000, BranchFault::Heal)],
             MAX_MINIMIZE_TRIALS,
+            None,
             &mut |batch| BatchEval {
                 outcomes: batch
                     .iter()
@@ -12944,7 +13063,8 @@ mod tests {
         // dynamic detail text shift, yet the same assertion still fails as long
         // as Crash(0) @ 450ms remains. If Crash(0) is dropped, a DIFFERENT
         // assertion fails (which ddmin must reject).
-        let summary = minimize_lineage_with(root_ns, &fail, MAX_MINIMIZE_TRIALS, &mut |batch| {
+        let summary =
+            minimize_lineage_with(root_ns, &fail, MAX_MINIMIZE_TRIALS, None, &mut |batch| {
             let outcomes = batch
                 .iter()
                 .map(|cand| {

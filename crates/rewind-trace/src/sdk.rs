@@ -342,6 +342,18 @@ pub enum PropertyKind {
     Unreachable,
 }
 
+impl PropertyKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PropertyKind::Always => "always",
+            PropertyKind::AlwaysOrUnreachable => "always_or_unreachable",
+            PropertyKind::Sometimes => "sometimes",
+            PropertyKind::Reachable => "reachable",
+            PropertyKind::Unreachable => "unreachable",
+        }
+    }
+}
+
 /// One property catalog registration (`hit: false`) or live evaluation
 /// (`hit: true`) parsed from a `/dev/rewind` mark line.
 #[derive(Clone, Debug, PartialEq, Eq)]

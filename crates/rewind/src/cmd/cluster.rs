@@ -333,6 +333,13 @@ pub(crate) struct ClusterExploreArgs {
     /// the earliest probe, network, and console divergence against its passing sibling.
     #[arg(long)]
     pub(crate) minimize: bool,
+    /// Cap candidate replays during inline `--minimize` (defaults to 64).
+    #[arg(long = "minimize-max-trials", value_name = "N")]
+    pub(crate) minimize_max_trials: Option<usize>,
+    /// Cap wall-clock duration in seconds for inline `--minimize` (keeps
+    /// `--time-budget` + `--minimize` bounded).
+    #[arg(long = "minimize-budget", value_name = "SECS")]
+    pub(crate) minimize_budget: Option<u64>,
     /// Write the minimized reproducer JSON artifact to this path (implies `--minimize`).
     #[arg(long = "minimize-out", value_name = "PATH")]
     pub(crate) minimize_out: Option<PathBuf>,
@@ -341,6 +348,9 @@ pub(crate) struct ClusterExploreArgs {
     /// with `rewind cluster replay-repro` / `rewind cluster minimize`).
     #[arg(long = "repro-out", value_name = "PATH")]
     pub(crate) repro_out: Option<PathBuf>,
+    /// Write a self-contained HTML campaign property scorecard to this path.
+    #[arg(long = "report-html", value_name = "PATH")]
+    pub(crate) report_html: Option<PathBuf>,
     /// Per-branch host wall-clock timeout in seconds.
     #[arg(long)]
     pub(crate) timeout: Option<u64>,
@@ -1292,8 +1302,11 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         edge_pause_mode: args.edge_pause_mode,
         record_failure: args.record_failure,
         minimize: args.minimize,
+        minimize_max_trials: args.minimize_max_trials,
+        minimize_budget: args.minimize_budget.map(Duration::from_secs),
         minimize_out: args.minimize_out.clone(),
         repro_out: args.repro_out.clone(),
+        report_html: args.report_html.clone(),
         wall_timeout: args.timeout.map(Duration::from_secs),
         sites_from: args.sites_from.clone(),
     };
@@ -1415,13 +1428,22 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
             println!("  guidance: {}", pairs.join(", "));
         }
         if !report.properties.is_empty() {
+            let prop_fail = report
+                .properties
+                .values()
+                .filter(|p| {
+                    rewind_core::scorecard::classify_property(p)
+                        == rewind_core::scorecard::PropertyStatus::Fail
+                })
+                .count();
             println!(
-                "  properties: {} tracked ({} unmet)",
+                "  properties: {} tracked ({} failed, {} unmet)",
                 report.properties.len(),
+                prop_fail,
                 report.unmet_properties.len()
             );
-            for unmet in &report.unmet_properties {
-                println!("    unmet: {unmet}");
+            for line in rewind_core::scorecard::format_property_scorecard(&report.properties) {
+                println!("{line}");
             }
         }
         if report.edge_pauses > 0 {
@@ -1475,21 +1497,25 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         if let Some(ref min) = report.minimized_failure {
             let status_note = match (min.incomplete, min.error_trials > 0) {
                 (true, true) => format!(", incomplete, {} error trial(s)", min.error_trials),
-                (true, false) => ", incomplete (trial cap reached)".to_string(),
+                (true, false) => ", incomplete (budget reached)".to_string(),
                 (false, true) => format!(", {} error trial(s)", min.error_trials),
                 (false, false) => String::new(),
             };
-            let nem_note = if min.nemesis_materialized_faults > 0 {
-                format!(", materialized {} nemesis fault(s)", min.nemesis_materialized_faults)
-            } else {
-                String::new()
+            let mut_summary = match min.materialized_mutations {
+                Some(mat) => format!(
+                    "{} -> {} (materialized {} nemesis fault(s) from {} lineage flag(s))",
+                    mat,
+                    min.minimized_mutations,
+                    min.nemesis_materialized_faults,
+                    min.original_mutations
+                ),
+                None => format!("{} -> {}", min.original_mutations, min.minimized_mutations),
             };
             println!(
-                "  minimized: steps {} -> {}, mutations {} -> {} ({} trials, {}ms{nem_note}{status_note})",
+                "  minimized: steps {} -> {}, mutations {} ({} trials, {}ms{status_note})",
                 min.original_steps,
                 min.minimized_steps,
-                min.original_mutations,
-                min.minimized_mutations,
+                mut_summary,
                 min.trials,
                 min.elapsed_ms
             );
@@ -1576,6 +1602,9 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         }
         if let Some(ref id) = report.recorded_run_id {
             println!("  recorded failing run: cluster {id}");
+        }
+        if let Some(ref path) = report.report_html_path {
+            println!("  scorecard: {path}");
         }
     }
 
@@ -1747,13 +1776,24 @@ fn cmd_minimize(home: &Home, args: ClusterMinimizeArgs) -> Result<ExitCode> {
             report.trials,
             report.error_trials,
         );
+        let mut_summary = match report.materialized_mutations {
+            Some(mat) => format!(
+                "{} -> {} (materialized {} nemesis fault(s) from {} lineage flag(s))",
+                mat,
+                report.minimized_mutations,
+                report.nemesis_materialized_faults,
+                report.original_mutations
+            ),
+            None => format!(
+                "{} -> {} (materialized {} nemesis faults)",
+                report.original_mutations,
+                report.minimized_mutations,
+                report.nemesis_materialized_faults
+            ),
+        };
         println!(
-            "  steps: {} -> {}, mutations: {} -> {} (materialized {} nemesis faults)",
-            report.original_steps,
-            report.minimized_steps,
-            report.original_mutations,
-            report.minimized_mutations,
-            report.nemesis_materialized_faults,
+            "  steps: {} -> {}, mutations: {}",
+            report.original_steps, report.minimized_steps, mut_summary,
         );
         if let Some(path) = &report.reproducer_path {
             println!("  wrote: {path}");
