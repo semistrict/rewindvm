@@ -293,6 +293,61 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
             self.assertIn("c_oversized_invariant", ov_summary)
             self.assertIn("_truncated", ov_summary)
 
+            # 4. Oversized (>6 KiB) numeric & boolean antithesis_guidance payloads:
+            #    compacted into valid JSON and surfaced in ExploreReport.guidance.
+            ov_guid_spec = tmp / "oversized_guidance.json"
+            ov_guid_spec.write_text(
+                json.dumps(
+                    {
+                        "name": "antithesis-c-oversized-guidance",
+                        "max_virtual_ms": 5000,
+                        "nodes": [
+                            {
+                                "name": "n0",
+                                "root": str(erofs),
+                                "command": ["/bin/antithesis_c_guest"],
+                                "env": ["LD_LIBRARY_PATH=/lib", "FAIL_MODE=oversized_guidance"],
+                                "role": "driver",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            og_res = subprocess.run(
+                [
+                    rewind_bin,
+                    "cluster",
+                    "explore",
+                    str(ov_guid_spec),
+                    "--mode",
+                    "flat",
+                    "--branches",
+                    "1",
+                    "-j",
+                    "1",
+                    "--warm-until-signal",
+                    "setup_complete",
+                    "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                og_res.returncode,
+                0,
+                f"stderr:\n{og_res.stderr}\nstdout:\n{og_res.stdout}",
+            )
+            og_report = json.loads(og_res.stdout)
+            self.assertEqual(og_report["failed"], 0, og_report)
+            guidance = og_report.get("guidance", {})
+            self.assertIn("c_oversized_num", guidance, og_report)
+            self.assertAlmostEqual(guidance["c_oversized_num"]["best_value"], -3.5)
+            self.assertIn("c_oversized_bool", guidance, og_report)
+            self.assertAlmostEqual(guidance["c_oversized_bool"]["best_value"], 2.0)
+
     def test_fallback_jsonl_via_sdk(self) -> None:
         rewind_bin = _e2e_prereqs()
         if rewind_bin is None:
