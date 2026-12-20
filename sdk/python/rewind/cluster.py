@@ -2034,6 +2034,7 @@ class Cluster:
         edge_pause_ppm: int = 0,
         edge_pause_mode: str = "uniform",
         record_failure: bool = False,
+        record_max_groups: Optional[int] = None,
         minimize: bool = False,
         minimize_max_trials: Optional[int] = None,
         minimize_budget_ms: Optional[int] = None,
@@ -2161,6 +2162,8 @@ class Cluster:
                 if isinstance(disk_faults, DiskFaults)
                 else dict(disk_faults)
             )
+        if record_max_groups is not None:
+            params["record_max_groups"] = int(record_max_groups)
         if minimize_max_trials is not None:
             params["minimize_max_trials"] = int(minimize_max_trials)
         if minimize_budget_ms is not None:

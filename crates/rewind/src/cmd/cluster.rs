@@ -329,6 +329,11 @@ pub(crate) struct ClusterExploreArgs {
     /// Re-record the first failing branch with full keyframes for replay/inspection.
     #[arg(long = "record-failure")]
     pub(crate) record_failure: bool,
+    /// Maximum distinct failure groups to record with full keyframes (defaults
+    /// to 1 when `--record-failure` is set; `0` records all up to 16; implies
+    /// `--record-failure`).
+    #[arg(long = "record-max-groups", value_name = "N")]
+    pub(crate) record_max_groups: Option<usize>,
     /// Delta-debug the first failing lineage on the warm worker pool and report
     /// the earliest probe, network, and console divergence against its passing sibling.
     #[arg(long)]
@@ -1301,6 +1306,7 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         edge_pause_ppm: args.edge_pause_ppm,
         edge_pause_mode: args.edge_pause_mode,
         record_failure: args.record_failure,
+        record_max_groups: args.record_max_groups,
         minimize: args.minimize,
         minimize_max_trials: args.minimize_max_trials,
         minimize_budget: args.minimize_budget.map(Duration::from_secs),
@@ -1602,6 +1608,12 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         }
         if let Some(ref id) = report.recorded_run_id {
             println!("  recorded failing run: cluster {id}");
+        }
+        if report.minimize_ms > 0 || report.record_ms > 0 {
+            println!(
+                "  phase timings: boot {:.0}ms, explore {}ms, minimize {}ms, record {}ms",
+                report.boot_ms, report.elapsed_ms, report.minimize_ms, report.record_ms
+            );
         }
         if let Some(ref path) = report.report_html_path {
             println!("  scorecard: {path}");
