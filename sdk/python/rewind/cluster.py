@@ -7,6 +7,7 @@ from datetime import timedelta
 import json
 import os
 import re
+import shlex
 from typing import (
     Any,
     Awaitable,
@@ -500,6 +501,15 @@ class Cluster:
             return _prefix_cwd(raw)
         return raw
 
+    def _oci_image_ref(self, ref: str) -> str:
+        for prefix in ("oci-archive:", "docker-archive:", "oci-dir:"):
+            if ref.startswith(prefix):
+                rest = ref[len(prefix) :]
+                if rest:
+                    return f"{prefix}{self._host_path(rest)}"
+                return ref
+        return ref
+
     def _resolve_cluster(self, cluster: Optional[str]) -> Optional[str]:
         if cluster is not None:
             return _resolve_local_cluster_selector(cluster, self._grpc.is_local_target)
@@ -512,15 +522,17 @@ class Cluster:
     def add_node(
         self,
         name: str,
-        command: Union[str, Sequence[str]],
+        command: Optional[Union[str, Sequence[str]]] = None,
         *,
         ip: Optional[str] = None,
         role: str = "service",
         zone: Optional[str] = None,
         rack: Optional[str] = None,
         dc: Optional[str] = None,
-        root: Optional[str] = None,
+        root: Optional[Union[str, os.PathLike[str]]] = None,
+        image: Optional[str] = None,
         packages: Optional[Sequence[str]] = None,
+        entrypoint: Optional[Union[str, Sequence[str]]] = None,
         env: Optional[Union[Dict[str, str], Sequence[str]]] = None,
         cwd: Optional[str] = None,
         uid: Optional[int] = None,
@@ -541,7 +553,17 @@ class Cluster:
         """Registers a node before calling :meth:`start`."""
         if self._started:
             raise ClusterError("cannot add nodes after cluster.start()")
-        cmd = ["/bin/sh", "-c", command] if isinstance(command, str) else list(command)
+        if command is None and image is None and entrypoint is None:
+            raise ValueError("add_node requires command, entrypoint, or image")
+        root_sources = int(root is not None) + int(image is not None) + int(bool(packages))
+        if root_sources > 1:
+            raise ValueError("add_node accepts at most one of image, root, or packages")
+        if command is None:
+            cmd: List[str] = []
+        elif isinstance(command, str):
+            cmd = ["/bin/sh", "-c", command]
+        else:
+            cmd = list(command)
         env_list: List[str] = []
         if isinstance(env, dict):
             env_list = [f"{k}={v}" for k, v in env.items()]
@@ -569,8 +591,14 @@ class Cluster:
             node["dc"] = dc
         if root is not None:
             node["root"] = self._host_path(root)
+        if image is not None:
+            node["image"] = self._oci_image_ref(image)
         if packages is not None:
             node["packages"] = list(packages)
+        if entrypoint is not None:
+            node["entrypoint"] = (
+                shlex.split(entrypoint) if isinstance(entrypoint, str) else list(entrypoint)
+            )
         if cwd is not None:
             node["cwd"] = cwd
         if uid is not None:
@@ -590,7 +618,7 @@ class Cluster:
         if disk_mib is not None:
             node["disk_mib"] = disk_mib
         if disk_image is not None:
-            node["disk_image"] = os.fspath(disk_image)
+            node["disk_image"] = self._host_path(disk_image)
         if disk_mount is not None:
             node["disk_mount"] = disk_mount
         if nested_kvm:
@@ -1760,6 +1788,36 @@ class Cluster:
         self._finished = True
         self.result = res
         return res
+
+    async def pull(
+        self,
+        *,
+        spec_path: Optional[Union[str, os.PathLike[str]]] = None,
+        images: Sequence[str] = (),
+    ) -> List[Dict[str, Any]]:
+        """Pre-pulls and caches OCI/Docker images from a spec/Compose file or image references."""
+        if spec_path is None and not images:
+            raise ValueError("pull requires spec_path or at least one image reference")
+        req = cluster_pb2.PullImagesRequest(
+            images=[self._oci_image_ref(img) for img in images]
+        )
+        if spec_path is not None:
+            req.spec_path = self._host_path(spec_path)
+        resp = await self._grpc.invoke(lambda s: s.PullImages(req))
+        return list(json.loads(resp.json).get("images", []))
+
+    async def from_compose(
+        self,
+        path: Union[str, os.PathLike[str]],
+        *,
+        output: Optional[Union[str, os.PathLike[str]]] = None,
+    ) -> Dict[str, Any]:
+        """Converts a `docker-compose.yml` / `compose.yaml` file into a Rewind JSON cluster spec."""
+        req = cluster_pb2.FromComposeRequest(path=self._host_path(path))
+        if output is not None:
+            req.out_path = self._host_path(output)
+        resp = await self._grpc.invoke(lambda s: s.FromCompose(req))
+        return json.loads(resp.json)
 
     async def ls(self) -> List[Dict[str, Any]]:
         resp = await self._grpc.invoke(

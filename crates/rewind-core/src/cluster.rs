@@ -428,12 +428,96 @@ impl Default for ClusterRunOptions {
     }
 }
 
-/// Parses a JSON cluster spec file.
+/// Parses a cluster spec file: JSON (`.json`) or Docker Compose YAML
+/// (`.yml` / `.yaml`).
 pub fn parse_spec_file(path: &Path) -> Result<ClusterSpecFile> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    if matches!(ext.as_deref(), Some("yml" | "yaml")) {
+        return crate::compose::parse_compose_file(path);
+    }
     let text = fs::read_to_string(path)
         .with_context(|| format!("reading cluster spec {}", path.display()))?;
     serde_json::from_str(&text)
         .with_context(|| format!("parsing JSON cluster spec {}", path.display()))
+}
+
+/// Summary of one OCI image resolved and cached by [`pull_cluster_images`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PulledImageInfo {
+    pub node: String,
+    pub image: String,
+    pub digest: String,
+    pub image_hash: String,
+    pub erofs_path: PathBuf,
+}
+
+/// Pre-pulls and caches every OCI `image` referenced in `spec_file` into
+/// `$REWIND_HOME/images/oci-*.erofs`.
+pub fn pull_cluster_images(
+    home: &Home,
+    spec_file: &ClusterSpecFile,
+    spec_dir: &Path,
+) -> Result<Vec<PulledImageInfo>> {
+    let arch = crate::oci::default_guest_arch();
+    let mut cache: HashMap<String, crate::oci::ResolvedOciImage> = HashMap::new();
+    let mut out = Vec::new();
+    for n in &spec_file.nodes {
+        let Some(img_ref) = n.image.as_deref() else {
+            continue;
+        };
+        let resolved = if let Some(cached) = cache.get(img_ref) {
+            cached.clone()
+        } else {
+            let r = crate::oci::resolve_oci_image(home, img_ref, spec_dir, arch)
+                .with_context(|| format!("resolving OCI image {img_ref:?} for node {:?}", n.name))?;
+            cache.insert(img_ref.to_string(), r.clone());
+            r
+        };
+        out.push(PulledImageInfo {
+            node: n.name.clone(),
+            image: img_ref.to_string(),
+            digest: resolved.digest,
+            image_hash: resolved.image_hash,
+            erofs_path: resolved.image_path,
+        });
+    }
+    Ok(out)
+}
+
+/// Resolves and caches OCI images from zero or more spec/Compose file paths
+/// and/or standalone OCI image references (single authority shared by CLI
+/// `rewind cluster pull` and gRPC `PullImages`).
+pub fn pull_targets(
+    home: &Home,
+    spec_paths: &[PathBuf],
+    images: &[String],
+    workdir: &Path,
+) -> Result<Vec<PulledImageInfo>> {
+    let arch = crate::oci::default_guest_arch();
+    let mut out = Vec::new();
+    for spec_path in spec_paths {
+        let spec_file = parse_spec_file(spec_path)?;
+        let spec_dir = spec_path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| workdir.to_path_buf());
+        out.extend(pull_cluster_images(home, &spec_file, &spec_dir)?);
+    }
+    for (idx, raw_img) in images.iter().enumerate() {
+        let img = crate::oci::resolve_oci_image(home, raw_img, workdir, arch)?;
+        out.push(PulledImageInfo {
+            node: format!("image-{idx}"),
+            image: raw_img.clone(),
+            digest: img.digest,
+            image_hash: img.image_hash,
+            erofs_path: img.image_path,
+        });
+    }
+    Ok(out)
 }
 
 /// Encodes a [`ClusterKeyframe`] to bytes with its versioned magic header.
@@ -1868,7 +1952,7 @@ pub fn prepare_cluster(
         if name_to_idx.insert(n.name.clone(), idx).is_some() {
             bail!("duplicate node name {:?}", n.name);
         }
-        if n.command.is_empty() {
+        if n.command.is_empty() && n.image.is_none() && n.entrypoint.as_deref().is_none_or(<[String]>::is_empty) {
             bail!("node {:?} has an empty command", n.name);
         }
         let ip = match &n.ip {
@@ -2136,17 +2220,41 @@ pub fn prepare_cluster(
     let mut node_manifests = Vec::with_capacity(spec_file.nodes.len());
     let mut node_configs = Vec::with_capacity(spec_file.nodes.len());
     let mut nix_cache: HashMap<Vec<String>, (PathBuf, String, Vec<String>)> = HashMap::new();
+    let mut oci_cache: HashMap<String, crate::oci::ResolvedOciImage> = HashMap::new();
+    let oci_arch = crate::oci::default_guest_arch();
 
     for (idx, n) in spec_file.nodes.iter().enumerate() {
         let mac = mac_for_node(idx);
         let merged_pkgs = merge_packages(&spec_file.packages, &n.packages);
-        if n.root.is_some() && !merged_pkgs.is_empty() {
+        let root_sources = usize::from(n.root.is_some())
+            + usize::from(n.image.is_some())
+            + usize::from(!merged_pkgs.is_empty());
+        if root_sources > 1 {
             bail!(
-                "node {:?} cannot specify both `root` and Nix `packages`",
+                "node {:?} can specify at most one of `image`, `root`, or Nix `packages`",
                 n.name
             );
         }
-        let (image, image_hash, root_kind, nix_bins) = if !merged_pkgs.is_empty() {
+        let mut oci_config: Option<crate::oci::OciImageConfig> = None;
+        let (image, image_hash, root_kind, nix_bins) = if let Some(img_ref) = &n.image {
+            let resolved = if let Some(cached) = oci_cache.get(img_ref) {
+                cached.clone()
+            } else {
+                let r = crate::oci::resolve_oci_image(home, img_ref, spec_dir, oci_arch)
+                    .with_context(|| {
+                        format!("resolving OCI image {img_ref:?} for node {:?}", n.name)
+                    })?;
+                oci_cache.insert(img_ref.clone(), r.clone());
+                r
+            };
+            oci_config = Some(resolved.config);
+            (
+                Some(resolved.image_path),
+                Some(resolved.image_hash),
+                Root::Image,
+                Vec::new(),
+            )
+        } else if !merged_pkgs.is_empty() {
             let (img, hash, bins) = resolve_nix_packages(home, &merged_pkgs, &mut nix_cache)?;
             (Some(img), Some(hash), Root::Store, bins)
         } else if let Some(p) = &n.root {
@@ -2160,7 +2268,47 @@ pub fn prepare_cluster(
         } else {
             (None, None, Root::Initramfs, Vec::new())
         };
-        let mut env = parse_env_list(&n.env)?;
+        let user_env = parse_env_list(&n.env)?;
+        let (argv, mut env, cwd, uid, gid) = if let Some(oci_cfg) = &oci_config {
+            let merged = crate::oci::merge_oci_runtime_defaults(
+                oci_cfg,
+                n.entrypoint.as_deref(),
+                &n.command,
+                &user_env,
+                n.cwd.as_deref(),
+                n.uid,
+                n.gid,
+            )
+            .with_context(|| format!("resolving runtime defaults for node {:?}", n.name))?;
+            (
+                merged.argv,
+                merged.env,
+                merged.cwd,
+                merged.uid,
+                merged.gid,
+            )
+        } else {
+            let mut argv = Vec::new();
+            if let Some(ep) = &n.entrypoint {
+                argv.extend(ep.iter().cloned());
+            }
+            argv.extend(n.command.iter().cloned());
+            if argv.is_empty() {
+                bail!("node {:?} has an empty command", n.name);
+            }
+            let default_cwd = if root_kind == Root::Store {
+                crate::nix::BUILD_DIR
+            } else {
+                "/"
+            };
+            (
+                argv,
+                user_env,
+                n.cwd.clone().unwrap_or_else(|| default_cwd.into()),
+                n.uid.unwrap_or(0),
+                n.gid.unwrap_or(0),
+            )
+        };
         apply_path_env(&mut env, &nix_bins);
         let files: Vec<JobFile> = n
             .files
@@ -2170,18 +2318,13 @@ pub fn prepare_cluster(
                 contents: f.contents.clone(),
             })
             .collect();
-        let default_cwd = if root_kind == Root::Store {
-            crate::nix::BUILD_DIR
-        } else {
-            "/"
-        };
         let job = Job {
             program: None,
-            argv: n.command.clone(),
+            argv,
             env,
-            cwd: n.cwd.clone().unwrap_or_else(|| default_cwd.into()),
-            uid: n.uid.unwrap_or(0),
-            gid: n.gid.unwrap_or(0),
+            cwd,
+            uid,
+            gid,
             hostname: n.name.clone(),
             root: root_kind,
             files,

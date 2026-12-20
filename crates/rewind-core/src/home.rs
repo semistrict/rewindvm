@@ -143,6 +143,13 @@ impl Home {
         self.root.join("images")
     }
 
+    /// Cached OCI/Docker image config metadata and tag-to-digest mappings
+    /// (the packed EROFS roots themselves live in [`Self::images`] so
+    /// `rewind gc` sweeps unused images automatically).
+    pub fn oci_cache(&self) -> PathBuf {
+        self.root.join("cache").join("oci")
+    }
+
     /// The kernel, initramfs and image of each imported replayable run,
     /// by run id.
     pub fn inputs(&self) -> PathBuf {

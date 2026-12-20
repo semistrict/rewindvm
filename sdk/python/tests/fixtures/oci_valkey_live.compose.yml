@@ -1,0 +1,19 @@
+name: valkey-compose
+x-rewind:
+  mem_mib: 256
+  max_virtual_ms: 15000
+  stop_when: driver
+
+services:
+  db:
+    image: valkey/valkey:9.2-alpine
+    volumes:
+      - db_data:/data
+    command: ["valkey-server", "--appendonly", "yes", "--protected-mode", "no"]
+  client:
+    image: alpine:3.21
+    volumes:
+      - ./valkey_client.sh:/usr/local/bin/valkey_client.sh:ro
+    labels:
+      rewind.role: driver
+    command: ["/bin/sh", "/usr/local/bin/valkey_client.sh"]

@@ -34,7 +34,7 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::cluster::{
     ClusterPruneFilter, ClusterRun, ClusterRunOptions, ClusterVerdictFilter, parse_spec_file,
-    prepare_cluster, prune_clusters,
+    prepare_cluster, prune_clusters, pull_targets,
 };
 use crate::cluster_session::{
     ClusterSession, LogStream, files_result_from_inspection,
@@ -792,6 +792,8 @@ enum WorkerOp {
     Rewind(RewindRequest),
     RunSpec(RunSpecRequest),
     Explore(ExploreRequest),
+    PullImages(PullImagesRequest),
+    FromCompose(FromComposeRequest),
     ReplayReproducer(ReplayReproducerRequest),
     MinimizeReproducer(MinimizeReproducerRequest),
     ListClusters,
@@ -901,8 +903,11 @@ struct NodeStartParams {
     rack: Option<String>,
     dc: Option<String>,
     root: Option<PathBuf>,
+    image: Option<String>,
     #[serde(default)]
     packages: Vec<String>,
+    entrypoint: Option<Vec<String>>,
+    #[serde(default)]
     command: Vec<String>,
     #[serde(default)]
     env: Vec<String>,
@@ -1031,7 +1036,11 @@ struct ExploreParams {
     sites_from: Vec<PathBuf>,
 }
 
-fn node_start_to_spec(n: NodeStartParams) -> NodeSpecFile {
+fn resolve_oci_image_ref(raw: String, defaults: &ServeDefaults) -> String {
+    crate::oci::rebase_local_oci_ref(&raw, &defaults.workdir)
+}
+
+fn node_start_to_spec(n: NodeStartParams, defaults: &ServeDefaults) -> NodeSpecFile {
     NodeSpecFile {
         name: n.name,
         ip: n.ip,
@@ -1039,8 +1048,10 @@ fn node_start_to_spec(n: NodeStartParams) -> NodeSpecFile {
         zone: n.zone,
         rack: n.rack,
         dc: n.dc,
-        root: n.root,
+        root: n.root.map(|p| resolve_path(p, defaults)),
+        image: n.image.map(|img| resolve_oci_image_ref(img, defaults)),
         packages: n.packages,
+        entrypoint: n.entrypoint,
         command: n.command,
         env: n.env,
         cwd: n.cwd,
@@ -1054,7 +1065,7 @@ fn node_start_to_spec(n: NodeStartParams) -> NodeSpecFile {
         display_width: n.display_width,
         display_height: n.display_height,
         disk_mib: n.disk_mib,
-        disk_image: n.disk_image,
+        disk_image: n.disk_image.map(|p| resolve_path(p, defaults)),
         disk_mount: n.disk_mount,
         nested_kvm: n.nested_kvm,
         files: n.files,
@@ -1102,7 +1113,11 @@ fn handle_worker_op(
                 network,
                 faults: p.faults,
                 nemesis: p.nemesis,
-                nodes: p.nodes.into_iter().map(node_start_to_spec).collect(),
+                nodes: p
+                    .nodes
+                    .into_iter()
+                    .map(|n| node_start_to_spec(n, defaults))
+                    .collect(),
             };
 
             let seed = env_u64("REWIND_SEED").or(p.seed).unwrap_or(0);
@@ -1959,6 +1974,36 @@ fn handle_worker_op(
                 .to_string(),
             ))
         }
+        WorkerOp::PullImages(p) => {
+            if p.spec_path.is_none() && p.images.is_empty() {
+                bail!("PullImages requires `spec_path` or at least one image reference");
+            }
+            let spec_paths: Vec<PathBuf> = p
+                .spec_path
+                .into_iter()
+                .map(|raw| resolve_path(PathBuf::from(raw), defaults))
+                .collect();
+            let images: Vec<String> = p
+                .images
+                .into_iter()
+                .map(|raw| resolve_oci_image_ref(raw, defaults))
+                .collect();
+            let results = pull_targets(&defaults.home, &spec_paths, &images, &defaults.workdir)?;
+            Ok(WorkerResp::Json(json!({ "images": results }).to_string()))
+        }
+        WorkerOp::FromCompose(p) => {
+            let resolved = resolve_path(PathBuf::from(p.path), defaults);
+            let out_resolved = p.out_path.map(|raw| resolve_path(PathBuf::from(raw), defaults));
+            let spec = crate::compose::from_compose_file(&resolved, out_resolved.as_deref())?;
+            let out_path = out_resolved.map(|p| p.display().to_string());
+            Ok(WorkerResp::Json(
+                json!({
+                    "spec": spec,
+                    "out_path": out_path,
+                })
+                .to_string(),
+            ))
+        }
         WorkerOp::ListClusters => {
             let runs = ClusterRun::list(&defaults.home)?;
             let clusters: Vec<_> = runs.into_iter().map(|r| r.manifest).collect();
@@ -2179,7 +2224,11 @@ fn handle_worker_op(
                     network,
                     faults: params.faults,
                     nemesis: params.nemesis,
-                    nodes: params.nodes.into_iter().map(node_start_to_spec).collect(),
+                    nodes: params
+                        .nodes
+                        .into_iter()
+                        .map(|n| node_start_to_spec(n, defaults))
+                        .collect(),
                 };
                 let src = serde_json::to_string(&spec)?;
                 (spec, defaults.workdir.clone(), src)
@@ -2794,6 +2843,20 @@ impl ClusterService for ClusterGrpcService {
         req: Request<ExploreRequest>,
     ) -> std::result::Result<Response<JsonResponse>, Status> {
         self.call_json(WorkerOp::Explore(req.into_inner())).await
+    }
+
+    async fn pull_images(
+        &self,
+        req: Request<PullImagesRequest>,
+    ) -> std::result::Result<Response<JsonResponse>, Status> {
+        self.call_json(WorkerOp::PullImages(req.into_inner())).await
+    }
+
+    async fn from_compose(
+        &self,
+        req: Request<FromComposeRequest>,
+    ) -> std::result::Result<Response<JsonResponse>, Status> {
+        self.call_json(WorkerOp::FromCompose(req.into_inner())).await
     }
 
     async fn replay_reproducer(

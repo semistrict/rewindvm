@@ -6554,6 +6554,7 @@ impl MinimizedReproducer {
                 );
             }
             let needs_root_image = spec_node.root.is_some()
+                || spec_node.image.is_some()
                 || !spec_node.packages.is_empty()
                 || !self.spec.packages.is_empty();
             if needs_root_image && inp.root_image_hash.is_none() {
@@ -10920,7 +10921,9 @@ mod tests {
                 name: "n1".into(),
                 ip: Some("10.0.0.1".into()),
                 root: Some(root_dir.clone()),
+                image: None,
                 packages: Vec::new(),
+                entrypoint: None,
                 cwd: None,
                 command: vec!["/cov_probes".into(), "warmup-fail".into()],
                 env: Vec::new(),

@@ -67,6 +67,8 @@ service ClusterService {
   // Recorded cluster management, replay, fork, exploration, and file-path bulk exports.
   rpc RunSpec(RunSpecRequest) returns (JsonResponse);
   rpc Explore(ExploreRequest) returns (JsonResponse);
+  rpc PullImages(PullImagesRequest) returns (JsonResponse);
+  rpc FromCompose(FromComposeRequest) returns (JsonResponse);
   rpc ReplayReproducer(ReplayReproducerRequest) returns (JsonResponse);
   rpc MinimizeReproducer(MinimizeReproducerRequest) returns (JsonResponse);
   rpc ListClusters(Empty) returns (JsonResponse);
@@ -518,6 +520,21 @@ message ExploreRequest {
   // `abort_on_systematic_failure`, `record_failure`, `minimize`,
   // `minimize_out`, `repro_out`, etc.
   string params_json = 1;
+}
+
+message PullImagesRequest {
+  // Optional path to a JSON cluster spec or Docker Compose YAML file whose
+  // node `image` entries should be resolved and cached.
+  optional string spec_path = 1;
+  // Optional standalone OCI image references to resolve and cache.
+  repeated string images = 2;
+}
+
+message FromComposeRequest {
+  // Host path to a `docker-compose.yml` / `compose.yaml` file.
+  string path = 1;
+  // Optional host path to atomically write the converted JSON cluster spec.
+  optional string out_path = 2;
 }
 
 message ReplayReproducerRequest {

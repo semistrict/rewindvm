@@ -192,6 +192,44 @@ For Go repositories that prefer compile-time substitution without CGO or
 replace github.com/antithesishq/antithesis-sdk-go => /path/to/rewindvm/sdk/go/antithesis-sdk-go
 ```
 
+## OCI images and Docker Compose
+
+Cluster nodes can boot stock Linux OCI/Docker images directly with no Docker
+daemon required. Set `"image"` (and optional `"entrypoint"`) on any node in a
+JSON cluster spec, pass `image=` to `Cluster.add_node(...)` in Python, or point
+`rewind cluster run` and `rewind cluster explore` straight at a
+`docker-compose.yml` / `compose.yaml` file:
+
+```sh
+rewind cluster pull docker-compose.yml
+rewind cluster run docker-compose.yml
+rewind cluster explore docker-compose.yml --nemesis --warm-until-signal setup_complete
+rewind cluster from-compose docker-compose.yml -o cluster.json
+```
+
+Supported image references:
+
+- Registry references (`alpine:3.21`, `valkey/valkey:9.2`,
+  `ghcr.io/org/app@sha256:...`, `localhost:5000/svc:dev`), pulled over HTTPS via
+  OCI Distribution v2 with automatic `linux/amd64` / `linux/arm64` platform
+  selection, SHA-256 verification, and `~/.docker/config.json` or
+  `REWIND_OCI_USERNAME` / `REWIND_OCI_PASSWORD` (scoped to
+  `REWIND_OCI_REGISTRY`, defaulting to Docker Hub) auth. Set
+  `REWIND_OCI_OFFLINE=1` to fail closed on cache misses.
+- Local OCI or `docker save` tarballs (`oci-archive:./img.tar`,
+  `docker-archive:./saved.tar`), unpacked OCI image layouts
+  (`oci-dir:./layout`), and local Docker daemon images
+  (`docker-daemon:my-app:dev`).
+
+Unpacked images are cached deterministically as EROFS roots under
+`$REWIND_HOME/images/oci-*.erofs` (managed automatically by `rewind gc`),
+inheriting OCI `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, and `/etc/passwd`
+`User` defaults plus Rewind's writable OverlayFS and auto-injected
+`/usr/lib/libvoidstar.so`. In Compose files, named volumes map to
+crash-consistent persistent ext4 disks, relative UTF-8 file bind mounts map to
+node `files`, and `x-rewind` / `rewind.*` labels configure roles, disk sizes,
+faults, and nemesis settings.
+
 ## The region's layout
 
 A library for another language maps the first 64 KiB of `/dev/rewind-cov`

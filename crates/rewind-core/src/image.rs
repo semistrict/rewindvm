@@ -100,6 +100,28 @@ pub fn from_tar(tar: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// An image of a tarball preserving the tar entries' `uid`, `gid`, and file
+/// permissions (omitting `--all-root`) while pinning timestamps, UUID, and
+/// compression for deterministic OCI container images.
+pub fn from_tar_preserve_owner(tar: &Path, out: &Path) -> Result<()> {
+    let mut cmd = Command::new("mkfs.erofs");
+    cmd.args(["--quiet", "--ignore-mtime", "-x-1"])
+        .arg(format!("-z{COMPRESSOR}"))
+        .arg(format!("-T{MTIME}"))
+        .arg(format!("-U{UUID}"))
+        .arg("--tar=f")
+        .arg(out)
+        .arg(tar)
+        .env_remove(SOURCE_DATE_EPOCH);
+    let status = cmd
+        .status()
+        .context("running mkfs.erofs; is erofs-utils on PATH?")?;
+    if !status.success() {
+        bail!("mkfs.erofs failed on {}", tar.display());
+    }
+    Ok(())
+}
+
 /// An image of store paths, laid out as they appear under /nix/store: the
 /// guest mounts it there. `store` is where this machine has the paths'
 /// files: /nix/store itself, or the directory a store kept somewhere else

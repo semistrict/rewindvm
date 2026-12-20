@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use rewind_core::cluster::{
     ClusterPruneFilter, ClusterRun, ClusterRunOptions, ClusterVerdictFilter, VideoExportOptions,
     format_net_event, node_index_map, parse_prune_duration, parse_spec_file, prepare_cluster,
-    prune_clusters,
+    prune_clusters, pull_targets,
 };
 use rewind_core::cluster_grpc::{GrpcBind, ServeDefaults, serve_grpc};
 use rewind_core::explore::{EdgePauseMode, ExploreSpecOptions, explore_cluster_spec};
@@ -41,8 +41,13 @@ pub(crate) enum ClusterAction {
     Check(ClusterCheckArgs),
     /// Explore a cluster spec from a warm root over worker processes, guided by the nodes' coverage (or a flat seed sweep).
     Explore(Box<ClusterExploreArgs>),
-    /// Boot and run a cluster from a JSON spec file.
+    /// Boot and run a cluster from a JSON spec or Docker Compose YAML file.
     Run(ClusterRunArgs),
+    /// Convert a `docker-compose.yml` / `compose.yaml` file into a Rewind JSON cluster spec.
+    #[command(name = "from-compose")]
+    FromCompose(ClusterFromComposeArgs),
+    /// Pre-pull and cache OCI/Docker images referenced by a cluster spec or Compose file into `$REWIND_HOME/images/`.
+    Pull(ClusterPullArgs),
     /// Replay a recorded cluster run standalone and verify every node and network event matches.
     Replay(ClusterReplayArgs),
     /// Replay an exported standalone reproducer JSON artifact (from `explore --repro-out` or `--minimize-out`).
@@ -151,7 +156,7 @@ pub(crate) enum ClockArg {
 
 #[derive(clap::Args)]
 pub(crate) struct ClusterRunArgs {
-    /// Path to a JSON cluster spec file.
+    /// Path to a JSON cluster spec or Docker Compose YAML file (`.json`, `.yml`, `.yaml`).
     pub(crate) spec: PathBuf,
     /// Skip taking cluster keyframes (faster, disables mid-run seeking).
     #[arg(long)]
@@ -164,6 +169,25 @@ pub(crate) struct ClusterRunArgs {
     pub(crate) json: bool,
     #[command(flatten)]
     pub(crate) common: ClusterCommonArgs,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct ClusterFromComposeArgs {
+    /// Path to a `docker-compose.yml` or `compose.yaml` file.
+    pub(crate) compose: PathBuf,
+    /// Optional output path to write the converted JSON cluster spec (defaults to stdout).
+    #[arg(short = 'o', long = "output", value_name = "PATH")]
+    pub(crate) output: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct ClusterPullArgs {
+    /// Cluster spec/Compose file paths (`.json`, `.yml`, `.yaml`) or OCI image references (`alpine:3.21`, `valkey/valkey:9.2`, `oci-archive:...`).
+    #[arg(required = true)]
+    pub(crate) targets: Vec<String>,
+    /// Print resolved image metadata as JSON on stdout.
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 #[derive(clap::Args)]
@@ -205,7 +229,7 @@ pub(crate) struct ClusterCheckArgs {
 
 #[derive(clap::Args)]
 pub(crate) struct ClusterExploreArgs {
-    /// Path to a JSON cluster spec file.
+    /// Path to a JSON cluster spec or Docker Compose YAML file (`.json`, `.yml`, `.yaml`).
     pub(crate) spec: PathBuf,
     /// `guided`: fork the runs that reached new coverage (probes, BUGGIFY
     /// sites, sanitizer edges); `flat`: a seed sweep of the root.
@@ -657,6 +681,7 @@ impl ClusterArgs {
             self.action,
             ClusterAction::Serve(_)
                 | ClusterAction::Run(_)
+                | ClusterAction::Pull(_)
                 | ClusterAction::Check(_)
                 | ClusterAction::Explore(_)
                 | ClusterAction::Replay(_)
@@ -677,6 +702,8 @@ pub(crate) fn dispatch(home: &Home, args: ClusterArgs) -> Result<ExitCode> {
         ClusterAction::Check(a) => cmd_check(home, a),
         ClusterAction::Explore(a) => cmd_explore(home, *a),
         ClusterAction::Run(a) => cmd_run(home, a),
+        ClusterAction::FromCompose(a) => cmd_from_compose(a),
+        ClusterAction::Pull(a) => cmd_pull(home, a),
         ClusterAction::Replay(a) => cmd_replay(home, a),
         ClusterAction::ReplayRepro(a) => cmd_replay_repro(home, a),
         ClusterAction::Minimize(a) => cmd_minimize(home, a),
@@ -1637,6 +1664,68 @@ fn explore_exit_code(failed: usize, errors: usize) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn cmd_from_compose(args: ClusterFromComposeArgs) -> Result<ExitCode> {
+    let spec = rewind_core::compose::from_compose_file(&args.compose, args.output.as_deref())?;
+    if let Some(out) = &args.output {
+        eprintln!(
+            "wrote Rewind cluster spec ({} node(s)) to {}",
+            spec.nodes.len(),
+            out.display()
+        );
+    } else {
+        println!("{}", serde_json::to_string_pretty(&spec)?);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_pull(home: &Home, args: ClusterPullArgs) -> Result<ExitCode> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut spec_paths = Vec::new();
+    let mut images = Vec::new();
+
+    for target in &args.targets {
+        let as_path = PathBuf::from(target);
+        let is_spec_file = !target.contains("://")
+            && !rewind_core::oci::is_local_oci_ref(target)
+            && as_path.is_file()
+            && matches!(
+                as_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .as_deref(),
+                Some("json" | "yml" | "yaml")
+            );
+        if is_spec_file {
+            spec_paths.push(as_path);
+        } else {
+            images.push(target.clone());
+        }
+    }
+    let results = pull_targets(home, &spec_paths, &images, &cwd)?;
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "images": results }))?
+        );
+    } else if results.is_empty() {
+        println!("no OCI images referenced");
+    } else {
+        for item in &results {
+            let short_hash = &item.image_hash[..item.image_hash.len().min(12)];
+            println!(
+                "{:<16} {:<36} {} -> {}",
+                item.node,
+                item.image,
+                short_hash,
+                item.erofs_path.display()
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
