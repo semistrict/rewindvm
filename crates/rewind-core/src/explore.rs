@@ -295,6 +295,9 @@ struct RunCoverage {
     /// Per-property catalog declarations and live evaluations observed in this branch.
     #[serde(default)]
     properties: Vec<(String, PropertyBranchObs)>,
+    /// Deterministic `libvoidstar.so` edge pauses injected during this branch.
+    #[serde(default)]
+    edge_pauses: u64,
     /// The region stats, summed over nodes.
     stats: RegionStats,
 }
@@ -1157,6 +1160,7 @@ impl Sampler {
             .switch_coverage()
             .map(|sc| sc.entries().collect())
             .unwrap_or_default();
+        let edge_pauses = cluster.total_edge_pauses().unwrap_or(0);
         Ok(RunCoverage {
             features,
             point_first_ns: point_first.into_iter().collect(),
@@ -1169,6 +1173,7 @@ impl Sampler {
             syscalls_dropped,
             guidance: Vec::new(),
             properties: Vec::new(),
+            edge_pauses,
             stats,
         })
     }
@@ -3349,6 +3354,9 @@ pub struct SearchResult {
     /// Campaign-level property catalog & evaluation summary across all branches.
     #[serde(default)]
     pub properties: BTreeMap<String, PropertySummary>,
+    /// Cumulative deterministic `libvoidstar.so` edge pauses across all branches.
+    #[serde(default)]
+    pub edge_pauses: u64,
     /// Distinct concurrent cross-node probe pairs observed across the search.
     #[serde(default)]
     pub cross_node_pairs: usize,
@@ -3670,6 +3678,7 @@ struct Search<'a> {
     guidance_hashes: BTreeMap<u64, rewind_trace::sdk::GuidanceKind>,
     guidance: BTreeMap<String, (u64, GuidanceSummary)>,
     properties: BTreeMap<String, PropertySummary>,
+    edge_pauses: u64,
     syscall_arches: BTreeMap<u16, u32>,
     syscalls_dropped: u64,
     outcomes: Vec<BranchOutcome>,
@@ -3721,6 +3730,7 @@ impl<'a> Search<'a> {
             guidance_hashes: BTreeMap::new(),
             guidance: BTreeMap::new(),
             properties: BTreeMap::new(),
+            edge_pauses: 0,
             syscall_arches: BTreeMap::new(),
             syscalls_dropped: 0,
             outcomes: Vec::new(),
@@ -4840,6 +4850,7 @@ impl<'a> Search<'a> {
         }
         self.merge_guidance(&coverage.guidance);
         self.merge_properties(&coverage.properties, true);
+        self.edge_pauses = self.edge_pauses.saturating_add(coverage.edge_pauses);
         self.syscalls_dropped = self.syscalls_dropped.max(coverage.syscalls_dropped);
         let mut organic_points = BTreeSet::new();
         let mut run_points: HashMap<(u16, Point), u64> = HashMap::new();
@@ -5364,6 +5375,7 @@ impl<'a> Search<'a> {
             max_probes,
             guidance,
             properties,
+            edge_pauses: self.edge_pauses,
             cross_node_pairs,
             switch_features,
             syscall_features,
@@ -8163,6 +8175,9 @@ pub struct ExploreSpecOptions {
     /// (`must_hit: true`) property was never reached or any `Sometimes` /
     /// `Reachable` property was never true across all explored branches.
     pub strict_properties: bool,
+    /// Deterministic `libvoidstar.so` edge-pause probability in parts per
+    /// million (`0..=1_000_000`; `0` disables).
+    pub edge_pause_ppm: u32,
     pub record_failure: bool,
     /// Minimize the first failing lineage on the warm worker pool and compute
     /// its passing-sibling divergence diff.
@@ -8298,6 +8313,10 @@ pub struct ExploreReport {
     /// and Python SDK callers share one authoritative outcome.
     #[serde(default)]
     pub verdict: String,
+    /// Cumulative deterministic `libvoidstar.so` edge pauses injected across
+    /// all explored branches.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub edge_pauses: u64,
     /// Distinct concurrent cross-node probe pairs observed across the search.
     #[serde(default)]
     pub cross_node_pairs: usize,
@@ -8506,6 +8525,26 @@ pub fn explore_cluster_spec(
     {
         bail!("warm_until_signal must not be empty");
     }
+    if opts.edge_pause_ppm > 1_000_000 {
+        bail!(
+            "edge_pause_ppm ({}) must be in 0..=1_000_000",
+            opts.edge_pause_ppm
+        );
+    }
+    let mut effective_spec = spec.clone();
+    if opts.edge_pause_ppm > 0 {
+        let env_val = format!("REWIND_EDGE_PAUSE_PPM={}", opts.edge_pause_ppm);
+        for node in &mut effective_spec.nodes {
+            if !node
+                .env
+                .iter()
+                .any(|e| e.starts_with("REWIND_EDGE_PAUSE_PPM="))
+            {
+                node.env.push(env_val.clone());
+            }
+        }
+    }
+    let spec = &effective_spec;
     let run_opts = ClusterRunOptions {
         seed: opts.seed,
         schedule: 0,
@@ -8877,6 +8916,7 @@ pub fn explore_cluster_spec(
         strict_properties: opts.strict_properties,
         properties_failed,
         verdict,
+        edge_pauses: found.edge_pauses,
         cross_node_pairs: found.cross_node_pairs,
         switch_features: found.switch_features,
         syscall_features: found.syscall_features,

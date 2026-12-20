@@ -2031,6 +2031,7 @@ class Cluster:
         max_failure_groups: Optional[int] = None,
         abort_on_systematic_failure: bool = True,
         strict_properties: bool = False,
+        edge_pause_ppm: int = 0,
         record_failure: bool = False,
         minimize: bool = False,
         minimize_out: Optional[Union[str, os.PathLike[str]]] = None,
@@ -2094,6 +2095,7 @@ class Cluster:
             "all": bool(all),
             "abort_on_systematic_failure": bool(abort_on_systematic_failure),
             "strict_properties": bool(strict_properties),
+            "edge_pause_ppm": int(edge_pause_ppm),
             "record_failure": bool(record_failure),
             "minimize": bool(minimize),
         }
