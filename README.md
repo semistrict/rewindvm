@@ -1,3 +1,6 @@
+> **This fork is archived.** Its work continues in [Falsum](https://github.com/semistrict/falsum), which has every change merged here.
+> The original project is [fzakaria/rewindvm](https://github.com/fzakaria/rewindvm).
+
 <p align="center">
   <img src="site/img/mark.svg" width="64" height="64" alt="" />
 </p>
